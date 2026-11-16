@@ -56,16 +56,20 @@ float2 Gaussian(uint2 index)
 
 float2 WaveVector(int2 index) { return (float2(index) - SIZE / 2) * (TAU / _Length); }
 float Omega(float k) { return sqrt(G * k + SURFACE_TENSION * k * k * k); }
-float PeakOmega() { return 22.0 * pow(G * G / (_WindSpeed * _Fetch), 1.0 / 3.0); }
+float PeakOmega() { return 22.0 * pow(max(G * G / (_WindSpeed * _Fetch), 1e-12), 1.0 / 3.0); }
 
 // Fetch-limited JONSWAP frequency spectrum S(omega), m^2 s.
 float Jonswap(float omega)
 {
-    float alpha = 0.076 * pow(_WindSpeed * _WindSpeed / (_Fetch * G), 0.22);
+    float alpha = 0.076 * pow(max(_WindSpeed * _WindSpeed / (_Fetch * G), 1e-12), 0.22);
     float peak = PeakOmega();
     float sigma = omega <= peak ? 0.07 : 0.09;
     float r = exp(-(omega - peak) * (omega - peak) / (2.0 * sigma * sigma * peak * peak));
-    return alpha * G * G / pow(omega, 5.0) * exp(-1.25 * pow(peak / omega, 4.0)) * pow(_PeakEnhancement, r);
+    float omega2 = omega * omega;
+    float ratio = peak / omega;
+    float ratio2 = ratio * ratio;
+    return alpha * G * G / (omega2 * omega2 * omega) * exp(-1.25 * ratio2 * ratio2)
+         * pow(max(_PeakEnhancement, 1.0), r);
 }
 
 // Donelan-Banner style cos^2s spreading, narrowest at the peak, broader for short waves.
@@ -75,8 +79,8 @@ float Spreading(float omega, float cosTheta)
     float peak = PeakOmega();
     float ratio = omega / peak;
     float s = ratio < 1.0
-        ? 6.97 * pow(ratio, 4.06)
-        : 9.77 * pow(ratio, -2.33 - 1.45 * (_WindSpeed * peak / G - 1.17));
+        ? 6.97 * pow(max(ratio, 1e-6), 4.06)
+        : 9.77 * pow(max(ratio, 1e-6), -2.33 - 1.45 * (_WindSpeed * peak / G - 1.17));
     s = clamp(s, 0.3, 40.0);
     // cos^2s(theta/2) = ((1 + cos theta) / 2)^s; Gamma ratio approximated by (s + 1/4)^-1/2.
     float d = pow(saturate(0.5 + 0.5 * cosTheta), s) * sqrt(s + 0.25) / (2.0 * sqrt(PI_F));
@@ -105,7 +109,8 @@ float2 InitialAmplitude(int2 index)
 void InitSpectrum(uint3 id : SV_DispatchThreadID)
 {
     int2 index = int2(id.xy);
-    int2 mirrored = (SIZE - index) % SIZE;
+    // SIZE is a power of two: the mask is the modulus of the mirrored index -k.
+    int2 mirrored = int2((SIZE - id.xy) & (SIZE - 1u));
     float2 h = InitialAmplitude(index);
     float2 hMinus = InitialAmplitude(mirrored);
     _H0[id.xy] = float4(h, hMinus.x, -hMinus.y);
@@ -123,17 +128,21 @@ void TimeSpectrum(uint3 id : SV_DispatchThreadID)
     float kLength = max(length(k), 1e-6);
     float phase = Omega(kLength) * _SimulationTime;
     float2 rotation = float2(cos(phase), sin(phase));
-    float2 h = ComplexMultiply(h0.xy, rotation) + ComplexMultiply(h0.zw, float2(rotation.x, -rotation.y));
+    // With the e^{+ikx} inverse transform, e^{-i omega t} moves each component along +k,
+    // i.e. downwind. The conjugate partner turns the other way, keeping h Hermitian.
+    float2 h = ComplexMultiply(h0.xy, float2(rotation.x, -rotation.y)) + ComplexMultiply(h0.zw, rotation);
     float2 ih = float2(-h.y, h.x);
     float2 kUnit = k / kLength;
 
-    float2 displacementX = -ih * kUnit.x;
-    float2 displacementZ = -ih * kUnit.y;
+    // D = i k/|k| h pulls surface points toward the crests (as Gerstner orbits do), so crests
+    // sharpen, troughs flatten and the Jacobian drops below one only on crests.
+    float2 displacementX = ih * kUnit.x;
+    float2 displacementZ = ih * kUnit.y;
     float2 heightX = ih * k.x;
     float2 heightZ = ih * k.y;
-    float2 displacementXX = h * (k.x * kUnit.x);
-    float2 displacementZZ = h * (k.y * kUnit.y);
-    float2 displacementXZ = h * (k.x * kUnit.y);
+    float2 displacementXX = -h * (k.x * kUnit.x);
+    float2 displacementZZ = -h * (k.y * kUnit.y);
+    float2 displacementXZ = -h * (k.x * kUnit.y);
 
     _SpectrumA[id.xy] = float4(Pack(displacementX, h), Pack(displacementZ, displacementXX));
     _SpectrumB[id.xy] = float4(Pack(heightX, heightZ), Pack(displacementZZ, displacementXZ));

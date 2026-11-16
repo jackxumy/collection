@@ -32,8 +32,6 @@ CBUFFER_START(UnityPerMaterial)
     float _Roughness;
     float4 _ScatterColor;
     float _SubsurfaceStrength;
-    float _FoamAmount;
-    float _FoamThreshold;
     float _HazeDensity;
     float _Sparkle;
 CBUFFER_END
@@ -59,7 +57,6 @@ struct SeaSample
 {
     float3 normal;
     float height;
-    float jacobian;     // horizontal area change; values below one mark compressed crests
     float lostVariance; // slope variance of waves too small for the pixel footprint
 };
 
@@ -155,7 +152,6 @@ SeaSample evaluateSeaPixel(float2 rest, float pixelWidth, float gust)
     SeaSample sea;
     sea.normal = SafeNormalize(cross(tangentZ, tangentX));
     sea.height = height;
-    sea.jacobian = tangentX.x * tangentZ.z - tangentX.z * tangentZ.x;
     sea.lostVariance = lostVariance;
     return sea;
 }
@@ -166,16 +162,6 @@ float windGust(float2 rest)
     float2 p = rest - _WaveSettings.xy * (_Time.y * 1.8);
     float n = valueNoise(p / 48.0) * 0.6 + valueNoise(p / 15.0 + 5.3) * 0.3 + valueNoise(p / 5.5 + 11.9) * 0.1;
     return 0.45 + 1.1 * smoothstep(0.2, 0.8, n);
-}
-
-// Whitecaps where swell orbits and choppy FFT displacement compress the surface, broken up by drifting noise.
-float whitecapCoverage(SeaSample sea, float2 rest, float pixelWidth)
-{
-    float crest = saturate((_FoamThreshold - sea.jacobian) / 0.06);
-    float2 drift = _WaveSettings.xy * (_Time.y * 0.6);
-    float breakup = valueNoise((rest - drift) * 0.9) * 0.65 + valueNoise((rest - drift) * 3.1 + 17.0) * 0.35;
-    breakup = lerp(breakup, 0.5, smoothstep(0.15, 1.2, pixelWidth));
-    return saturate(crest * 1.6 - (1.0 - breakup) * 0.9) * _FoamAmount;
 }
 
 float3 SampleOceanSky(float3 direction, float mip)
@@ -245,7 +231,7 @@ float sparkle(float2 rest, float pixelWidth, float density)
 }
 
 float3 ShadeOcean(SeaSample sea, float3 normal, float lostVariance, float2 rest, float3 positionWS,
-                  float3 view, float3 light, float pixelWidth, float foam)
+                  float3 view, float3 light, float pixelWidth)
 {
     float nDotV = saturate(dot(normal, view));
     float nDotL = saturate(dot(normal, light));
@@ -301,11 +287,7 @@ float3 ShadeOcean(SeaSample sea, float3 normal, float lostVariance, float2 rest,
     glint *= smoothstep(0.0, 0.13, nDotL) * smoothstep(0.0, 0.10, nDotV);
     float glintFresnel = 0.02 + 0.98 * pow(1.0 - saturate(dot(view, halfDirection)), 5.0);
     glint *= lerp(1.0, 3.0, saturate((glintFresnel - 0.02) * 5.0));
-    color += sunIrradiance * glint * 0.52;
-
-    // Foam is a rough, bright diffuse layer lit by the sun and the whole sky.
-    float3 foamRadiance = 0.85 * (skyAmbient + sunIrradiance * (saturate(dot(sea.normal, light)) * INV_PI));
-    return lerp(color, foamRadiance, foam);
+    return color + sunIrradiance * glint * 0.52;
 }
 
 #endif

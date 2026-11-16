@@ -7,8 +7,6 @@ Shader "Radar Wave/Ocean"
         _ScatterColor ("Water scatter albedo (linear RGB)", Vector) = (0.006, 0.042, 0.075, 0)
         _Sparkle ("Sun glitter", Range(0, 1)) = 0.85
         _SubsurfaceStrength ("Crest subsurface scattering", Range(0, 12)) = 2.5
-        _FoamAmount ("Whitecap foam", Range(0, 1)) = 0.8
-        _FoamThreshold ("Whitecap threshold (crest compression)", Range(0.3, 1)) = 0.8
         _HazeDensity ("Marine haze extinction (1/km)", Range(0, 1)) = 0.08
     }
 
@@ -68,9 +66,8 @@ Shader "Radar Wave/Ocean"
                 float gust = windGust(rest);
                 SeaSample sea = evaluateSeaPixel(rest, pixelWidth, gust);
                 float3 light = _VoxelDaylight > 0.03 ? _VoxelSunDirection : -_VoxelSunDirection;
-                float foam = whitecapCoverage(sea, rest, pixelWidth) * saturate(gust);
                 float3 color = ShadeOcean(sea, sea.normal, sea.lostVariance, rest, input.positionWS,
-                                          -eye, light, pixelWidth, foam);
+                                          -eye, light, pixelWidth);
                 color = ApplyOceanHaze(color, eye, distanceToEye);
 
                 float fade = _HorizonFade * smoothstep(_WaveSettings.w * 0.8, _WaveSettings.w, length(toPixel.xz));
