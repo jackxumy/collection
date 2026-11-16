@@ -1,4 +1,4 @@
-Shader "Hidden/WorldEngine/OceanSkyReflection"
+Shader "Hidden/Sky/ReflectionCapture"
 {
     SubShader
     {
@@ -10,7 +10,7 @@ Shader "Hidden/WorldEngine/OceanSkyReflection"
             #pragma target 3.5
             #pragma vertex ReflectionVert
             #pragma fragment ReflectionFrag
-            #include "Atmosphere.hlsl"
+            #include "../Clouds/CloudVolume.hlsl"
 
             float3 _OceanReflectionOrigin;
             float3 _OceanFaceForward;

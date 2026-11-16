@@ -25,7 +25,9 @@
 *.csproj
 *.sln
 *.meta
-!/Assets/Water/WorldEngineSkyReflection.shader.meta
+!/Assets/Sky.meta
+!/Assets/Sky/**/*.meta
+!/Assets/Scenes/OceanFlyCamera.cs.meta
 
 # OS metadata
 .DS_Store

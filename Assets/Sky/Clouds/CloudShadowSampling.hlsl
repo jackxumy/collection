@@ -1,6 +1,6 @@
-﻿#ifndef WORLDENGINE_CLOUD_SHADOW
-#define WORLDENGINE_CLOUD_SHADOW
-float3 _VoxelSunDirection;
+﻿#ifndef SKY_CLOUD_SHADOW_SAMPLING_INCLUDED
+#define SKY_CLOUD_SHADOW_SAMPLING_INCLUDED
+#include "../SkyShaders/SkyRadiance.hlsl"
 float4 _VoxelCloudLayer;
 float _VoxelCloudsEnabled;
 float4 _VoxelCloudShadowRegion;

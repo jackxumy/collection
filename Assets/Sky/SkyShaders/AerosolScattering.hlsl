@@ -1,5 +1,6 @@
-#ifndef WORLDENGINE_VOLUMETRIC_MEDIA
-#define WORLDENGINE_VOLUMETRIC_MEDIA
+#ifndef SKY_AEROSOL_SCATTERING_INCLUDED
+#define SKY_AEROSOL_SCATTERING_INCLUDED
+#include "../Clouds/CloudShadowSampling.hlsl"
 float _VoxelVolumetricLight;
 float _VoxelAerosolBeamStrength;
 // One aerosol medium: base altitude, top altitude, strength (0-10), anisotropy.
@@ -41,7 +42,7 @@ float VolumeSunTransmission(float3 p)
 }
 float3 VolumeDirectRadiance(float3 p,float3 direction,float3 irradiance,float g)
 {
-    float phase=IterationHG(clamp(dot(direction,_VoxelSunDirection),-1,1),g)*.7+.02;
+    float phase=HenyeyGreensteinPhase(clamp(dot(direction,_VoxelSunDirection),-1,1),g)*.7+.02;
     // Solar-coloured broad scattering, shared by every aerosol light shaft.
     float solarFill=.12+.18*saturate(_VoxelSunDirection.y);
     // Apply once to every aerosol sample, at every distance and altitude.

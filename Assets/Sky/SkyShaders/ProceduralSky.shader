@@ -1,4 +1,4 @@
-Shader "WorldEngine/Sky"
+Shader "Sky/Procedural"
 {
     SubShader
     {
@@ -10,7 +10,7 @@ Shader "WorldEngine/Sky"
             #pragma target 3.5
             #pragma vertex vert
             #pragma fragment frag
-            #include "Atmosphere.hlsl"
+            #include "../Clouds/CloudVolume.hlsl"
             struct A { float4 p:POSITION; }; struct V { float4 p:SV_POSITION; float3 ray:TEXCOORD0; };
             V vert(A i) { V o; o.p=TransformObjectToHClip(i.p.xyz); o.p.z=UNITY_RAW_FAR_CLIP_VALUE*o.p.w; o.ray=TransformObjectToWorldDir(i.p.xyz,false); return o; }
             half4 frag(V i):SV_Target

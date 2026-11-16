@@ -5,7 +5,7 @@ namespace RadarWave
 {
     [ExecuteAlways]
     [DisallowMultipleComponent]
-    public sealed class WorldEngineSkyEnvironment : MonoBehaviour
+    public sealed class SkyEnvironment : MonoBehaviour
     {
         [SerializeField, Range(0f, 1f)] private float timeOfDay = 0.302f;
         [SerializeField] private Light sun;
@@ -23,7 +23,7 @@ namespace RadarWave
         {
             Vector3.up, Vector3.up, Vector3.back, Vector3.forward, Vector3.up, Vector3.up
         };
-        private IterationAtmosphereData atmosphere;
+        private SkyTextureLoader atmosphere;
         private float lastTimeOfDay = -1f;
         private Camera viewCamera;
         private Material captureMaterial;
@@ -34,7 +34,7 @@ namespace RadarWave
 
         private void OnEnable()
         {
-            var data = new IterationAtmosphereData();
+            var data = new SkyTextureLoader();
             try
             {
                 data.Load();

@@ -1,7 +1,8 @@
 #ifndef RADAR_WAVE_SURFACE_INCLUDED
 #define RADAR_WAVE_SURFACE_INCLUDED
 
-#include "Atmosphere.hlsl"
+#include "../Sky/SkyShaders/SkyRadiance.hlsl"
+#include "../Sky/Clouds/CloudShadowSampling.hlsl"
 
 #define RADAR_SWELL_COUNT 32
 #define OCEAN_FFT_SIZE 256.0
@@ -227,9 +228,7 @@ float3 SampleOceanSky(float3 direction, float mip)
 {
     [branch] if (_OceanSkyReflectionReady > 0.5)
         return max(0, SAMPLE_TEXTURECUBE_LOD(_OceanSkyReflection, sampler_OceanSkyReflection, direction, mip).rgb);
-    float3 transmission;
-    return max(0, IterationAtmosphereRadiance(_WorldSpaceCameraPos.y, direction,
-        _VoxelSunDirection, _VoxelRain, transmission));
+    return SkyRadiance(direction, _WorldSpaceCameraPos.y, 0.0);
 }
 
 // Sky radiance just above the horizon in the azimuth of the view ray.

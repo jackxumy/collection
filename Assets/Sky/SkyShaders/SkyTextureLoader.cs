@@ -6,7 +6,7 @@ namespace RadarWave
 {
     // Original IterationRP noise and combined atmosphere table. Texture formats
     // are explicitly linear: colour conversion would corrupt density/optical depth.
-    internal sealed class IterationAtmosphereData : IDisposable
+    internal sealed class SkyTextureLoader : IDisposable
     {
         const float Planet=6360f,Top=6420f,MoonStrength=.025f;
         public Texture3D Atmosphere { get; private set; }
@@ -16,19 +16,19 @@ namespace RadarWave
 
         public void Load()
         {
-            Atmosphere=LoadVolume("Atmosphere",512,128,33,GraphicsFormat.R16G16B16A16_SFloat,8,TextureWrapMode.Clamp,true);
-            BaseNoise=LoadVolume("CloudBase",128,128,128,GraphicsFormat.R8G8B8A8_UNorm,4,TextureWrapMode.Repeat,false);
-            DetailNoise=LoadVolume("CloudDetail",32,32,32,GraphicsFormat.R8G8B8A8_UNorm,4,TextureWrapMode.Repeat,false);
-            Shader.SetGlobalTexture("_IterationAtmosphereLUT",Atmosphere);
-            Shader.SetGlobalTexture("_IterationCloudBase",BaseNoise);
-            Shader.SetGlobalTexture("_IterationCloudDetail",DetailNoise);
+            Atmosphere=LoadVolume("Sky/AtmosphereScatteringLut",512,128,33,GraphicsFormat.R16G16B16A16_SFloat,8,TextureWrapMode.Clamp,true);
+            BaseNoise=LoadVolume("Clouds/CloudShapeNoise",128,128,128,GraphicsFormat.R8G8B8A8_UNorm,4,TextureWrapMode.Repeat,false);
+            DetailNoise=LoadVolume("Clouds/CloudErosionNoise",32,32,32,GraphicsFormat.R8G8B8A8_UNorm,4,TextureWrapMode.Repeat,false);
+            Shader.SetGlobalTexture("_AtmosphereScatteringLut",Atmosphere);
+            Shader.SetGlobalTexture("_CloudShapeNoise",BaseNoise);
+            Shader.SetGlobalTexture("_CloudErosionNoise",DetailNoise);
         }
         Texture3D LoadVolume(string name,int width,int height,int depth,GraphicsFormat format,int stride,TextureWrapMode wrap,bool keepLighting)
         {
-            var asset=Resources.Load<TextAsset>("IterationRP/"+name);
-            if(!asset) throw new InvalidOperationException("Missing IterationRP volume: "+name);
+            var asset=Resources.Load<TextAsset>(name);
+            if(!asset) throw new InvalidOperationException("Missing sky texture volume: "+name);
             byte[] bytes=asset.bytes;
-            if(bytes.Length!=width*height*depth*stride) throw new InvalidOperationException("Invalid IterationRP volume size: "+name);
+            if(bytes.Length!=width*height*depth*stride) throw new InvalidOperationException("Invalid sky texture volume size: "+name);
             if(keepLighting)
             {
                 // Only the final plane contains CPU sun/sky lighting data.
@@ -40,7 +40,7 @@ namespace RadarWave
             // retains its exact original table without mip averaging.
             bool noise=!keepLighting;
             var texture=new Texture3D(width,height,depth,format,noise ? TextureCreationFlags.MipChain : TextureCreationFlags.None)
-            { name="IterationRP "+name,wrapMode=wrap,filterMode=noise ? FilterMode.Trilinear : FilterMode.Bilinear };
+            { name=name,wrapMode=wrap,filterMode=noise ? FilterMode.Trilinear : FilterMode.Bilinear };
             texture.SetPixelData(bytes,0); texture.Apply(noise,true);
             Resources.UnloadAsset(asset);
             return texture;

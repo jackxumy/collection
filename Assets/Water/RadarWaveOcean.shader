@@ -64,7 +64,9 @@ Shader "Radar Wave/Ocean"
                 float pixelWidth = max(length(ddx(rest)), length(ddy(rest)));
 
                 SeaSample sea = evaluateSeaPixel(rest, pixelWidth);
-                float3 light = _VoxelDaylight > 0.03 ? _VoxelSunDirection : -_VoxelSunDirection;
+                float3 light = _VoxelDaylight > 0.03
+                    ? SkyApparentSunDirection(_VoxelSunDirection, GetCameraPositionWS().y)
+                    : -_VoxelSunDirection;
                 float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth);
                 color = ApplyOceanHaze(color, eye, distanceToEye);
 
