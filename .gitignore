@@ -1,0 +1,34 @@
+# Unity generated data and local editor settings
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+/[Bb]uild/
+/[Bb]uilds/
+/[Aa]rtifacts/
+/sysinfo.txt
+/crashlytics-build.properties
+
+# IDE caches and Unity-generated project files
+/.vs/
+/.idea/
+/*.csproj
+/*.sln
+/*.slnx
+*.csproj.user
+*.suo
+*.userprefs
+.vs/
+*.csproj
+*.sln
+*.meta
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Keep Assets, Packages, ProjectSettings, and Unity .meta files in Git.
