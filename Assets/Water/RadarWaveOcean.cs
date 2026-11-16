@@ -173,8 +173,8 @@ namespace RadarWave
             float swellHeight = hs * gain * Mathf.Clamp01(swellShare);
             float verticalMargin = BuildSwell(bins, swellHeight, tp, heading, current);
             float windSeaHeight = windSea.SignificantHeight();
-            // Choppy FFT crests reach roughly 1.5 Hs; horizontal excursions are similar.
-            verticalMargin += windSeaHeight * 1.5f;
+            // Allow for the peak gains of the transverse swell and wind envelopes.
+            verticalMargin = verticalMargin * 1.91f + windSeaHeight * 2.05f;
             fft?.Configure(windSea, heading + windSea.directionOffset);
             float halfSize = Mathf.Clamp(wavelength * 3f, 60f, 1200f);
             float horizon = horizonDistance;
@@ -281,7 +281,7 @@ namespace RadarWave
                 float bearing = heading + (crossing ? -63f : 0f);
                 Vector2 direction = Bearing(bearing + (random.Next() + random.Next() - 1f) * spread);
                 float omega = angularFrequency + k * Vector2.Dot(direction, current);
-                float orbit = Mathf.Min(amplitude * 0.7f, SwellSteepness / (SwellCount * k));
+                float orbit = Mathf.Min(amplitude * 0.6f, SwellSteepness / (1.91f * SwellCount * k));
                 swellWaves[i] = new Vector4(amplitude, k, omega, random.Next() * Tau);
                 swellDirections[i] = new Vector4(direction.x, direction.y, orbit, 0f);
             }

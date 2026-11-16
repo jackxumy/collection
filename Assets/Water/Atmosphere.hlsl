@@ -9,6 +9,7 @@ TEXTURE3D(_IterationCloudDetail); SAMPLER(sampler_IterationCloudDetail);
 float3 _VoxelSunColor,_VoxelSkyAmbient,_VoxelCloudLightColor,_VoxelCloudSkyColor;
 float _VoxelDaylight,_VoxelRain,_VoxelCloudCoverage,_VoxelTime,_VoxelReflectionPass;
 float _VoxelCloudSteps,_VoxelCloudDrawDistance;
+float _OceanSunStrength;
 float CloudDrawDistance() { return _VoxelCloudDrawDistance>0 ? _VoxelCloudDrawDistance:6000; }
 
 float PlanetLocalSkyWeight(float altitude)
@@ -26,14 +27,15 @@ float3 SkyRadiance(float3 d, float altitude, float discWeight)
     float mu=dot(d,_VoxelSunDirection);
     // A luminous photosphere, independent of the atmosphere's altitude-dependent
     // Mie halo. Filter only the rim; a broad radial fade makes the sun look dull.
-    // Keep the existing angular radius (roughly 1.7 degrees).
-    float sunEdge=1-4.5e-4;
+    // The sun has an angular radius of about 0.27 degrees.
+    const float sunAngle=1.08e-5; // 1 - cos(0.27 degrees)
+    float sunEdge=1-sunAngle;
     float sunFilter=max(fwidth(mu),1e-7);
     float sun=smoothstep(sunEdge-sunFilter,sunEdge+sunFilter,mu);
-    float sunRadius2=saturate((1-mu)/4.5e-4);
+    float sunRadius2=saturate((1-mu)/sunAngle);
     float photosphere=lerp(.65,1,sqrt(1-sunRadius2));
     float moon=saturate((-mu-(1-4.5e-4))*(1e5/9)); moon=moon*moon*(3-2*moon); moon*=moon;
-    float3 celestial=float3(1.1114,.9756,.9133)*sun*photosphere*160;
+    float3 celestial=float3(1.1114,.9756,.9133)*sun*photosphere*(160*max(1,_OceanSunStrength));
     celestial+=float3(.8886,1.0019,1.3095)*moon*IterationMoonStrength*36;
     celestial*=discWeight;
     float night=1-smoothstep(-.18,.04,_VoxelSunDirection.y);

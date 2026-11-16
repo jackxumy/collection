@@ -7,12 +7,13 @@ namespace RadarWave
     [DisallowMultipleComponent]
     public sealed class WorldEngineSkyEnvironment : MonoBehaviour
     {
-        [SerializeField, Range(0f, 1f)] private float timeOfDay = 0.34f;
+        [SerializeField, Range(0f, 1f)] private float timeOfDay = 0.302f;
         [SerializeField] private Light sun;
         [SerializeField] private Shader reflectionShader;
 
         private const float CloudBase = 144f;
         private const float CloudTop = 240f;
+        private const float SunStrength = 1.65f;
         private const int ReflectionSize = 256;
         private static readonly Vector3[] FaceForward =
         {
@@ -82,14 +83,15 @@ namespace RadarWave
             float daylight = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(-0.08f, 0.25f, direction.y));
             float night = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(-0.18f, 0.04f, direction.y));
             atmosphere.Lighting(transform.position.y, direction, out Color solar, out Color lunar, out _);
-            Color direct = daylight > 0.03f ? solar : lunar * 3f;
+            Color direct = daylight > 0.03f ? solar * SunStrength : lunar * 3f;
             atmosphere.Lighting((CloudBase + CloudTop) * 0.5f, direction,
                 out Color cloudSolar, out Color cloudLunar, out Color cloudSky);
 
             Shader.SetGlobalVector("_VoxelSunDirection", direction);
             Shader.SetGlobalVector("_VoxelSunColor", direct);
+            Shader.SetGlobalFloat("_OceanSunStrength", SunStrength);
             Shader.SetGlobalFloat("_VoxelDaylight", daylight);
-            Shader.SetGlobalVector("_VoxelCloudLightColor", daylight > 0.03f ? cloudSolar : cloudLunar * 3f);
+            Shader.SetGlobalVector("_VoxelCloudLightColor", daylight > 0.03f ? cloudSolar * SunStrength : cloudLunar * 3f);
             Shader.SetGlobalVector("_VoxelCloudSkyColor", cloudSky + new Color(0.035f, 0.05f, 0.08f) * night);
 
             if (sun != null && Application.IsPlaying(gameObject))
