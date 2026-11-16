@@ -13,7 +13,7 @@ namespace RadarWave
         [Tooltip("Fetch, the open-water distance the wind has blown over (km).")]
         [Range(1f, 1000f)] public float fetchKm = 80f;
         [Tooltip("Wind direction relative to the swell (degrees).")]
-        [Range(-180f, 180f)] public float directionOffset = 20f;
+        [Range(-180f, 180f)] public float directionOffset = 42f;
         [Range(1f, 7f)] public float peakEnhancement = 3.3f;
         [Range(0f, 3f)] public float amplitude = 1f;
         [Tooltip("Horizontal displacement scale. Sharpens crests and flattens troughs.")]

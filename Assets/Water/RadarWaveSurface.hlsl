@@ -71,6 +71,25 @@ void addGerstner(float2 rest, float4 wave, float3 directionAndOrbit, inout float
     position += float3(horizontal.x, wave.x * sine, horizontal.y);
 }
 
+// Slowly varying phase offsets curve the tile over the world. Keep the Jacobian
+// for filtering the vertex displacement and differentiating the same field in the fragment.
+float2 windSeaCoordinates(float2 rest, out float2 dRestX, out float2 dRestZ)
+{
+    const float2 k0 = float2(0.041, 0.024);
+    const float2 k1 = float2(-0.018, 0.061);
+    const float2 k2 = float2(0.057, -0.033);
+    const float2 offset0 = float2(3.6, -2.1);
+    const float2 offset1 = float2(4.5, 1.4);
+    const float2 offset2 = float2(-1.5, 2.8);
+    float s0, s1, s2, c0, c1, c2;
+    sincos(dot(rest, k0), s0, c0);
+    sincos(dot(rest, k1) + 1.7, s1, c1);
+    sincos(dot(rest, k2) - 0.8, s2, c2);
+    dRestX = float2(1, 0) + offset0 * (k0.x * c0) + offset1 * (k1.x * c1) + offset2 * (k2.x * c2);
+    dRestZ = float2(0, 1) + offset0 * (k0.y * c0) + offset1 * (k1.y * c1) + offset2 * (k2.y * c2);
+    return rest + offset0 * s0 + offset1 * s1 + offset2 * s2;
+}
+
 // Choppy FFT displacement, prefiltered to the vertex spacing so the grid does not alias.
 float3 fftDisplacement(float2 rest, float spacing)
 {
@@ -92,7 +111,10 @@ void displaceSea(inout float3 position)
     [loop]
     for (int i = 0; i < RADAR_SWELL_COUNT; i++)
         addGerstner(rest, _SwellWaves[i], _SwellDirections[i].xyz, position);
-    position += fftDisplacement(rest, _GridSpacing);
+    float2 dRestX, dRestZ;
+    float2 windRest = windSeaCoordinates(rest, dRestX, dRestZ);
+    float spacing = _GridSpacing * max(length(dRestX), length(dRestZ));
+    position += fftDisplacement(windRest, spacing);
 }
 
 // Analytic Gerstner derivatives, band-limited by the pixel footprint. Waves that cannot be
@@ -126,10 +148,12 @@ void accumulateWave(float2 rest, float4 wave, float3 directionAndOrbit, float pi
     float4 slopes = SAMPLE_TEXTURE2D(_OceanFFTSlopes##index, sampler_OceanFFTDisplacement0, uv); \
     float4 moments = SAMPLE_TEXTURE2D(_OceanFFTExtra##index, sampler_OceanFFTDisplacement0, uv); \
     height += SAMPLE_TEXTURE2D(_OceanFFTDisplacement##index, sampler_OceanFFTDisplacement0, uv).y * (weight); \
-    tangentX += float3(slopes.z, slopes.x, moments.z) * (weight); \
-    tangentZ += float3(moments.z, slopes.y, slopes.w) * (weight); \
-    lostVariance += (max(0.0, moments.x - slopes.x * slopes.x) + max(0.0, moments.y - slopes.y * slopes.y)) \
-                  * (weight) * (weight); \
+    float3 derivativeX = float3(slopes.z, slopes.x, moments.z); \
+    float3 derivativeZ = float3(moments.z, slopes.y, slopes.w); \
+    tangentX += (derivativeX * dRestX.x + derivativeZ * dRestX.y) * (weight); \
+    tangentZ += (derivativeX * dRestZ.x + derivativeZ * dRestZ.y) * (weight); \
+    float2 variance = max(0.0, moments.xy - slopes.xy * slopes.xy); \
+    lostVariance += dot(variance, dRestX * dRestX + dRestZ * dRestZ) * (weight) * (weight); \
 }
 
 SeaSample evaluateSeaPixel(float2 rest, float pixelWidth, float gust)
@@ -146,10 +170,12 @@ SeaSample evaluateSeaPixel(float2 rest, float pixelWidth, float gust)
     // Gusts roughen the short cascades only; the long wind sea is not affected by local gusts.
     float enabled = _OceanFFTInvLengths.w;
     float3 uvScale = _OceanFFTInvLengths.xyz;
-    OCEAN_FFT_CASCADE(0, rest * uvScale.x, enabled)
+    float2 dRestX, dRestZ;
+    float2 windRest = windSeaCoordinates(rest, dRestX, dRestZ);
+    OCEAN_FFT_CASCADE(0, windRest * uvScale.x, enabled)
     // The capillary cascade is toned down: at full strength it reads as noise up close.
-    OCEAN_FFT_CASCADE(1, rest * uvScale.y, enabled * lerp(1.0, gust, 0.35))
-    OCEAN_FFT_CASCADE(2, rest * uvScale.z, enabled * _CapillaryStrength * lerp(1.0, gust, 0.6))
+    OCEAN_FFT_CASCADE(1, windRest * uvScale.y, enabled * lerp(1.0, gust, 0.35))
+    OCEAN_FFT_CASCADE(2, windRest * uvScale.z, enabled * _CapillaryStrength * lerp(1.0, gust, 0.6))
 
     SeaSample sea;
     sea.normal = SafeNormalize(cross(tangentZ, tangentX));

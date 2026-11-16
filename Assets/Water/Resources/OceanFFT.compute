@@ -73,7 +73,7 @@ float Jonswap(float omega)
 }
 
 // Donelan-Banner style cos^2s spreading, narrowest at the peak, broader for short waves.
-// A small isotropic floor keeps short crests broken instead of parallel.
+// Spread part of the energy across oblique directions to break parallel crests.
 float Spreading(float omega, float cosTheta)
 {
     float peak = PeakOmega();
@@ -84,7 +84,7 @@ float Spreading(float omega, float cosTheta)
     s = clamp(s, 0.3, 40.0);
     // cos^2s(theta/2) = ((1 + cos theta) / 2)^s; Gamma ratio approximated by (s + 1/4)^-1/2.
     float d = pow(saturate(0.5 + 0.5 * cosTheta), s) * sqrt(s + 0.25) / (2.0 * sqrt(PI_F));
-    return lerp(d, 1.0 / TAU, 0.08);
+    return lerp(d, 1.0 / TAU, 0.25);
 }
 
 float2 InitialAmplitude(int2 index)

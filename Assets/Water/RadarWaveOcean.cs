@@ -274,7 +274,12 @@ namespace RadarWave
                     ((float)((target - consumed) / bin.Energy) - 0.5f) * bin.Width);
                 float angularFrequency = Tau * frequency;
                 float k = angularFrequency * angularFrequency / Gravity;
-                Vector2 direction = Bearing(heading + (random.Next() + random.Next() - 1f) * 40f);
+                // Give one quarter of the swell energy to a crossing system while preserving
+                // the period distribution and total variance supplied by the radar spectrum.
+                bool crossing = i % 4 == 1;
+                float spread = crossing ? 36f : 50f;
+                float bearing = heading + (crossing ? -63f : 0f);
+                Vector2 direction = Bearing(bearing + (random.Next() + random.Next() - 1f) * spread);
                 float omega = angularFrequency + k * Vector2.Dot(direction, current);
                 float orbit = Mathf.Min(amplitude * 0.7f, SwellSteepness / (SwellCount * k));
                 swellWaves[i] = new Vector4(amplitude, k, omega, random.Next() * Tau);
