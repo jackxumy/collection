@@ -5,7 +5,8 @@ Shader "Radar Wave/Ocean"
         [Toggle] _HorizonFade ("Blend into sky at horizon", Float) = 1
         _Roughness ("Reflection roughness", Range(0.08, 0.65)) = 0.18
         _ScatterColor ("Water scatter albedo (linear RGB)", Vector) = (0.006, 0.042, 0.075, 0)
-        _Sparkle ("Sun glitter", Range(0, 1)) = 0.85
+        _Sparkle ("Sun glitter", Range(0, 1)) = 0.6
+        _CapillaryStrength ("Capillary ripples (smallest waves)", Range(0, 1)) = 0.45
         _SubsurfaceStrength ("Crest subsurface scattering", Range(0, 12)) = 2.5
         _HazeDensity ("Marine haze extinction (1/km)", Range(0, 1)) = 0.08
     }

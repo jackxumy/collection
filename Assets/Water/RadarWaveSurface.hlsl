@@ -34,6 +34,7 @@ CBUFFER_START(UnityPerMaterial)
     float _SubsurfaceStrength;
     float _HazeDensity;
     float _Sparkle;
+    float _CapillaryStrength;
 CBUFFER_END
 
 // Sine-free hash adapted from Dave Hoskins.
@@ -146,8 +147,9 @@ SeaSample evaluateSeaPixel(float2 rest, float pixelWidth, float gust)
     float enabled = _OceanFFTInvLengths.w;
     float3 uvScale = _OceanFFTInvLengths.xyz;
     OCEAN_FFT_CASCADE(0, rest * uvScale.x, enabled)
-    OCEAN_FFT_CASCADE(1, rest * uvScale.y, enabled * lerp(1.0, gust, 0.5))
-    OCEAN_FFT_CASCADE(2, rest * uvScale.z, enabled * gust)
+    // The capillary cascade is toned down: at full strength it reads as noise up close.
+    OCEAN_FFT_CASCADE(1, rest * uvScale.y, enabled * lerp(1.0, gust, 0.35))
+    OCEAN_FFT_CASCADE(2, rest * uvScale.z, enabled * _CapillaryStrength * lerp(1.0, gust, 0.6))
 
     SeaSample sea;
     sea.normal = SafeNormalize(cross(tangentZ, tangentX));
@@ -211,7 +213,7 @@ float sparkleCells(float2 rest, float cellSize, float density)
     float2 p = rest / cellSize;
     float2 cell = floor(p);
     float seed = rippleHash(cell + 0.37);
-    float clock = _Time.y * 6.0 + seed * 17.0;
+    float clock = _Time.y * 2.5 + seed * 17.0;
     float flash = rippleHash(cell * 1.7 + floor(clock) * 0.913);
     float lit = step(flash, density);
     float2 center = 0.5 + (float2(seed, rippleHash(cell + 7.1)) - 0.5) * 0.2;
@@ -223,7 +225,8 @@ float sparkleCells(float2 rest, float cellSize, float density)
 
 float sparkle(float2 rest, float pixelWidth, float density)
 {
-    float level = log2(max(pixelWidth * 2.0, 0.05));
+    // Flashes span a few pixels and at least ~12 cm, so they read as glints rather than grain.
+    float level = log2(max(pixelWidth * 4.0, 0.12));
     float base = floor(level);
     float fine = sparkleCells(rest, exp2(base), density);
     float coarse = sparkleCells(rest + 31.7, exp2(base + 1.0), density);
@@ -275,19 +278,21 @@ float3 ShadeOcean(SeaSample sea, float3 normal, float lostVariance, float2 rest,
     float3 slopeError = normal - halfDirection;
     float3 dx = ddx(slopeError);
     float3 dy = ddy(slopeError);
-    float facetWidth = lerp(0.015, 0.034, _Roughness);
+    float facetWidth = lerp(0.026, 0.05, _Roughness);
     float facetVariance = facetWidth * facetWidth;
     float variance = facetVariance + 0.14 * max(dot(dx, dx), dot(dy, dy)) + lostVariance;
     float aligned = exp2(-dot(slopeError, slopeError) / variance);
     float glint = aligned * (facetVariance / variance);
     // Break the averaged lobe into discrete flashes where facets are unresolved.
-    float glitter = _Sparkle * saturate(lostVariance * 60.0 + 0.25);
+    // Up close the resolved waves already produce real highlights; flashes stand in only for
+    // facets that are smaller than a pixel.
+    float glitter = _Sparkle * saturate(lostVariance * 40.0);
     float flashes = sparkle(rest, pixelWidth, saturate(aligned * 0.5));
     glint *= lerp(1.0, min(flashes, 60.0), glitter);
     glint *= smoothstep(0.0, 0.13, nDotL) * smoothstep(0.0, 0.10, nDotV);
     float glintFresnel = 0.02 + 0.98 * pow(1.0 - saturate(dot(view, halfDirection)), 5.0);
     glint *= lerp(1.0, 3.0, saturate((glintFresnel - 0.02) * 5.0));
-    return color + sunIrradiance * glint * 0.52;
+    return color + sunIrradiance * glint * 0.42;
 }
 
 #endif
