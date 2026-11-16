@@ -1,0 +1,192 @@
+// Tessendorf FFT ocean: JONSWAP wind sea, Donelan-Banner directional spreading, choppy
+// displacement. One patch per dispatch group; three cascades with incommensurate sizes are
+// driven from RadarWave.OceanFFT so their tiling periods never line up.
+#pragma kernel InitSpectrum
+#pragma kernel TimeSpectrum
+#pragma kernel FFTRows
+#pragma kernel FFTColumns
+#pragma kernel Resolve
+
+#define SIZE 256
+#define LOG2_SIZE 8
+
+static const float G = 9.81;
+static const float SURFACE_TENSION = 7.4e-5; // sigma / rho, m^3 s^-2
+static const float TAU = 6.28318530718;
+static const float PI_F = 3.14159265359;
+
+uint _Seed;
+float _Length;
+float _KMin;
+float _KMax;
+float _WindSpeed;
+float _Fetch;
+float2 _WindDirection;
+float _PeakEnhancement;
+float _Amplitude;
+float _SimulationTime;
+float _Choppiness;
+
+RWTexture2D<float4> _H0;
+RWTexture2D<float4> _SpectrumA;
+RWTexture2D<float4> _SpectrumB;
+RWTexture2D<float4> _Target;
+RWTexture2D<float4> _Displacement;
+RWTexture2D<float4> _Slopes;
+RWTexture2D<float4> _Extra;
+
+uint Hash(uint x)
+{
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float Uniform01(uint x) { return (Hash(x) >> 8) * (1.0 / 16777216.0); }
+
+float2 Gaussian(uint2 index)
+{
+    uint seed = Hash(index.x + Hash(index.y + Hash(_Seed)));
+    float u1 = max(Uniform01(seed), 1e-7);
+    float u2 = Uniform01(seed ^ 0x9e3779b9u);
+    float radius = sqrt(-2.0 * log(u1));
+    return radius * float2(cos(TAU * u2), sin(TAU * u2));
+}
+
+float2 WaveVector(int2 index) { return (float2(index) - SIZE / 2) * (TAU / _Length); }
+float Omega(float k) { return sqrt(G * k + SURFACE_TENSION * k * k * k); }
+float PeakOmega() { return 22.0 * pow(G * G / (_WindSpeed * _Fetch), 1.0 / 3.0); }
+
+// Fetch-limited JONSWAP frequency spectrum S(omega), m^2 s.
+float Jonswap(float omega)
+{
+    float alpha = 0.076 * pow(_WindSpeed * _WindSpeed / (_Fetch * G), 0.22);
+    float peak = PeakOmega();
+    float sigma = omega <= peak ? 0.07 : 0.09;
+    float r = exp(-(omega - peak) * (omega - peak) / (2.0 * sigma * sigma * peak * peak));
+    return alpha * G * G / pow(omega, 5.0) * exp(-1.25 * pow(peak / omega, 4.0)) * pow(_PeakEnhancement, r);
+}
+
+// Donelan-Banner style cos^2s spreading, narrowest at the peak, broader for short waves.
+// A small isotropic floor keeps short crests broken instead of parallel.
+float Spreading(float omega, float cosTheta)
+{
+    float peak = PeakOmega();
+    float ratio = omega / peak;
+    float s = ratio < 1.0
+        ? 6.97 * pow(ratio, 4.06)
+        : 9.77 * pow(ratio, -2.33 - 1.45 * (_WindSpeed * peak / G - 1.17));
+    s = clamp(s, 0.3, 40.0);
+    // cos^2s(theta/2) = ((1 + cos theta) / 2)^s; Gamma ratio approximated by (s + 1/4)^-1/2.
+    float d = pow(saturate(0.5 + 0.5 * cosTheta), s) * sqrt(s + 0.25) / (2.0 * sqrt(PI_F));
+    return lerp(d, 1.0 / TAU, 0.08);
+}
+
+float2 InitialAmplitude(int2 index)
+{
+    // The Nyquist row and column have no conjugate partner; keep them empty so every
+    // packed field stays Hermitian and the two real outputs of each FFT do not leak.
+    if (index.x == 0 || index.y == 0)
+        return 0;
+    float2 k = WaveVector(index);
+    float kLength = length(k);
+    if (kLength < 1e-6 || kLength < _KMin || kLength >= _KMax)
+        return 0;
+    float omega = Omega(kLength);
+    float dOmegadk = (G + 3.0 * SURFACE_TENSION * kLength * kLength) / (2.0 * omega);
+    float density = Jonswap(omega) * Spreading(omega, dot(k / kLength, _WindDirection)) * dOmegadk / kLength;
+    float deltaK = TAU / _Length;
+    // E|h0|^2 = S(k) dk^2 / 2 so the surface variance equals the spectrum integral.
+    return Gaussian(uint2(index)) * (0.5 * deltaK * sqrt(max(density, 0.0)) * _Amplitude);
+}
+
+[numthreads(8, 8, 1)]
+void InitSpectrum(uint3 id : SV_DispatchThreadID)
+{
+    int2 index = int2(id.xy);
+    int2 mirrored = (SIZE - index) % SIZE;
+    float2 h = InitialAmplitude(index);
+    float2 hMinus = InitialAmplitude(mirrored);
+    _H0[id.xy] = float4(h, hMinus.x, -hMinus.y);
+}
+
+float2 ComplexMultiply(float2 a, float2 b) { return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+// Two real-valued fields share one complex inverse FFT: a + i b.
+float2 Pack(float2 a, float2 b) { return float2(a.x - b.y, a.y + b.x); }
+
+[numthreads(8, 8, 1)]
+void TimeSpectrum(uint3 id : SV_DispatchThreadID)
+{
+    float4 h0 = _H0[id.xy];
+    float2 k = WaveVector(int2(id.xy));
+    float kLength = max(length(k), 1e-6);
+    float phase = Omega(kLength) * _SimulationTime;
+    float2 rotation = float2(cos(phase), sin(phase));
+    float2 h = ComplexMultiply(h0.xy, rotation) + ComplexMultiply(h0.zw, float2(rotation.x, -rotation.y));
+    float2 ih = float2(-h.y, h.x);
+    float2 kUnit = k / kLength;
+
+    float2 displacementX = -ih * kUnit.x;
+    float2 displacementZ = -ih * kUnit.y;
+    float2 heightX = ih * k.x;
+    float2 heightZ = ih * k.y;
+    float2 displacementXX = h * (k.x * kUnit.x);
+    float2 displacementZZ = h * (k.y * kUnit.y);
+    float2 displacementXZ = h * (k.x * kUnit.y);
+
+    _SpectrumA[id.xy] = float4(Pack(displacementX, h), Pack(displacementZ, displacementXX));
+    _SpectrumB[id.xy] = float4(Pack(heightX, heightZ), Pack(displacementZZ, displacementXZ));
+}
+
+groupshared float4 _Buffer[2][SIZE];
+
+// Radix-2 decimation-in-time inverse FFT of one line, two complex values per element.
+float4 InverseFFT(uint i, float4 value)
+{
+    _Buffer[0][reversebits(i) >> (32 - LOG2_SIZE)] = value;
+    GroupMemoryBarrierWithGroupSync();
+    uint source = 0;
+    [unroll]
+    for (uint stage = 0; stage < LOG2_SIZE; stage++)
+    {
+        uint span = 1u << stage;
+        uint j = i & (2u * span - 1u);
+        uint start = i - j;
+        uint m = j & (span - 1u);
+        float4 even = _Buffer[source][start + m];
+        float4 odd = _Buffer[source][start + m + span];
+        float angle = TAU * m / (2.0 * span);
+        float2 twiddle = float2(cos(angle), sin(angle));
+        float4 rotated = float4(ComplexMultiply(twiddle, odd.xy), ComplexMultiply(twiddle, odd.zw));
+        _Buffer[1 - source][i] = j < span ? even + rotated : even - rotated;
+        GroupMemoryBarrierWithGroupSync();
+        source = 1 - source;
+    }
+    return _Buffer[source][i];
+}
+
+[numthreads(SIZE, 1, 1)]
+void FFTRows(uint3 id : SV_DispatchThreadID)
+{
+    _Target[id.xy] = InverseFFT(id.x, _Target[id.xy]);
+}
+
+[numthreads(1, SIZE, 1)]
+void FFTColumns(uint3 id : SV_DispatchThreadID)
+{
+    _Target[id.xy] = InverseFFT(id.y, _Target[id.xy]);
+}
+
+[numthreads(8, 8, 1)]
+void Resolve(uint3 id : SV_DispatchThreadID)
+{
+    // The spectrum is stored centred on k = 0, which shifts the result by (-1)^(x+y).
+    float parity = ((id.x + id.y) & 1u) ? -1.0 : 1.0;
+    float4 a = _SpectrumA[id.xy] * parity; // Dx, h, Dz, dDx/dx
+    float4 b = _SpectrumB[id.xy] * parity; // dh/dx, dh/dz, dDz/dz, dDx/dz
+    _Displacement[id.xy] = float4(a.x * _Choppiness, a.y, a.z * _Choppiness, 0.0);
+    _Slopes[id.xy] = float4(b.x, b.y, a.w * _Choppiness, b.z * _Choppiness);
+    // Squared slopes: their mip averages minus the squared mean slope give sub-pixel roughness.
+    _Extra[id.xy] = float4(b.x * b.x, b.y * b.y, b.w * _Choppiness, 0.0);
+}

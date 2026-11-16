@@ -176,7 +176,7 @@ Camera:
     width: 1
     height: 1
   near clip plane: 0.3
-  far clip plane: 1000
+  far clip plane: 20000
   field of view: 60
   orthographic: 0
   orthographic size: 5
@@ -202,14 +202,14 @@ Transform:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 330585543}
-  m_LocalRotation: {x: 0.06461876510070808, y: -0.3817462407361536, z: 0.02676596888851452, w: 0.9216169517701664}
-  m_LocalPosition: {x: 43.29116417190067, y: 8.627654343186638, z: -43.29116417190067}
+  m_LocalRotation: {x: 0.054159098235944156, y: -0.3820253270267269, z: 0.022433433015224838, w: 0.922290725677941}
+  m_LocalPosition: {x: 27, y: 4.5, z: -27}
   m_LocalScale: {x: 1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
   m_Children: []
   m_Father: {fileID: 0}
   m_RootOrder: 0
-  m_LocalEulerAnglesHint: {x: 8.021409, y: -45, z: 0}
+  m_LocalEulerAnglesHint: {x: 6.721369339369456, y: -45, z: 0}
 --- !u!114 &330585547
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -272,6 +272,7 @@ MonoBehaviour:
   m_EditorClassIdentifier:
   timeOfDay: 0.34
   sun: {fileID: 410087040}
+  reflectionShader: {fileID: 4800000, guid: c90b09a25a274faebab384eea9835d1f, type: 3}
 --- !u!1 &410087039
 GameObject:
   m_ObjectHideFlags: 0
@@ -520,6 +521,6 @@ MonoBehaviour:
       frequencyResolution: 0
       frequencies: []
       density: []
-  displayGain: 8
+  displayGain: 1.65
   meshSegments: 384
   followCamera: {fileID: 330585546}

@@ -17,10 +17,10 @@ float PlanetLocalSkyWeight(float altitude)
     return _PlanetAtmosphere.z>0 ? 1-smoothstep(scale,3*scale,max(0,altitude)) : 0;
 }
 
-float3 SkyRadiance(float3 d)
+float3 SkyRadiance(float3 d, float altitude, float discWeight)
 {
     float3 transmission;
-    float3 sky=IterationAtmosphereRadiance(_WorldSpaceCameraPos.y,d,_VoxelSunDirection,_VoxelRain,transmission);
+    float3 sky=IterationAtmosphereRadiance(altitude,d,_VoxelSunDirection,_VoxelRain,transmission);
     // Sky_Overworld_FS: celestial bodies are attenuated by the same atmosphere;
     // cloud transmittance is applied later when composing the cloud volume.
     float mu=dot(d,_VoxelSunDirection);
@@ -35,6 +35,7 @@ float3 SkyRadiance(float3 d)
     float moon=saturate((-mu-(1-4.5e-4))*(1e5/9)); moon=moon*moon*(3-2*moon); moon*=moon;
     float3 celestial=float3(1.1114,.9756,.9133)*sun*photosphere*160;
     celestial+=float3(.8886,1.0019,1.3095)*moon*IterationMoonStrength*36;
+    celestial*=discWeight;
     float night=1-smoothstep(-.18,.04,_VoxelSunDirection.y);
     sky=lerp(sky,max(sky*2,float3(.012,.022,.045)*lerp(.65,1,saturate(d.y))),night);
     float2 starUV=float2(atan2(d.z,d.x),asin(clamp(d.y,-1,1)))*150;
@@ -51,10 +52,11 @@ float3 SkyRadiance(float3 d)
         // Preserve the local sky under the clouds before transitioning to space.
         float spaceStar=step(.994,random)*(1-smoothstep(starRadius-starFilter,starRadius+starFilter,starDistance));
         float3 space=celestial+spaceStar*float3(.7,.8,1)*(1-night);
-        result=lerp(space,result,PlanetLocalSkyWeight(_WorldSpaceCameraPos.y));
+        result=lerp(space,result,PlanetLocalSkyWeight(altitude));
     }
     return result;
 }
+float3 SkyRadiance(float3 d) { return SkyRadiance(d, _WorldSpaceCameraPos.y, 1.0); }
 float IterationCurve(float x) { x=saturate(x); return x*x*(3-2*x); }
 float IterationCurveTop(float x) { x=saturate(x)-1; return 1-x*x; }
 float IterationRemap(float v,float a,float b) { return saturate((v-a)/max(b-a,1e-5)); }

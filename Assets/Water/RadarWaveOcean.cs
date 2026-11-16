@@ -12,12 +12,10 @@ namespace RadarWave
     public sealed class RadarWaveOcean : MonoBehaviour
     {
         private const int SwellCount = 32;
-        private const int WindCount = 12;
         private const float Gravity = 9.81f;
         private const float Tau = 2f * Mathf.PI;
-        // Unit chop statistics from SeascapeView.tsx's deterministic calibration.
-        private const float ChopMean = 1.1769141f;
-        private const float ChopDeviation = 0.5257025f;
+        private const float SwellSteepness = 0.28f;
+        private const int SkirtRings = 32;
 
         [Serializable]
         public struct SeaState
@@ -46,30 +44,36 @@ namespace RadarWave
             currentSpeed = 0.25f,
             currentToDegrees = 90f
         };
-        [SerializeField, Range(0.1f, 16f)] private float displayGain = 8f;
+        [SerializeField, Range(0.1f, 16f)] private float displayGain = 1.65f;
+        [Tooltip("Fraction of the displayed height carried by the long-crested Gerstner swell. " +
+                 "The short-crested wind sea comes from the FFT simulation.")]
+        [SerializeField, Range(0f, 1f)] private float swellShare = 0.55f;
+        [SerializeField] private WindSeaSettings windSea = new WindSeaSettings();
         [SerializeField, Range(32, 512)] private int meshSegments = 384;
         [SerializeField] private Transform followCamera;
+        [Tooltip("Flat, per-pixel shaded sea beyond the displaced grid, out to this distance (m).")]
+        [SerializeField, Min(0f)] private float horizonDistance = 18000f;
 
         private static readonly int SwellWavesId = Shader.PropertyToID("_SwellWaves");
         private static readonly int SwellDirectionsId = Shader.PropertyToID("_SwellDirections");
-        private static readonly int WindWavesId = Shader.PropertyToID("_WindWaves");
-        private static readonly int WindDirectionsId = Shader.PropertyToID("_WindDirections");
+        private static readonly int GridSpacingId = Shader.PropertyToID("_GridSpacing");
         private static readonly int WaveSettingsId = Shader.PropertyToID("_WaveSettings");
-        private static readonly int ChopSettingsId = Shader.PropertyToID("_ChopSettings");
+        private static readonly int WaveHeightScaleId = Shader.PropertyToID("_WaveHeightScale");
 
         private readonly Vector4[] swellWaves = new Vector4[SwellCount];
         private readonly Vector4[] swellDirections = new Vector4[SwellCount];
-        private readonly Vector4[] windWaves = new Vector4[WindCount];
-        private readonly Vector4[] windDirections = new Vector4[WindCount];
 
         private MeshFilter meshFilter;
         private MeshRenderer meshRenderer;
         private Mesh mesh;
         private MaterialPropertyBlock properties;
         private float meshHalfSize;
+        private float meshHorizon;
         private int builtSegments;
         private bool dirty;
         private Vector3 gridOrigin;
+        private OceanFFT fft;
+        private CommandBuffer fftCommands;
 
         public void SetSeaState(SeaState state)
         {
@@ -84,7 +88,34 @@ namespace RadarWave
             meshFilter = GetComponent<MeshFilter>();
             meshRenderer = GetComponent<MeshRenderer>();
             properties = new MaterialPropertyBlock();
+            CreateFFT();
             Refresh();
+        }
+
+        private void CreateFFT()
+        {
+            var compute = Resources.Load<ComputeShader>("OceanFFT");
+            if (compute == null || !OceanFFT.Supported)
+            {
+                Shader.SetGlobalVector("_OceanFFTInvLengths", Vector4.zero);
+                Debug.LogWarning("Ocean FFT unavailable; rendering Gerstner swell only.", this);
+                return;
+            }
+
+            fft = new OceanFFT(compute);
+            fftCommands = new CommandBuffer { name = "Ocean FFT" };
+            RenderPipelineManager.beginContextRendering += SimulateFFT;
+        }
+
+        private void SimulateFFT(ScriptableRenderContext context, List<Camera> cameras)
+        {
+            if (fft == null)
+                return;
+            float time = Application.isPlaying ? Time.timeSinceLevelLoad : Time.realtimeSinceStartup;
+            fftCommands.Clear();
+            fft.Simulate(fftCommands, time);
+            context.ExecuteCommandBuffer(fftCommands);
+            fftCommands.Clear();
         }
 
         private void OnValidate()
@@ -115,6 +146,11 @@ namespace RadarWave
 
         private void OnDisable()
         {
+            RenderPipelineManager.beginContextRendering -= SimulateFFT;
+            fft?.Dispose();
+            fft = null;
+            fftCommands?.Release();
+            fftCommands = null;
             ReleaseMesh();
         }
 
@@ -134,24 +170,27 @@ namespace RadarWave
             float heading = seaState.waveFromDegrees + 180f;
             Vector2 direction = Bearing(heading);
             Vector2 current = Bearing(seaState.currentToDegrees) * Mathf.Max(0f, seaState.currentSpeed);
-            float swellAmplitude = hs * gain * 0.5f;
-            float chopHeight = hs * gain * 0.03f / (4f * ChopDeviation);
-            float chopWavelength = wavelength * 0.25f;
-
-            float verticalMargin = BuildSwell(bins, hs, tp, gain, heading, current);
-            float windHeight = BuildWind(wavelength, hs, tp, heading, current);
-            verticalMargin += 1.3f * (windHeight + 3f * chopHeight);
+            float swellHeight = hs * gain * Mathf.Clamp01(swellShare);
+            float verticalMargin = BuildSwell(bins, swellHeight, tp, heading, current);
+            float windSeaHeight = windSea.SignificantHeight();
+            // Choppy FFT crests reach roughly 1.5 Hs; horizontal excursions are similar.
+            verticalMargin += windSeaHeight * 1.5f;
+            fft?.Configure(windSea, heading + windSea.directionOffset);
             float halfSize = Mathf.Clamp(wavelength * 3f, 60f, 1200f);
-            UpdateMesh(halfSize, verticalMargin);
+            float horizon = horizonDistance;
+            if (followCamera != null && followCamera.TryGetComponent(out Camera viewCamera))
+                horizon = Mathf.Min(horizon, viewCamera.farClipPlane * 0.95f);
+            horizon = Mathf.Max(horizon, halfSize);
+            UpdateMesh(halfSize, horizon, verticalMargin);
 
             meshRenderer.GetPropertyBlock(properties);
             properties.SetVectorArray(SwellWavesId, swellWaves);
             properties.SetVectorArray(SwellDirectionsId, swellDirections);
-            properties.SetVectorArray(WindWavesId, windWaves);
-            properties.SetVectorArray(WindDirectionsId, windDirections);
-            properties.SetVector(WaveSettingsId, new Vector4(swellAmplitude, direction.x, direction.y, halfSize));
-            properties.SetVector(ChopSettingsId, new Vector4(chopHeight, ChopMean * chopHeight,
-                Mathf.PI / chopWavelength, Mathf.Sqrt(Gravity * chopWavelength / Tau)));
+            properties.SetVector(WaveSettingsId, new Vector4(direction.x, direction.y, halfSize, horizon));
+            // Two standard deviations of the combined (independent) swell and wind-sea heights.
+            properties.SetFloat(WaveHeightScaleId,
+                0.5f * Mathf.Sqrt(swellHeight * swellHeight + windSeaHeight * windSeaHeight) + 1e-3f);
+            properties.SetFloat(GridSpacingId, 2f * halfSize / Mathf.Clamp(meshSegments, 32, 512));
             meshRenderer.SetPropertyBlock(properties);
         }
 
@@ -211,13 +250,13 @@ namespace RadarWave
             }
         }
 
-        private float BuildSwell(List<Bin> bins, float hs, float tp, float gain, float heading, Vector2 current)
+        private float BuildSwell(List<Bin> bins, float hs, float tp, float heading, Vector2 current)
         {
             double totalEnergy = 0;
             foreach (Bin bin in bins)
                 totalEnergy += bin.Energy;
 
-            float amplitude = hs * gain * Mathf.Sqrt(2f / SwellCount) / 4f;
+            float amplitude = hs * Mathf.Sqrt(2f / SwellCount) / 4f;
             var random = new WaveRandom(Mathf.Max(1, Mathf.RoundToInt(hs * 1000f + tp * 10f)));
             int binIndex = 0;
             double consumed = 0;
@@ -235,32 +274,14 @@ namespace RadarWave
                     ((float)((target - consumed) / bin.Energy) - 0.5f) * bin.Width);
                 float angularFrequency = Tau * frequency;
                 float k = angularFrequency * angularFrequency / Gravity;
-                Vector2 direction = Bearing(heading + (random.Next() + random.Next() - 1f) * 20f);
+                Vector2 direction = Bearing(heading + (random.Next() + random.Next() - 1f) * 40f);
                 float omega = angularFrequency + k * Vector2.Dot(direction, current);
+                float orbit = Mathf.Min(amplitude * 0.7f, SwellSteepness / (SwellCount * k));
                 swellWaves[i] = new Vector4(amplitude, k, omega, random.Next() * Tau);
-                swellDirections[i] = new Vector4(direction.x, direction.y, 0f, 0f);
+                swellDirections[i] = new Vector4(direction.x, direction.y, orbit, 0f);
             }
 
             return amplitude * SwellCount;
-        }
-
-        private float BuildWind(float wavelength, float hs, float tp, float heading, Vector2 current)
-        {
-            var random = new WaveRandom(Mathf.Max(1, Mathf.RoundToInt(hs * 777f + tp * 31f)));
-            float totalHeight = 0f;
-            for (int i = 0; i < WindCount; i++)
-            {
-                float lambda = wavelength / (2.5f * Mathf.Pow(2f, (i + random.Next()) / WindCount));
-                float k = Tau / lambda;
-                Vector2 direction = Bearing(heading + (random.Next() + random.Next() - 1f) * 40f);
-                float omega = Mathf.Sqrt(Gravity * k) + k * Vector2.Dot(direction, current);
-                float amplitude = 0.8f * 0.7f / (WindCount * k);
-                windWaves[i] = new Vector4(amplitude, k, omega, random.Next() * Tau);
-                windDirections[i] = new Vector4(direction.x, direction.y, 0f, 0f);
-                totalHeight += amplitude;
-            }
-
-            return totalHeight;
         }
 
         // Unity world convention for this ocean: +X is east and +Z is north.
@@ -270,15 +291,17 @@ namespace RadarWave
             return new Vector2(Mathf.Sin(radians), Mathf.Cos(radians));
         }
 
-        private void UpdateMesh(float halfSize, float verticalMargin)
+        private void UpdateMesh(float halfSize, float horizon, float verticalMargin)
         {
             int segments = Mathf.Clamp(meshSegments, 32, 512);
-            if (mesh == null || builtSegments != segments || meshHalfSize != halfSize)
+            if (mesh == null || builtSegments != segments || meshHalfSize != halfSize || meshHorizon != horizon)
             {
                 ReleaseMesh();
                 int stride = segments + 1;
-                var vertices = new Vector3[stride * stride];
-                var indices = new int[6 * segments * segments];
+                int perimeter = 4 * segments;
+                int rings = horizon > halfSize * 1.01f ? SkirtRings : 0;
+                var vertices = new Vector3[stride * stride + perimeter * rings];
+                var indices = new int[6 * segments * segments + 6 * perimeter * rings];
                 float spacing = halfSize * 2f / segments;
                 for (int z = 0; z <= segments; z++)
                 for (int x = 0; x <= segments; x++)
@@ -297,6 +320,47 @@ namespace RadarWave
                     indices[next++] = first + stride + 1;
                 }
 
+                // Far skirt: square rings that grow geometrically out to the horizon. The first ring
+                // reuses the grid's edge vertices, so the seam has no T-junctions. Every ring keeps
+                // the same vertex count, and the skirt stays flat (the shader fades displacement
+                // to zero before the grid edge), so snapping the mesh to the camera cannot swim.
+                if (rings > 0)
+                {
+                    var edge = new int[perimeter];
+                    int e = 0;
+                    for (int x = 0; x < segments; x++) edge[e++] = x;
+                    for (int z = 0; z < segments; z++) edge[e++] = z * stride + segments;
+                    for (int x = segments; x > 0; x--) edge[e++] = segments * stride + x;
+                    for (int z = segments; z > 0; z--) edge[e++] = z * stride;
+
+                    float growth = Mathf.Pow(horizon / halfSize, 1f / rings);
+                    int innerStart = -1;
+                    for (int ring = 1; ring <= rings; ring++)
+                    {
+                        float scale = Mathf.Pow(growth, ring);
+                        int ringStart = stride * stride + (ring - 1) * perimeter;
+                        for (int i = 0; i < perimeter; i++)
+                            vertices[ringStart + i] = vertices[edge[i]] * scale;
+
+                        for (int i = 0; i < perimeter; i++)
+                        {
+                            int j = (i + 1) % perimeter;
+                            int a = innerStart < 0 ? edge[i] : innerStart + i;
+                            int b = innerStart < 0 ? edge[j] : innerStart + j;
+                            int c = ringStart + i;
+                            int d = ringStart + j;
+                            indices[next++] = a;
+                            indices[next++] = b;
+                            indices[next++] = c;
+                            indices[next++] = b;
+                            indices[next++] = d;
+                            indices[next++] = c;
+                        }
+
+                        innerStart = ringStart;
+                    }
+                }
+
                 mesh = new Mesh { name = "Radar Wave Grid", hideFlags = HideFlags.HideAndDontSave };
                 if (vertices.Length > ushort.MaxValue)
                     mesh.indexFormat = IndexFormat.UInt32;
@@ -304,14 +368,14 @@ namespace RadarWave
                 mesh.SetIndices(indices, MeshTopology.Triangles, 0, false);
                 meshFilter.sharedMesh = mesh;
                 meshHalfSize = halfSize;
+                meshHorizon = horizon;
                 builtSegments = segments;
             }
 
             // Wave orbits can move vertices out of the undeformed grid bounds.
-            float horizontalMargin = verticalMargin * 1.25f + 1f;
+            float horizontalExtent = Mathf.Max(halfSize + verticalMargin * 1.25f + 1f, horizon);
             mesh.bounds = new Bounds(Vector3.zero,
-                new Vector3(2f * (halfSize + horizontalMargin), 2f * (verticalMargin + 1f),
-                    2f * (halfSize + horizontalMargin)));
+                new Vector3(2f * horizontalExtent, 2f * (verticalMargin + 1f), 2f * horizontalExtent));
         }
 
         private void ReleaseMesh()
