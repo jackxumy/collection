@@ -10,6 +10,7 @@ namespace RadarWave
         [SerializeField, Range(0f, 1f)] private float timeOfDay = 0.302f;
         [SerializeField] private Light sun;
         [SerializeField] private Shader reflectionShader;
+        [SerializeField] private RadarWaveOcean reflectionOcean;
 
         private const float CloudBase = 144f;
         private const float CloudTop = 240f;
@@ -51,11 +52,13 @@ namespace RadarWave
             Shader.SetGlobalFloat("_VoxelRain", 0);
             Shader.SetGlobalFloat("_VoxelCloudsEnabled", 1);
             Shader.SetGlobalFloat("_VoxelCloudCoverage", 0.28f);
-            Shader.SetGlobalFloat("_VoxelCloudSteps", 32);
+            Shader.SetGlobalFloat("_VoxelCloudSteps", 124);
             Shader.SetGlobalFloat("_VoxelCloudDrawDistance", 6000);
             Shader.SetGlobalVector("_VoxelCloudLayer", new Vector4(CloudBase, CloudTop, 1f, 1f));
             UpdateSkyLight();
             viewCamera = GetComponent<Camera>();
+            if (reflectionOcean == null)
+                reflectionOcean = FindFirstObjectByType<RadarWaveOcean>();
             if (viewCamera != null && reflectionShader != null && reflectionShader.isSupported &&
                 SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf))
             {
@@ -108,10 +111,14 @@ namespace RadarWave
                 return;
 
             double now = Time.realtimeSinceStartupAsDouble;
+            // The incident sky belongs to the water surface. Probing from the
+            // eye inside a cloud projects nearby droplets into the ocean's lighting.
             Vector3 origin = viewCamera.transform.position;
-            // Sky clouds move slowly. Reuse the HDR cubemap between captures.
+            origin.y = reflectionOcean != null ? reflectionOcean.transform.position.y : 0f;
+            // Reuse the probe as the viewer climbs and update it as the water plane moves.
             double elapsed = now - captureTime;
             if (skyReflection != null && skyReflection.IsCreated() && elapsed < 4.0 &&
+                origin.y == captureOrigin.y &&
                 (elapsed < 0.5 || (origin - captureOrigin).sqrMagnitude < 625f))
                 return;
 
@@ -157,6 +164,7 @@ namespace RadarWave
         private void OnDisable()
         {
             RenderPipelineManager.beginCameraRendering -= CaptureSky;
+            Shader.SetGlobalFloat("_VoxelCloudsEnabled", 0f);
             Shader.SetGlobalFloat("_OceanSkyReflectionReady", 0f);
             if (skyReflection != null)
                 skyReflection.Release();

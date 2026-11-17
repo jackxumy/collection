@@ -65,6 +65,14 @@ struct SeaSample
     float lostVariance; // slope variance of waves too small for the pixel footprint
 };
 
+static const float SwellCrestHarmonic = 0.022;
+
+float2 swellCrestHarmonics(float sine)
+{
+    float second = 1.0 - 2.0 * sine * sine;
+    return float2(second, 2.0 * second * second - 1.0);
+}
+
 // Each swell phase has a separate slowly travelling transverse envelope. The
 // squared window brings each segment to zero with zero slope at its ends.
 float swellEnvelope(float2 rest, float4 wave, float2 direction, out float2 gradient)
@@ -86,7 +94,10 @@ void addGerstner(float2 rest, float4 wave, float3 directionAndOrbit, inout float
     float2 horizontal = direction * (directionAndOrbit.z * cosine);
     float2 envelopeGradient;
     float envelope = swellEnvelope(rest, wave, direction, envelopeGradient);
-    position += float3(horizontal.x, wave.x * sine, horizontal.y) * envelope;
+    // Two weak harmonics narrow the crest and round the trough. Their sum is
+    // zero at both extrema and averages to zero over a period.
+    float height = sine + SwellCrestHarmonic * dot(swellCrestHarmonics(sine), float2(1, 1));
+    position += float3(horizontal.x, wave.x * height, horizontal.y) * envelope;
 }
 
 // Wind crests decorrelate more quickly across the wind than along it.
@@ -159,34 +170,46 @@ void accumulateWave(float2 rest, float4 wave, float3 directionAndOrbit, float pi
                     inout float lostVariance)
 {
     float k = wave.y;
-    float filter = 1.0 - smoothstep(PI / 3.0, PI, k * pixelWidth);
+    float phaseWidth = k * pixelWidth;
+    float filter = 1.0 - smoothstep(PI / 3.0, PI, phaseWidth);
+    float2 harmonicFilter = 1.0 - smoothstep(PI / 3.0, PI, phaseWidth * float2(2, 4));
     float2 direction = directionAndOrbit.xy;
     float2 envelopeGradient;
     float envelope = swellEnvelope(rest, wave, direction, envelopeGradient);
     float slope = wave.x * k * envelope;
     lostVariance += 0.5 * slope * slope * (1.0 - filter * filter);
+    float2 harmonicSlope = slope * SwellCrestHarmonic * float2(2, 4);
+    lostVariance += 0.5 * dot(harmonicSlope * harmonicSlope, 1.0 - harmonicFilter * harmonicFilter);
     if (filter <= 0.0)
         return;
 
     float2 waveVector = k * direction;
     float sine, cosine;
     sincos(dot(waveVector, rest) - wave.z * _Time.y + wave.w, sine, cosine);
-    float2 horizontal = direction * (directionAndOrbit.z * cosine);
-    float3 displacement = float3(horizontal.x, wave.x * sine, horizontal.y);
-    height += displacement.y * envelope * filter;
-    float2 horizontalDerivative = direction * (-directionAndOrbit.z * sine);
-    float3 phaseDerivative = float3(horizontalDerivative.x, wave.x * cosine, horizontalDerivative.y);
-    tangentX += (phaseDerivative * (waveVector.x * envelope) + displacement * envelopeGradient.x) * filter;
-    tangentZ += (phaseDerivative * (waveVector.y * envelope) + displacement * envelopeGradient.y) * filter;
+    float2 harmonics = swellCrestHarmonics(sine);
+    float shapedHeight = wave.x * (sine * filter + SwellCrestHarmonic * dot(harmonics, harmonicFilter));
+    float2 harmonicDerivative = -4.0 * sine * cosine * float2(1, 4.0 * harmonics.x);
+    float shapedSlope = wave.x * (cosine * filter
+        + SwellCrestHarmonic * dot(harmonicDerivative, harmonicFilter));
+    float2 horizontal = direction * (directionAndOrbit.z * cosine * filter);
+    float3 displacement = float3(horizontal.x, shapedHeight, horizontal.y);
+    height += shapedHeight * envelope;
+    float2 horizontalDerivative = direction * (-directionAndOrbit.z * sine * filter);
+    float3 phaseDerivative = float3(horizontalDerivative.x, shapedSlope, horizontalDerivative.y);
+    tangentX += phaseDerivative * (waveVector.x * envelope) + displacement * envelopeGradient.x;
+    tangentZ += phaseDerivative * (waveVector.y * envelope) + displacement * envelopeGradient.y;
 }
 
 // One FFT cascade: hardware trilinear/anisotropic filtering band-limits the slopes, and the
 // filtered second moments minus the squared mean slope give the roughness lost in the filter.
-#define OCEAN_FFT_CASCADE(index, uv, weight) \
+#define OCEAN_FFT_CASCADE(index, uv, weight, footprintScale) \
 { \
-    float4 slopes = SAMPLE_TEXTURE2D(_OceanFFTSlopes##index, sampler_OceanFFTDisplacement0, uv); \
-    float4 moments = SAMPLE_TEXTURE2D(_OceanFFTExtra##index, sampler_OceanFFTDisplacement0, uv); \
-    float3 displacement = SAMPLE_TEXTURE2D(_OceanFFTDisplacement##index, sampler_OceanFFTDisplacement0, uv).xyz; \
+    float2 sampleUV = uv; \
+    float2 footprintX = ddx(sampleUV) * (footprintScale); \
+    float2 footprintY = ddy(sampleUV) * (footprintScale); \
+    float4 slopes = SAMPLE_TEXTURE2D_GRAD(_OceanFFTSlopes##index, sampler_OceanFFTDisplacement0, sampleUV, footprintX, footprintY); \
+    float4 moments = SAMPLE_TEXTURE2D_GRAD(_OceanFFTExtra##index, sampler_OceanFFTDisplacement0, sampleUV, footprintX, footprintY); \
+    float3 displacement = SAMPLE_TEXTURE2D_GRAD(_OceanFFTDisplacement##index, sampler_OceanFFTDisplacement0, sampleUV, footprintX, footprintY).xyz; \
     height += displacement.y * envelope * (weight); \
     float3 derivativeX = float3(slopes.z, slopes.x, moments.z); \
     float3 derivativeZ = float3(moments.z, slopes.y, slopes.w); \
@@ -213,9 +236,10 @@ SeaSample evaluateSeaPixel(float2 rest, float pixelWidth)
     float2 windRest = windSeaCoordinates(rest, dRestX, dRestZ);
     float2 envelopeGradient;
     float envelope = windEnvelope(rest, envelopeGradient);
-    OCEAN_FFT_CASCADE(0, windRest * uvScale.x, enabled)
-    OCEAN_FFT_CASCADE(1, windRest * uvScale.y, enabled)
-    OCEAN_FFT_CASCADE(2, windRest * uvScale.z, enabled * _CapillaryStrength)
+    OCEAN_FFT_CASCADE(0, windRest * uvScale.x, enabled, 1.0)
+    OCEAN_FFT_CASCADE(1, windRest * uvScale.y, enabled, 1.0)
+    // Give the shortest waves a wider footprint so their normals do not alias into glints.
+    OCEAN_FFT_CASCADE(2, windRest * uvScale.z, enabled * _CapillaryStrength, 1.6)
 
     SeaSample sea;
     sea.normal = SafeNormalize(cross(tangentZ, tangentX));
@@ -224,40 +248,41 @@ SeaSample evaluateSeaPixel(float2 rest, float pixelWidth)
     return sea;
 }
 
-float3 SampleOceanSky(float3 direction, float mip)
+float3 SampleOceanSky(float3 direction, float mip, float altitude)
 {
     [branch] if (_OceanSkyReflectionReady > 0.5)
         return max(0, SAMPLE_TEXTURECUBE_LOD(_OceanSkyReflection, sampler_OceanSkyReflection, direction, mip).rgb);
-    return SkyRadiance(direction, _WorldSpaceCameraPos.y, 0.0);
+    return SkyRadiance(direction, altitude, 0.0);
 }
 
-// Sky radiance just above the horizon in the azimuth of the view ray.
-float3 OceanHorizonSky(float3 eye)
+// Marine haze approaches the atmospheric horizon radiance. Clouds along the
+// sightline are integrated separately against the opaque water depth.
+float3 OceanHorizonSky(float3 eye, float altitude)
 {
     float2 horizontal = eye.xz;
     float horizontalLength = length(horizontal);
     horizontal = horizontalLength > 1e-4 ? horizontal / horizontalLength : float2(0, 1);
-    return SampleOceanSky(normalize(float3(horizontal.x, 0.02, horizontal.y)), 2.0);
+    return SkyRadiance(normalize(float3(horizontal.x, 0.02, horizontal.y)), altitude, 0.0);
 }
 
 // Marine boundary-layer haze: Rayleigh plus sea-salt aerosol at sea level (per kilometre).
 // In-scattered light converges to the horizon sky, so the far sea meets the sky without a seam.
-float3 ApplyOceanHaze(float3 color, float3 eye, float distanceToEye)
+float3 ApplyOceanHaze(float3 color, float3 horizon, float distanceToEye)
 {
     float3 rayleigh = float3(0.0058, 0.0135, 0.0331);
     float3 extinction = rayleigh + _HazeDensity * (1.0 + 3.0 * _VoxelRain);
     float3 transmission = exp(-extinction * (distanceToEye * 0.001));
-    return color * transmission + OceanHorizonSky(eye) * (1.0 - transmission);
+    return color * transmission + horizon * (1.0 - transmission);
 }
 
 // Hemisphere-averaged sky light. The zenith alone is the darkest part of a clear sky.
-float3 OceanSkyAmbient()
+float3 OceanSkyAmbient(float altitude)
 {
-    float3 ambient = SampleOceanSky(float3(0, 1, 0), 6.0) * 2.0;
-    ambient += SampleOceanSky(float3(0.866, 0.5, 0), 6.0);
-    ambient += SampleOceanSky(float3(-0.866, 0.5, 0), 6.0);
-    ambient += SampleOceanSky(float3(0, 0.5, 0.866), 6.0);
-    ambient += SampleOceanSky(float3(0, 0.5, -0.866), 6.0);
+    float3 ambient = SampleOceanSky(float3(0, 1, 0), 6.0, altitude) * 2.0;
+    ambient += SampleOceanSky(float3(0.866, 0.5, 0), 6.0, altitude);
+    ambient += SampleOceanSky(float3(-0.866, 0.5, 0), 6.0, altitude);
+    ambient += SampleOceanSky(float3(0, 0.5, 0.866), 6.0, altitude);
+    ambient += SampleOceanSky(float3(0, 0.5, -0.866), 6.0, altitude);
     return ambient / 6.0;
 }
 
@@ -280,11 +305,11 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, f
     reflection.y = max(reflection.y, 0.002);
     reflection = normalize(reflection);
     float mip = _Roughness * 3.0 + 1.2 * smoothstep(0.10, 0.85, pixelWidth) + 8.0 * sqrt(lostVariance);
-    float3 sky = SampleOceanSky(reflection, min(mip, 7.0));
+    float3 sky = SampleOceanSky(reflection, min(mip, 7.0), positionWS.y);
     // Soft knee for the bright aureole only; the rest of the sky keeps its true radiance.
     sky /= 1.0 + 0.22 * max(sky.r, max(sky.g, sky.b));
 
-    float3 skyAmbient = OceanSkyAmbient();
+    float3 skyAmbient = OceanSkyAmbient(positionWS.y);
     float3 sunIrradiance = _VoxelSunColor * CloudSunVisibility(positionWS);
 
     // Upwelling light from the water column: irradiance reflectance times downwelling light.

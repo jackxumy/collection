@@ -3,21 +3,50 @@
 
 #include "../SkyShaders/AtmosphericScattering.hlsl"
 
-// NUBIS.glsl CloudLighting direct + broad scattering. Optical depth comes
-// from the original five geometrically expanding light-march samples.
-float3 CloudScatteringPhase(float nu,float rain)
+// VolumetricCumulus scattering from the demo cloud composite.
+float CloudPhase(float cosine, float g)
 {
-    float hg=HenyeyGreensteinPhase(nu,.65);
-    return float3((hg+.02)*(1-rain*.8),HenyeyGreensteinPhase(nu,.2)+.1,hg*2+1);
+    float denominator = max(1.0 + g * g - 2.0 * g * cosine, 0.001);
+    return (1.0 - g * g) / (4.0 * PI * denominator * sqrt(denominator));
 }
-float EvaluateCloudScattering(float3 phase,float opticalDepth,float layer,float density)
+
+float CloudPhaseTerm(float cosine)
 {
-    float direct=exp2(-opticalDepth*(layer*.15+.05))*phase.x;
-    direct+=phase.y/(opticalDepth*.2+1);
-    direct*=phase.z;
-    direct*=lerp(.15,.005+pow(max(density,0),1.3),smoothstep(.1,.4,layer));
-    return direct*pow(max(layer,.05),.75);
+    float phase = CloudPhase(cosine, 0.731) * 0.86 + CloudPhase(cosine, -0.471) * 0.14;
+    return lerp(1.0, phase * 2.29, 0.616);
 }
-float EvaluateCloudScattering(float nu,float opticalDepth,float layer,float density,float rain)
-{ return EvaluateCloudScattering(CloudScatteringPhase(nu,rain),opticalDepth,layer,density); }
+
+float CloudPhiFwd(float opticalDepth, float height)
+{
+    float depth = saturate(height + 0.089);
+    float sourceConfidence = 1.0 - exp(-depth * 0.74 * 3.0);
+    float multipleScatterBuild = 1.0 - exp(-opticalDepth * 0.9);
+    float diffuseField = (1.0 - exp(-opticalDepth * 0.22)) * multipleScatterBuild;
+    float value = diffuseField * sourceConfidence * 0.82;
+    return (1.0 - exp(-value * 1.2)) / 1.2;
+}
+
+float3 CloudSource(float3 sun, float3 sky, float opticalDepth, float height, float density,
+    float sunElevation, float cosine, float phase, float verticalOpticalDepth)
+{
+    float visibility = exp(-opticalDepth * lerp(0.72, 1.22, sunElevation));
+    float powderEdge = saturate((1.0 - exp(-density * 6.0)) * 2.0);
+    float backLit = 1.0 - smoothstep(-0.15, 0.55, cosine);
+    float powder = lerp(1.0, powderEdge, backLit * 0.387);
+    float3 direct = sun * visibility * phase * powder;
+
+    float multiEnergy = dot(exp(-opticalDepth * float3(0.34, 0.12, 0.045)), float3(0.55, 0.30, 0.15));
+    const float bottomAmbient = 0.24;
+    float ambientFactor = lerp(bottomAmbient, 1.0, smoothstep(0.05, 0.75, height));
+    float topBoundary = smoothstep(0.52, 0.96, height);
+    float topHighlight = topBoundary * (0.20 + 0.80 * sunElevation) * (0.35 + 0.65 * visibility);
+    float3 phiLight = sun * CloudPhiFwd(opticalDepth, height) * (0.35 + 0.65 * ambientFactor);
+    float3 topBounce = sun * (multiEnergy + 0.286 * topHighlight) * phase * ambientFactor + phiLight;
+
+    float bottomBoundary = 1.0 - smoothstep(0.04, 0.58, height);
+    float bottomVisibility = exp(-density * verticalOpticalDepth * height * 0.18);
+    float bottomFill = bottomAmbient * bottomVisibility * (0.22 + 0.78 * bottomBoundary);
+    float3 ambient = sky * (ambientFactor * visibility * 0.474 + bottomFill * 0.343);
+    return (direct + topBounce + ambient) * 0.939;
+}
 #endif

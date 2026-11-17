@@ -1,0 +1,72 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+
+namespace RadarWave
+{
+    public sealed class WorldCloudRendererFeature : ScriptableRendererFeature
+    {
+        [SerializeField] private Shader compositeShader;
+        private Material material;
+        private CloudPass pass;
+
+        public override void Create()
+        {
+            CoreUtils.Destroy(material);
+            material = compositeShader != null ? CoreUtils.CreateEngineMaterial(compositeShader) : null;
+            pass = material != null ? new CloudPass(material) : null;
+        }
+
+        private bool ShouldRender(in CameraData camera)
+        {
+            return pass != null && Shader.GetGlobalFloat("_VoxelCloudsEnabled") > 0.5f &&
+                camera.renderType == CameraRenderType.Base &&
+                (camera.cameraType == CameraType.Game || camera.cameraType == CameraType.SceneView);
+        }
+
+        public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData renderingData)
+        {
+            if (ShouldRender(renderingData.cameraData))
+                renderer.EnqueuePass(pass);
+        }
+
+        public override void SetupRenderPasses(ScriptableRenderer renderer, in RenderingData renderingData)
+        {
+            if (ShouldRender(renderingData.cameraData))
+                pass.ColorTarget = renderer.cameraColorTargetHandle;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            CoreUtils.Destroy(material);
+            material = null;
+            pass = null;
+        }
+
+        private sealed class CloudPass : ScriptableRenderPass
+        {
+            private readonly Material material;
+            public RTHandle ColorTarget { get; set; }
+
+            public CloudPass(Material material)
+            {
+                this.material = material;
+                renderPassEvent = RenderPassEvent.BeforeRenderingTransparents;
+                ConfigureInput(ScriptableRenderPassInput.Depth);
+            }
+
+            public override void OnCameraSetup(CommandBuffer cmd, ref RenderingData renderingData)
+            {
+                ConfigureTarget(ColorTarget);
+            }
+
+            public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData)
+            {
+                var commands = CommandBufferPool.Get("World volumetric clouds");
+                CoreUtils.DrawFullScreen(commands, material);
+                context.ExecuteCommandBuffer(commands);
+                CommandBufferPool.Release(commands);
+            }
+        }
+    }
+}

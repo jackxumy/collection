@@ -273,6 +273,7 @@ MonoBehaviour:
   timeOfDay: 0.302
   sun: {fileID: 410087040}
   reflectionShader: {fileID: 4800000, guid: c90b09a25a274faebab384eea9835d1f, type: 3}
+  reflectionOcean: {fileID: 703004}
 --- !u!1 &410087039
 GameObject:
   m_ObjectHideFlags: 0
