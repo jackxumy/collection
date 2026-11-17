@@ -1,7 +1,8 @@
 #ifndef COLLECTION_SKY_SOLAR_OPTICS_INCLUDED
 #define COLLECTION_SKY_SOLAR_OPTICS_INCLUDED
 
-static const float SkySunAngularRadius = 0.004712389; // 0.27 degrees
+static const float SkySunAngularRadius = 0.004712389; // 0.27 degrees, atmospheric scattering
+static const float SkySunDiscAngularRadius = 2.0 * SkySunAngularRadius;
 
 // Adapted from demo/Assets/cloud/PhysicalProceduralSkybox.shader. Use the
 // apparent direction for the solar disc and halo, while the LUT keeps its geometric sun.

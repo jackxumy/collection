@@ -153,6 +153,7 @@ namespace RadarWave
             }
             commands.GenerateMips(skyReflection);
             commands.SetGlobalTexture("_OceanSkyReflection", skyReflection);
+            commands.SetGlobalFloat("_OceanSkyReflectionSize", skyReflection.width);
             commands.SetGlobalFloat("_OceanSkyReflectionReady", 1f);
             commands.SetGlobalFloat("_VoxelReflectionPass", 0f);
             context.ExecuteCommandBuffer(commands);
