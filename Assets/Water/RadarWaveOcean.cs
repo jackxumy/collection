@@ -173,8 +173,11 @@ namespace RadarWave
             float swellHeight = hs * gain * Mathf.Clamp01(swellShare);
             float verticalMargin = BuildSwell(bins, swellHeight, tp, heading, current);
             float windSeaHeight = windSea.SignificantHeight();
-            // Allow for the peak gains of the transverse swell and wind envelopes.
-            verticalMargin = verticalMargin * 1.91f + windSeaHeight * 2.05f;
+            // Include the transverse swell envelope, bound harmonics and crest lift.
+            verticalMargin = (verticalMargin * 1.91f * 1.115f + windSeaHeight * 2.05f) * 1.95f;
+            // Two standard deviations of the combined (independent) sea heights.
+            float heightScale = 0.5f * Mathf.Sqrt(swellHeight * swellHeight + windSeaHeight * windSeaHeight) + 1e-3f;
+            verticalMargin += heightScale * 1.05f;
             fft?.Configure(windSea, heading + windSea.directionOffset);
             float halfSize = Mathf.Clamp(wavelength * 3f, 60f, 1200f);
             float horizon = horizonDistance;
@@ -187,9 +190,7 @@ namespace RadarWave
             properties.SetVectorArray(SwellWavesId, swellWaves);
             properties.SetVectorArray(SwellDirectionsId, swellDirections);
             properties.SetVector(WaveSettingsId, new Vector4(direction.x, direction.y, halfSize, horizon));
-            // Two standard deviations of the combined (independent) swell and wind-sea heights.
-            properties.SetFloat(WaveHeightScaleId,
-                0.5f * Mathf.Sqrt(swellHeight * swellHeight + windSeaHeight * windSeaHeight) + 1e-3f);
+            properties.SetFloat(WaveHeightScaleId, heightScale);
             properties.SetFloat(GridSpacingId, 2f * halfSize / Mathf.Clamp(meshSegments, 32, 512));
             meshRenderer.SetPropertyBlock(properties);
         }

@@ -68,12 +68,31 @@ struct SeaSample
     float lostVariance; // slope variance of waves too small for the pixel footprint
 };
 
-static const float SwellCrestHarmonic = 0.022;
+// Stokes-like bound harmonics sharpen crests and broaden troughs.
+static const float2 SwellCrestHarmonics = float2(-0.078, 0.037);
 
 float2 swellCrestHarmonics(float sine)
 {
     float second = 1.0 - 2.0 * sine * sine;
     return float2(second, 2.0 * second * second - 1.0);
+}
+
+// Compact ridge centred on the swell maximum. The small tip radius is
+// tied to the sampling footprint so the two faces meet without a singularity.
+float2 swellRidgeProfile(float sine, float cosine, float k, float footprint)
+{
+    if (footprint >= 2.8)
+        return 0.0;
+
+    float phaseWidth = k * footprint;
+    float selectedBand = smoothstep(0.045, 0.10, k) * (1.0 - smoothstep(0.27, 0.44, k));
+    float resolved = 1.0 - smoothstep(1.0, 2.8, footprint);
+    float bevel = 0.009 + 0.065 * phaseWidth;
+    float distanceToTip = sqrt(max(0.0, 0.5 * (1.0 - sine)) + bevel * bevel);
+    const float shoulder = 0.16;
+    float profile = saturate(1.0 - (distanceToTip - bevel) / shoulder);
+    float strength = 6.0 * selectedBand * resolved;
+    return strength * float2(profile * profile, profile * cosine / (2.0 * shoulder * distanceToTip));
 }
 
 // Each swell phase has a separate slowly travelling transverse envelope. The
@@ -92,7 +111,7 @@ float swellEnvelope(float2 rest, float4 wave, float2 direction, float pixelWidth
     return 1.91 * (0.375 + 0.5 * sine * resolved - 0.125 * (1.0 - 2.0 * sine * sine) * overtone);
 }
 
-void addGerstner(float2 rest, float4 wave, float3 directionAndOrbit, inout float3 position)
+void addGerstner(float2 rest, float4 wave, float3 directionAndOrbit, inout float3 position, inout float ridgeHeight)
 {
     float2 direction = directionAndOrbit.xy;
     float sine, cosine;
@@ -101,10 +120,9 @@ void addGerstner(float2 rest, float4 wave, float3 directionAndOrbit, inout float
     float2 envelopeGradient;
     float envelopeResolution;
     float envelope = swellEnvelope(rest, wave, direction, 0, envelopeGradient, envelopeResolution);
-    // Two weak harmonics narrow the crest and round the trough. Their sum is
-    // zero at both extrema and averages to zero over a period.
-    float height = sine + SwellCrestHarmonic * dot(swellCrestHarmonics(sine), float2(1, 1));
+    float height = sine + dot(swellCrestHarmonics(sine), SwellCrestHarmonics);
     position += float3(horizontal.x, wave.x * height, horizontal.y) * envelope;
+    ridgeHeight += wave.x * envelope * swellRidgeProfile(sine, cosine, wave.y, _GridSpacing).x;
 }
 
 // Wind crests decorrelate more quickly across the wind than along it.
@@ -152,7 +170,7 @@ float2 windSeaCoordinates(float2 rest, float pixelWidth, out float2 dRestX, out 
 }
 
 // Choppy FFT displacement, prefiltered to the vertex spacing so the grid does not alias.
-float3 fftDisplacement(float2 rest, float spacing)
+float3 fftDisplacement(float2 rest, float spacing, out float capillaryHeight)
 {
     float3 uvScale = _OceanFFTInvLengths.xyz;
     float3 mips = max(0.0, log2(max(spacing * uvScale * OCEAN_FFT_SIZE, 1e-6)));
@@ -160,57 +178,116 @@ float3 fftDisplacement(float2 rest, float spacing)
         SAMPLE_TEXTURE2D_LOD(_OceanFFTDisplacement0, sampler_OceanFFTDisplacement0, rest * uvScale.x, mips.x).xyz;
     displacement +=
         SAMPLE_TEXTURE2D_LOD(_OceanFFTDisplacement1, sampler_OceanFFTDisplacement0, rest * uvScale.y, mips.y).xyz;
-    displacement +=
-        SAMPLE_TEXTURE2D_LOD(_OceanFFTDisplacement2, sampler_OceanFFTDisplacement0, rest * uvScale.z, mips.z).xyz * _CapillaryStrength;
-    return displacement * _OceanFFTInvLengths.w;
+    float3 capillary = SAMPLE_TEXTURE2D_LOD(_OceanFFTDisplacement2, sampler_OceanFFTDisplacement0,
+        rest * uvScale.z, mips.z).xyz * _CapillaryStrength;
+    capillaryHeight = capillary.y * _OceanFFTInvLengths.w;
+    return (displacement + capillary) * _OceanFFTInvLengths.w;
+}
+
+// Raise only the upper part of a combined swell and wind crest. The profile
+// joins the original surface with zero slope and leans in the swell direction.
+// Return the analytic height derivative so the normals follow the displacement.
+float3 crestDisplacement(float height, float footprint, out float3 derivative)
+{
+    float heightScale = max(_WaveHeightScale, 1e-3);
+    float excess = max(0.0, height / heightScale - 0.50);
+    float width = max(1.2, 2.0 * heightScale);
+    float strength = 0.95 * (1.0 - smoothstep(width, 3.0 * width, footprint));
+    float ratio = excess / (excess + 0.60);
+    float3 axis = float3(_WaveSettings.x * 0.25, 1.0, _WaveSettings.y * 0.25);
+    derivative = axis * (strength * ratio * (2.0 - ratio));
+    return axis * (heightScale * strength * excess * ratio);
+}
+
+// Let the ridges emerge only on higher combined crests. Limit the total
+// lift where several waves line up, and differentiate the same gate and cap.
+float3 crestRidgeDisplacement(float height, float ridge, out float3 heightDerivative, out float3 ridgeDerivative)
+{
+    float scale = max(_WaveHeightScale, 1e-3);
+    float gate = saturate((height / scale - 0.33) / 0.48);
+    float gateWeight = gate * gate * (3.0 - 2.0 * gate);
+    float cap = 1.0 / (1.0 + ridge / (1.05 * scale));
+    float lift = ridge * cap;
+    float3 axis = float3(_WaveSettings.x * 0.17, 1.0, _WaveSettings.y * 0.17);
+    heightDerivative = axis * (lift * 6.0 * gate * (1.0 - gate) / (0.48 * scale));
+    ridgeDerivative = axis * (gateWeight * cap * cap);
+    return axis * (gateWeight * lift);
 }
 
 // Vertex displacement: Gerstner swell plus the FFT wind sea. Normals are evaluated per pixel.
 void displaceSea(inout float3 position)
 {
     float2 rest = position.xz;
+    float baseHeight = position.y;
+    float ridgeHeight = 0.0;
     [loop]
     for (int i = 0; i < RADAR_SWELL_COUNT; i++)
-        addGerstner(rest, _SwellWaves[i], _SwellDirections[i].xyz, position);
+        addGerstner(rest, _SwellWaves[i], _SwellDirections[i].xyz, position, ridgeHeight);
     float2 dRestX, dRestZ;
     float2 windRest = windSeaCoordinates(rest, 0, dRestX, dRestZ);
     float spacing = _GridSpacing * max(length(dRestX), length(dRestZ));
     float2 envelopeGradient;
     float meanSquare;
-    position += fftDisplacement(windRest, spacing) * windEnvelope(rest, 0, envelopeGradient, meanSquare);
+    float envelope = windEnvelope(rest, 0, envelopeGradient, meanSquare);
+    float capillaryHeight;
+    position += fftDisplacement(windRest, spacing, capillaryHeight) * envelope;
+    float3 crestDerivative;
+    float crestHeight = position.y - baseHeight - capillaryHeight * envelope;
+    position += crestDisplacement(crestHeight, _GridSpacing, crestDerivative);
+    float3 ridgeHeightDerivative, ridgeDerivative;
+    position += crestRidgeDisplacement(crestHeight, ridgeHeight, ridgeHeightDerivative, ridgeDerivative);
 }
 
 // Analytic Gerstner derivatives, band-limited by the pixel footprint. Waves that cannot be
 // resolved fade out and hand their slope variance to the specular lobe instead of aliasing.
 void accumulateWave(float2 rest, float4 wave, float3 directionAndOrbit, float pixelWidth,
+                    float2 pixelDx, float2 pixelDy,
                     inout float3 tangentX, inout float3 tangentZ, inout float height,
-                    inout float lostVariance)
+                    inout float lostVariance, inout float2 distantSwellSlope,
+                    inout float ridgeHeight, inout float2 ridgeGradient)
 {
     float k = wave.y;
     float phaseWidth = k * pixelWidth;
+    float2 direction = directionAndOrbit.xy;
+    float2 waveVector = k * direction;
     // Specular shading introduces frequencies above the wave's own frequency.
     // Transfer slope energy to the lobe before a visible wave hits Nyquist.
     float filter = 1.0 - smoothstep(PI / 4.0, 2.0 * PI / 3.0, phaseWidth);
     float2 harmonicFilter = 1.0 - smoothstep(PI / 4.0, 2.0 * PI / 3.0, phaseWidth * float2(2, 4));
-    float2 direction = directionAndOrbit.xy;
+    float longSwell = 1.0 - smoothstep(2.0 * PI / 45.0, 2.0 * PI / 18.0, k);
+    // Long swells lose contrast across several footprint sizes as their apparent
+    // wavelength shrinks. The Gaussian attenuates before the original cutoff
+    // and leaves a small low-contrast tail beyond it.
+    float3 phaseWidths = phaseWidth * float3(1.0, 2.0, 4.0);
+    float3 gradualFilter = exp2(-0.86 * phaseWidths * phaseWidths);
+    float swellTransition = longSwell * smoothstep(0.8, 4.0, pixelWidth);
+    filter = lerp(filter, gradualFilter.x, swellTransition);
+    harmonicFilter = lerp(harmonicFilter, gradualFilter.yz, swellTransition);
     float2 envelopeGradient;
     float envelopeResolution;
     float envelope = swellEnvelope(rest, wave, direction, pixelWidth, envelopeGradient, envelopeResolution);
     float slope = wave.x * k * sqrt(lerp(1.0, envelope * envelope, envelopeResolution));
     lostVariance += 0.5 * slope * slope * (1.0 - filter * filter);
-    float2 harmonicSlope = slope * SwellCrestHarmonic * float2(2, 4);
+    float2 harmonicSlope = slope * SwellCrestHarmonics * float2(2, 4);
     lostVariance += 0.5 * dot(harmonicSlope * harmonicSlope, 1.0 - harmonicFilter * harmonicFilter);
-    if (filter <= 0.0)
+    // A grazing pixel can still resolve a broad swell across its short axis.
+    // Keep that slope in the low-frequency sky reflection.
+    float phaseSpan = abs(dot(waveVector, pixelDx)) + abs(dot(waveVector, pixelDy));
+    float reflectionSwell = 0.65 * longSwell * (1.0 - filter) * exp2(-2.5 * phaseSpan * phaseSpan);
+    if (filter <= 1e-4 && reflectionSwell <= 1e-4)
         return;
 
-    float2 waveVector = k * direction;
     float sine, cosine;
     sincos(dot(waveVector, rest) - wave.z * _Time.y + wave.w, sine, cosine);
+    float2 ridge = wave.x * swellRidgeProfile(sine, cosine, k, max(_GridSpacing, pixelWidth));
+    ridgeHeight += ridge.x * envelope;
+    ridgeGradient += ridge.x * envelopeGradient + ridge.y * envelope * waveVector;
+    distantSwellSlope += reflectionSwell * wave.x * cosine * (waveVector * envelope);
     float2 harmonics = swellCrestHarmonics(sine);
-    float shapedHeight = wave.x * (sine * filter + SwellCrestHarmonic * dot(harmonics, harmonicFilter));
+    float2 crestHarmonics = SwellCrestHarmonics * harmonicFilter;
+    float shapedHeight = wave.x * (sine * filter + dot(harmonics, crestHarmonics));
     float2 harmonicDerivative = -4.0 * sine * cosine * float2(1, 4.0 * harmonics.x);
-    float shapedSlope = wave.x * (cosine * filter
-        + SwellCrestHarmonic * dot(harmonicDerivative, harmonicFilter));
+    float shapedSlope = wave.x * (cosine * filter + dot(harmonicDerivative, crestHarmonics));
     float2 horizontal = direction * (directionAndOrbit.z * cosine * filter);
     float3 displacement = float3(horizontal.x, shapedHeight, horizontal.y);
     height += shapedHeight * envelope;
@@ -222,18 +299,29 @@ void accumulateWave(float2 rest, float4 wave, float3 directionAndOrbit, float pi
 
 // One FFT cascade: hardware trilinear/anisotropic filtering band-limits the slopes, and the
 // filtered second moments minus the squared mean slope give the roughness lost in the filter.
-void LimitOceanAnisotropy(inout float2 dx, inout float2 dy, float pixelWidth)
+float OceanSpectrumFootprint(inout float2 dx, inout float2 dy, float angularScale, float pixelWidth)
 {
+    // Keep a fixed minimum angular filter in the distance, including when the
+    // display resolution increases. Near the viewer use the native footprint.
+    float distant = smoothstep(0.8, 8.0, pixelWidth * angularScale);
+    float antialias = lerp(1.0, max(1.0, angularScale), distant);
+    dx *= antialias;
+    dy *= antialias;
     bool xMajor = dot(dx, dx) >= dot(dy, dy);
     float2 major = xMajor ? dx : dy;
     float2 minor = xMajor ? dy : dx;
     float majorWidth = max(length(major), 1e-8);
     float2 across = float2(-major.y, major.x) / majorWidth;
     float minorWidth = dot(minor, across);
-    float limit = smoothstep(0.8, 8.0, pixelWidth) * majorWidth * 0.75;
+    // A grazing pixel covers a long strip of sea. It can still resolve wave
+    // slopes across that strip. Cap the anisotropy at roughly 4:1.
+    float limit = distant * majorWidth * 0.25;
     minor += across * (minorWidth < 0.0 ? -1.0 : 1.0) * max(0.0, limit - abs(minorWidth));
     dx = xMajor ? major : minor;
     dy = xMajor ? minor : major;
+    // Retire a band to slope statistics as both axes lose detail. Keep a
+    // conservative fraction of the long axis in this test for solar glints.
+    return max(majorWidth * 0.40, min(majorWidth, max(abs(minorWidth), limit) * 1.5));
 }
 
 #define OCEAN_FFT_CASCADE(index, uv, weight, footprintScale) \
@@ -241,18 +329,22 @@ void LimitOceanAnisotropy(inout float2 dx, inout float2 dy, float pixelWidth)
     float2 sampleUV = uv; \
     float2 footprintX = ddx(sampleUV) * (footprintScale); \
     float2 footprintY = ddy(sampleUV) * (footprintScale); \
-    LimitOceanAnisotropy(footprintX, footprintY, pixelWidth); \
+    float footprint = OceanSpectrumFootprint(footprintX, footprintY, angularScale, pixelWidth); \
     float4 slopes = SAMPLE_TEXTURE2D_GRAD(_OceanFFTSlopes##index, sampler_OceanFFTDisplacement0, sampleUV, footprintX, footprintY); \
     float4 moments = SAMPLE_TEXTURE2D_GRAD(_OceanFFTExtra##index, sampler_OceanFFTDisplacement0, sampleUV, footprintX, footprintY); \
     float3 displacement = SAMPLE_TEXTURE2D_GRAD(_OceanFFTDisplacement##index, sampler_OceanFFTDisplacement0, sampleUV, footprintX, footprintY).xyz; \
-    /* Use the whole tile's slope moments for unresolved waves. Its mean slope is zero. */ \
-    float footprint = max(length(footprintX), length(footprintY)); \
-    float statisticalWeight = smoothstep(1.0 / 48.0, 1.0 / 8.0, footprint); \
+    /* Unresolved waves still contribute roughness, including broad variations across a tile. */ \
+    /* Spread the transition across several octaves of apparent wave size. */ \
+    float footprintOctaves = log2(max(1.0, 64.0 * footprint)); \
+    float statisticalWeight = smoothstep(0.0, 3.25, footprintOctaves); \
     [branch] if (statisticalWeight > 0.0) \
     { \
         float2 tileMoments = SAMPLE_TEXTURE2D_LOD(_OceanFFTExtra##index, sampler_OceanFFTDisplacement0, \
             float2(0.5, 0.5), log2(OCEAN_FFT_SIZE)).xy; \
-        moments.xy = lerp(moments.xy, tileMoments, statisticalWeight); \
+        float momentsMip = min(log2(OCEAN_FFT_SIZE), log2(OCEAN_FFT_SIZE * (0.125 + 1.5 * footprint))); \
+        float2 broadMoments = SAMPLE_TEXTURE2D_LOD(_OceanFFTExtra##index, sampler_OceanFFTDisplacement0, \
+            sampleUV, momentsMip).xy; \
+        moments.xy = lerp(moments.xy, lerp(tileMoments, broadMoments, 0.65), statisticalWeight); \
         moments.z *= 1.0 - statisticalWeight; \
         slopes *= 1.0 - statisticalWeight; \
         displacement *= 1.0 - statisticalWeight; \
@@ -267,16 +359,23 @@ void LimitOceanAnisotropy(inout float2 dx, inout float2 dy, float pixelWidth)
     lostVariance += dot(variance, warpScale) * envelopeMeanSquare * (weight) * (weight); \
 }
 
-SeaSample evaluateSeaPixel(float2 rest, float pixelWidth)
+SeaSample evaluateSeaPixel(float2 rest, float3 viewRay, float pixelWidth)
 {
     float3 tangentX = float3(1, 0, 0);
     float3 tangentZ = float3(0, 0, 1);
     float height = 0.0;
     float lostVariance = 0.0;
+    float2 distantSwellSlope = 0.0;
+    float ridgeHeight = 0.0;
+    float2 ridgeGradient = 0.0;
+    float2 pixelDx = ddx(rest);
+    float2 pixelDy = ddy(rest);
+    float angularWidth = max(length(ddx(viewRay)), length(ddy(viewRay)));
+    float angularScale = 0.002 / max(angularWidth, 1e-5);
     [loop]
     for (int i = 0; i < RADAR_SWELL_COUNT; i++)
-        accumulateWave(rest, _SwellWaves[i], _SwellDirections[i].xyz, pixelWidth,
-                       tangentX, tangentZ, height, lostVariance);
+        accumulateWave(rest, _SwellWaves[i], _SwellDirections[i].xyz, pixelWidth, pixelDx, pixelDy,
+                       tangentX, tangentZ, height, lostVariance, distantSwellSlope, ridgeHeight, ridgeGradient);
 
     float enabled = _OceanFFTInvLengths.w;
     float3 uvScale = _OceanFFTInvLengths.xyz;
@@ -289,15 +388,29 @@ SeaSample evaluateSeaPixel(float2 rest, float pixelWidth)
     OCEAN_FFT_CASCADE(1, windRest * uvScale.y, enabled, 1.0)
     float3 longerTangentX = tangentX;
     float3 longerTangentZ = tangentZ;
+    float crestHeight = height;
     // Give the shortest waves a wider footprint so their normals do not alias into glints.
     OCEAN_FFT_CASCADE(2, windRest * uvScale.z, enabled * _CapillaryStrength, 1.6)
+
+    float3 crestDerivative;
+    height += crestDisplacement(crestHeight, max(_GridSpacing, pixelWidth), crestDerivative).y;
+    float3 ridgeHeightDerivative, ridgeDerivative;
+    height += crestRidgeDisplacement(crestHeight, ridgeHeight, ridgeHeightDerivative, ridgeDerivative).y;
+    crestDerivative += ridgeHeightDerivative;
+    float3 crestTangentX = crestDerivative * longerTangentX.y + ridgeDerivative * ridgeGradient.x;
+    float3 crestTangentZ = crestDerivative * longerTangentZ.y + ridgeDerivative * ridgeGradient.y;
+    tangentX += crestTangentX;
+    tangentZ += crestTangentZ;
+    longerTangentX += crestTangentX;
+    longerTangentZ += crestTangentZ;
 
     SeaSample sea;
     sea.normal = SafeNormalize(cross(tangentZ, tangentX));
     // Capillary detail still shapes the solar glints. The broad sky reflection
     // responds primarily to the longer waves that carry recognizable cloud shapes.
-    sea.reflectionNormal = SafeNormalize(cross(lerp(longerTangentZ, tangentZ, 0.30),
-        lerp(longerTangentX, tangentX, 0.30)));
+    float3 reflectionTangentX = lerp(longerTangentX, tangentX, 0.30) + float3(0, distantSwellSlope.x, 0);
+    float3 reflectionTangentZ = lerp(longerTangentZ, tangentZ, 0.30) + float3(0, distantSwellSlope.y, 0);
+    sea.reflectionNormal = SafeNormalize(cross(reflectionTangentZ, reflectionTangentX));
     sea.height = height;
     sea.lostVariance = lostVariance;
     return sea;
@@ -415,7 +528,7 @@ float4 FilteredOceanSky(float3 normal, float3 view, float altitude, float lostVa
     return reflected;
 }
 
-float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light)
+float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, float pixelWidth)
 {
     float3 normal = sea.normal;
     float lostVariance = sea.lostVariance;
@@ -453,7 +566,10 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light)
     float3 dx = ddx(slopeError);
     float3 dy = ddy(slopeError);
     float roughness = lerp(0.024, 0.058, _Roughness);
-    float variance = roughness * roughness + 0.45 * lostVariance
+    // As fine glints become unresolved, spread their energy into the broader
+    // lobe of the slope distribution, gradually across the footprint range.
+    float unresolvedGlints = smoothstep(1.0, 22.0, pixelWidth);
+    float variance = roughness * roughness + lerp(0.45, 0.70, unresolvedGlints) * lostVariance
         + 0.15 * max(dot(dx, dx), dot(dy, dy));
     float nDotH2 = nDotH * nDotH;
     float distribution = exp(-(1.0 - nDotH2) / (variance * nDotH2))
@@ -463,7 +579,10 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light)
     float visibility = 0.5 / max(1e-4, nDotL * maskV + nDotV * maskL);
     float solarFresnel = 0.02 + 0.98 * pow(1.0 - vDotH, 5.0);
     float glint = distribution * visibility * solarFresnel * nDotL;
-    glint *= smoothstep(0.0, 0.055, nDotV);
+    // At grazing angles the unresolved wave faces mask one another over the
+    // slope distribution's angular width. Ease out their directional glint.
+    float grazingWidth = 0.055 + unresolvedGlints * sqrt(lostVariance);
+    glint *= smoothstep(0.0, grazingWidth, nDotV);
     return color + sunIrradiance * glint * 0.18;
 }
 

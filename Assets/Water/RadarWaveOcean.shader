@@ -7,7 +7,7 @@ Shader "Radar Wave/Ocean"
         _ScatterColor ("Water scatter albedo (linear RGB)", Vector) = (0.034, 0.076, 0.109, 0)
         _CapillaryStrength ("Capillary ripples (smallest waves)", Range(0, 1)) = 0.45
         _SubsurfaceStrength ("Crest subsurface scattering", Range(0, 12)) = 0.85
-        _HazeDensity ("Marine haze extinction (1/km)", Range(0, 1)) = 0.08
+        _HazeDensity ("Marine haze extinction (1/km)", Range(0, 1)) = 0.035
     }
 
     SubShader
@@ -67,16 +67,18 @@ Shader "Radar Wave/Ocean"
                 float2 rest = input.restXZ;
                 float pixelWidth = max(length(ddx(rest)), length(ddy(rest)));
 
-                SeaSample sea = evaluateSeaPixel(rest, pixelWidth);
+                SeaSample sea = evaluateSeaPixel(rest, eye, pixelWidth);
                 float3 light = _VoxelDaylight > 0.03
                     ? SkyApparentSunDirection(_VoxelSunDirection, GetCameraPositionWS().y)
                     : -_VoxelSunDirection;
-                float3 color = ShadeOcean(sea, input.positionWS, -eye, light);
+                float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth);
                 float3 horizon = OceanHorizonSky(eye, input.positionWS.y);
                 color = ApplyOceanHaze(color, horizon, distanceToEye);
 
                 float fade = _HorizonFade * smoothstep(_WaveSettings.w * 0.8, _WaveSettings.w, length(toPixel.xz));
-                color = lerp(color, horizon, fade);
+                // Leave a water contribution at the horizon. The marine haze
+                // already attenuates the wave contrast along the sightline.
+                color = lerp(color, horizon, fade * 0.35);
 
                 return half4(color, 1.0);
             }
