@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -12,9 +13,18 @@ namespace Water
         [SerializeField] private Shader reflectionShader;
         [SerializeField] private Water reflectionOcean;
 
-        private const float CloudBase = 144f;
-        private const float CloudTop = 240f;
-        private const float SunStrength = 1.65f;
+        [SerializeField, Range(0f, 360f)] private float sunAzimuth = 325f;
+        [SerializeField, Range(0f, 5f)] private float sunStrength = 1.65f;
+        [SerializeField, Range(0f, 1f)] private float rain;
+        [SerializeField] private bool cloudsEnabled = true;
+        [SerializeField, Range(0f, 1f)] private float cloudCoverage = 0.28f;
+        [SerializeField, Min(0f)] private float cloudBase = 144f;
+        [SerializeField, Min(1f)] private float cloudThickness = 96f;
+        [SerializeField, Range(0.2f, 3f)] private float cloudScale = 1f;
+        [SerializeField, Range(0f, 5f)] private float cloudSpeed = 1f;
+        [SerializeField, Range(16, 256)] private int cloudSteps = 124;
+        [SerializeField, Range(1000f, 18000f)] private float cloudDrawDistance = 6000f;
+        private bool environmentDirty;
         private const int ReflectionSize = 256;
         private static readonly Vector3[] FaceForward =
         {
@@ -49,13 +59,7 @@ namespace Water
 
             Shader.SetGlobalFloat("_PlanetModeEnabled", 0);
             Shader.SetGlobalFloat("_VoxelAltitudeOffset", 0);
-            Shader.SetGlobalFloat("_VoxelRain", 0);
-            Shader.SetGlobalFloat("_VoxelCloudsEnabled", 1);
-            Shader.SetGlobalFloat("_VoxelCloudCoverage", 0.28f);
-            Shader.SetGlobalFloat("_VoxelCloudSteps", 124);
-            Shader.SetGlobalFloat("_VoxelCloudDrawDistance", 6000);
-            Shader.SetGlobalVector("_VoxelCloudLayer", new Vector4(CloudBase, CloudTop, 1f, 1f));
-            UpdateSkyLight();
+            ApplyEnvironment();
             viewCamera = GetComponent<Camera>();
             if (reflectionOcean == null)
                 reflectionOcean = FindFirstObjectByType<Water>();
@@ -72,29 +76,80 @@ namespace Water
         {
             if (atmosphere == null)
                 return;
-            if (timeOfDay != lastTimeOfDay)
-                UpdateSkyLight();
+            if (environmentDirty || timeOfDay != lastTimeOfDay)
+                ApplyEnvironment();
             Shader.SetGlobalFloat("_VoxelTime", Time.time);
+        }
+
+        [Serializable]
+        public struct DebugSettings
+        {
+            public float timeOfDay, sunAzimuth, sunStrength, rain;
+            public bool cloudsEnabled;
+            public float cloudCoverage, cloudBase, cloudThickness, cloudScale, cloudSpeed, cloudDrawDistance;
+            public int cloudSteps;
+        }
+
+        public DebugSettings GetDebugSettings() => new DebugSettings
+        {
+            timeOfDay = timeOfDay, sunAzimuth = sunAzimuth, sunStrength = sunStrength, rain = rain,
+            cloudsEnabled = cloudsEnabled, cloudCoverage = cloudCoverage, cloudBase = cloudBase,
+            cloudThickness = cloudThickness, cloudScale = cloudScale, cloudSpeed = cloudSpeed,
+            cloudDrawDistance = cloudDrawDistance, cloudSteps = cloudSteps
+        };
+
+        public void SetDebugSettings(DebugSettings settings)
+        {
+            timeOfDay = Mathf.Clamp01(settings.timeOfDay);
+            sunAzimuth = Mathf.Repeat(settings.sunAzimuth, 360f);
+            sunStrength = Mathf.Clamp(settings.sunStrength, 0f, 5f);
+            rain = Mathf.Clamp01(settings.rain);
+            cloudsEnabled = settings.cloudsEnabled;
+            cloudCoverage = Mathf.Clamp01(settings.cloudCoverage);
+            cloudBase = Mathf.Max(0f, settings.cloudBase);
+            cloudThickness = Mathf.Max(1f, settings.cloudThickness);
+            cloudScale = Mathf.Clamp(settings.cloudScale, 0.2f, 3f);
+            cloudSpeed = Mathf.Clamp(settings.cloudSpeed, 0f, 5f);
+            cloudSteps = Mathf.Clamp(settings.cloudSteps, 16, 256);
+            cloudDrawDistance = Mathf.Clamp(settings.cloudDrawDistance, 1000f, 18000f);
+            environmentDirty = true;
+        }
+
+        private void OnValidate() => environmentDirty = true;
+
+        private void ApplyEnvironment()
+        {
+            if (atmosphere == null)
+                return;
+            environmentDirty = false;
+            Shader.SetGlobalFloat("_VoxelRain", rain);
+            Shader.SetGlobalFloat("_VoxelCloudsEnabled", cloudsEnabled ? 1f : 0f);
+            Shader.SetGlobalFloat("_VoxelCloudCoverage", cloudCoverage);
+            Shader.SetGlobalFloat("_VoxelCloudSteps", cloudSteps);
+            Shader.SetGlobalFloat("_VoxelCloudDrawDistance", cloudDrawDistance);
+            Shader.SetGlobalVector("_VoxelCloudLayer", new Vector4(cloudBase,
+                cloudBase + cloudThickness, cloudScale, cloudSpeed));
+            UpdateSkyLight();
         }
 
         private void UpdateSkyLight()
         {
             captureTime = double.NegativeInfinity;
             lastTimeOfDay = timeOfDay;
-            Quaternion rotation = Quaternion.Euler(timeOfDay * 360f - 90f, -35f, 0f);
+            Quaternion rotation = Quaternion.Euler(timeOfDay * 360f - 90f, sunAzimuth, 0f);
             Vector3 direction = rotation * Vector3.back;
             float daylight = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(-0.08f, 0.25f, direction.y));
             float night = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(-0.18f, 0.04f, direction.y));
             atmosphere.Lighting(transform.position.y, direction, out Color solar, out Color lunar, out _);
-            Color direct = daylight > 0.03f ? solar * SunStrength : lunar * 3f;
-            atmosphere.Lighting((CloudBase + CloudTop) * 0.5f, direction,
+            Color direct = daylight > 0.03f ? solar * sunStrength : lunar * 3f;
+            atmosphere.Lighting(cloudBase + cloudThickness * 0.5f, direction,
                 out Color cloudSolar, out Color cloudLunar, out Color cloudSky);
 
             Shader.SetGlobalVector("_VoxelSunDirection", direction);
             Shader.SetGlobalVector("_VoxelSunColor", direct);
-            Shader.SetGlobalFloat("_OceanSunStrength", SunStrength);
+            Shader.SetGlobalFloat("_OceanSunStrength", sunStrength);
             Shader.SetGlobalFloat("_VoxelDaylight", daylight);
-            Shader.SetGlobalVector("_VoxelCloudLightColor", daylight > 0.03f ? cloudSolar * SunStrength : cloudLunar * 3f);
+            Shader.SetGlobalVector("_VoxelCloudLightColor", daylight > 0.03f ? cloudSolar * sunStrength : cloudLunar * 3f);
             Shader.SetGlobalVector("_VoxelCloudSkyColor", cloudSky + new Color(0.035f, 0.05f, 0.08f) * night);
 
             if (sun != null && Application.IsPlaying(gameObject))

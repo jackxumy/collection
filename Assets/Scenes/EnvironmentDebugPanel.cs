@@ -1,0 +1,378 @@
+using System;
+using UnityEngine;
+
+namespace Water
+{
+    [DisallowMultipleComponent]
+    [AddComponentMenu("Debug/Environment Debug Panel")]
+    public sealed class EnvironmentDebugPanel : MonoBehaviour
+    {
+        [SerializeField] private Water water;
+        [SerializeField] private SkyEnvironment sky;
+        [SerializeField] private bool expanded;
+        private const float Width = 350f;
+        private static readonly string[] Tabs = { "水面", "云", "天空" };
+        private static EnvironmentDebugPanel activePanel;
+        private int tab;
+        private Vector2 scroll;
+        private bool swellOpen, windOpen, surfaceOpen = true;
+        private Water.SeaState seaState, initialSeaState;
+        private WindSeaSettings wind, initialWind;
+        private float gain, share, initialGain, initialShare;
+        private Water.SurfaceSettings surface, initialSurface;
+        private SkyEnvironment.DebugSettings environment, initialEnvironment;
+        private bool waterBound, skyBound;
+        private GUIStyle panelStyle, titleStyle, labelStyle, mutedStyle, buttonStyle, selectedStyle, sectionStyle;
+        private Texture2D panelTexture, buttonTexture, selectedTexture;
+        private Font font;
+
+        private float Scale => Mathf.Clamp(Screen.width / 1600f, 0.8f, 1.25f);
+        private Rect PanelRect => new Rect(12f, 12f, Mathf.Min(Width, Screen.width / Scale - 24f),
+            Mathf.Max(100f, Screen.height / Scale - 24f));
+        private Rect HandleRect => new Rect(0, 24f, 46f, 116f);
+
+        public static bool CapturesPointer
+        {
+            get
+            {
+                var panel = activePanel;
+                if (panel == null || !panel.isActiveAndEnabled || Cursor.lockState == CursorLockMode.Locked)
+                    return false;
+                Vector2 mouse = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y) / panel.Scale;
+                return (panel.expanded ? panel.PanelRect : panel.HandleRect).Contains(mouse);
+            }
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetRuntimeState() => activePanel = null;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        private static void InitializeRuntimePanel() => EnsureForScene();
+
+        // An already-open editor scene may not contain newly serialized components.
+        // Install the runtime UI from the loaded targets as well as supporting the
+        // component saved in SampleScene. Never create a second panel.
+        internal static EnvironmentDebugPanel EnsureForScene()
+        {
+            var existing = FindFirstObjectByType<EnvironmentDebugPanel>();
+            if (existing != null)
+            {
+                if (existing.isActiveAndEnabled) activePanel = existing;
+                return existing;
+            }
+            var environment = FindFirstObjectByType<SkyEnvironment>();
+            var ocean = FindFirstObjectByType<Water>();
+            if (environment == null && ocean == null)
+                return null;
+            var host = environment != null ? environment.gameObject : ocean.gameObject;
+            return host.AddComponent<EnvironmentDebugPanel>();
+        }
+
+        public void ToggleExpanded()
+        {
+            expanded = !expanded;
+            if (!expanded) return;
+            var flyCamera = FindFirstObjectByType<OceanFlyCamera>();
+            if (flyCamera != null) flyCamera.ReleaseLookForUI();
+            Cursor.lockState = CursorLockMode.None;
+            Cursor.visible = true;
+        }
+
+        private void OnEnable()
+        {
+            activePanel = this;
+            BindTargets();
+        }
+
+        private void BindTargets()
+        {
+            if (water == null) water = FindFirstObjectByType<Water>();
+            if (sky == null) sky = FindFirstObjectByType<SkyEnvironment>();
+            waterBound = water != null;
+            skyBound = sky != null;
+            if (waterBound)
+            {
+                seaState = initialSeaState = water.CurrentSeaState;
+                gain = initialGain = water.DisplayGain;
+                share = initialShare = water.SwellShare;
+                wind = water.CopyWindSeaSettings();
+                initialWind = wind.Copy();
+                surface = initialSurface = water.GetSurfaceSettings();
+            }
+            if (skyBound) environment = initialEnvironment = sky.GetDebugSettings();
+        }
+
+        private void Update()
+        {
+            if (Input.GetKeyDown(KeyCode.F1)) ToggleExpanded();
+        }
+
+        private static Texture2D Solid(Color color)
+        {
+            var texture = new Texture2D(1, 1) { hideFlags = HideFlags.HideAndDontSave };
+            texture.SetPixel(0, 0, color);
+            texture.Apply();
+            return texture;
+        }
+
+        private void EnsureStyles()
+        {
+            if (panelStyle != null) return;
+            string[] installed = Font.GetOSInstalledFontNames();
+            foreach (string candidate in new[] { "Microsoft YaHei", "Noto Sans CJK SC", "PingFang SC", "SimHei" })
+                if (Array.Exists(installed, name => name == candidate))
+                {
+                    font = Font.CreateDynamicFontFromOSFont(candidate, 16);
+                    break;
+                }
+            panelTexture = Solid(new Color(0.055f, 0.075f, 0.105f, 0.96f));
+            buttonTexture = Solid(new Color(0.13f, 0.17f, 0.22f));
+            selectedTexture = Solid(new Color(0.12f, 0.38f, 0.48f));
+            panelStyle = new GUIStyle(GUI.skin.box) { padding = new RectOffset(16, 16, 14, 14) };
+            panelStyle.normal.background = panelTexture;
+            labelStyle = new GUIStyle(GUI.skin.label) { fontSize = 13, font = font, richText = false };
+            labelStyle.normal.textColor = new Color(0.88f, 0.93f, 0.97f);
+            titleStyle = new GUIStyle(labelStyle) { fontSize = 19, fontStyle = FontStyle.Bold };
+            mutedStyle = new GUIStyle(labelStyle) { fontSize = 11, wordWrap = true };
+            mutedStyle.normal.textColor = new Color(0.57f, 0.67f, 0.75f);
+            buttonStyle = new GUIStyle(GUI.skin.button)
+            {
+                font = font, fontSize = 13, fixedHeight = 30,
+                margin = new RectOffset(2, 2, 3, 3)
+            };
+            buttonStyle.normal.background = buttonTexture;
+            buttonStyle.normal.textColor = Color.white;
+            buttonStyle.hover.textColor = Color.white;
+            buttonStyle.active.textColor = Color.white;
+            selectedStyle = new GUIStyle(buttonStyle);
+            selectedStyle.normal.background = selectedTexture;
+            sectionStyle = new GUIStyle(buttonStyle) { alignment = TextAnchor.MiddleLeft, fontStyle = FontStyle.Bold };
+        }
+
+        private void OnGUI()
+        {
+            EnsureStyles();
+            Matrix4x4 previousMatrix = GUI.matrix;
+            Color previousColor = GUI.color;
+            int previousDepth = GUI.depth;
+            try
+            {
+                GUI.matrix = Matrix4x4.Scale(new Vector3(Scale, Scale, 1f));
+                GUI.color = Color.white;
+                GUI.depth = -100;
+                if (!expanded)
+                {
+                    if (GUI.Button(HandleRect, "调试\n\n›\n\nF1", buttonStyle)) ToggleExpanded();
+                    return;
+                }
+                GUILayout.BeginArea(PanelRect, panelStyle);
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("环境调试", titleStyle);
+                if (GUILayout.Button("收起 ‹", buttonStyle, GUILayout.Width(76))) ToggleExpanded();
+                GUILayout.EndHorizontal();
+                GUILayout.Label("实时预览 · F1 折叠 / 展开", mutedStyle);
+                GUILayout.Space(10);
+                GUILayout.BeginHorizontal();
+                for (int i = 0; i < Tabs.Length; i++)
+                    if (GUILayout.Button(Tabs[i], i == tab ? selectedStyle : buttonStyle))
+                    {
+                        tab = i;
+                        scroll = Vector2.zero;
+                        GUI.FocusControl(null);
+                    }
+                GUILayout.EndHorizontal();
+                GUILayout.Space(8);
+                scroll = GUILayout.BeginScrollView(scroll);
+                if (tab == 0)
+                {
+                    if (water != null && waterBound) DrawWater();
+                    else MissingTarget("没有找到水面组件");
+                }
+                else if (sky != null && skyBound)
+                {
+                    if (tab == 1) DrawClouds(); else DrawSky();
+                }
+                else MissingTarget("没有找到天空环境组件");
+                GUILayout.EndScrollView();
+                GUILayout.Space(8);
+                if (GUILayout.Button("恢复当前页初始值", buttonStyle)) ResetCurrentTab();
+                GUILayout.Label("仅在运行期间调试，不写入材质或场景资源。\n右键拖动视角 · WASD 移动 · Q/E 升降", mutedStyle);
+                GUILayout.EndArea();
+            }
+            finally
+            {
+                GUI.matrix = previousMatrix;
+                GUI.color = previousColor;
+                GUI.depth = previousDepth;
+            }
+        }
+
+        private void MissingTarget(string message)
+        {
+            GUILayout.Label(message, labelStyle);
+            if (GUILayout.Button("重新查找场景组件", buttonStyle)) BindTargets();
+        }
+
+        private void Foldout(string title, ref bool open)
+        {
+            bool previous = GUI.changed;
+            if (GUILayout.Button((open ? "▾  " : "▸  ") + title, sectionStyle)) open = !open;
+            GUI.changed = previous;
+        }
+
+        private void Slider(string title, ref float value, float min, float max, string format = "0.00", string unit = "")
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(title, labelStyle);
+            GUILayout.Label(value.ToString(format) + unit, labelStyle, GUILayout.Width(86));
+            GUILayout.EndHorizontal();
+            value = GUILayout.HorizontalSlider(value, min, max, GUILayout.Height(20));
+            GUILayout.Space(3);
+        }
+
+        private void Toggle(string title, ref bool value)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(title, labelStyle);
+            if (GUILayout.Button(value ? "开启" : "关闭", value ? selectedStyle : buttonStyle, GUILayout.Width(70)))
+            {
+                value = !value;
+                GUI.changed = true;
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        private void DrawWater()
+        {
+            GUI.changed = false;
+            Foldout("涌浪", ref swellOpen);
+            if (swellOpen)
+            {
+                Slider("有效浪高", ref seaState.significantWaveHeight, 0.1f, 6f, "0.00", " m");
+                Slider("峰值周期", ref seaState.peakPeriod, 3f, 15f, "0.0", " s");
+                Slider("来浪方向", ref seaState.waveFromDegrees, 0f, 360f, "0", "°");
+                Slider("显示增益", ref gain, 0.1f, 16f);
+                Slider("涌浪比例", ref share, 0f, 1f);
+                Slider("海流速度", ref seaState.currentSpeed, 0f, 3f, "0.00", " m/s");
+                Slider("海流方向", ref seaState.currentToDegrees, 0f, 360f, "0", "°");
+            }
+            Foldout("FFT 风浪", ref windOpen);
+            if (windOpen)
+            {
+                Toggle("启用风浪", ref wind.enabled);
+                Slider("风速", ref wind.windSpeed, 0.5f, 25f, "0.0", " m/s");
+                Slider("风区长度", ref wind.fetchKm, 1f, 1000f, "0", " km");
+                Slider("风向偏移", ref wind.directionOffset, -180f, 180f, "0", "°");
+                Slider("风浪振幅", ref wind.amplitude, 0f, 3f);
+                Slider("水平挤压", ref wind.choppiness, 0f, 1.6f);
+                Slider("谱峰增强", ref wind.peakEnhancement, 1f, 7f);
+                if (GUILayout.Button("更换风浪波形", buttonStyle))
+                {
+                    wind.seed = wind.seed == int.MaxValue ? 1 : wind.seed + 1;
+                    GUI.changed = true;
+                }
+            }
+            if (GUI.changed) water.SetDebugSimulation(seaState, gain, share, wind);
+            GUI.changed = false;
+            Foldout("尖峰与材质", ref surfaceOpen);
+            if (surfaceOpen)
+            {
+                Slider("局部尖峰强度", ref surface.sharpCrests, 0f, 2f);
+                Slider("反射粗糙度", ref surface.roughness, 0.08f, 0.65f);
+                Slider("细小波纹", ref surface.capillary, 0f, 1f);
+                Slider("浪尖透光", ref surface.subsurface, 0f, 12f);
+                Slider("海面雾霭", ref surface.haze, 0f, 1f, "0.000");
+                Slider("散射颜色 R", ref surface.scatter.r, 0f, 0.3f, "0.000");
+                Slider("散射颜色 G", ref surface.scatter.g, 0f, 0.3f, "0.000");
+                Slider("散射颜色 B", ref surface.scatter.b, 0f, 0.3f, "0.000");
+                Toggle("远处融合", ref surface.horizonFade);
+            }
+            if (GUI.changed) water.SetSurfaceSettings(surface);
+        }
+
+        private void DrawClouds()
+        {
+            environment = sky.GetDebugSettings();
+            GUI.changed = false;
+            Toggle("体积云", ref environment.cloudsEnabled);
+            Slider("覆盖率", ref environment.cloudCoverage, 0f, 1f);
+            Slider("云底高度", ref environment.cloudBase, 0f, 2000f, "0", " m");
+            Slider("云层厚度", ref environment.cloudThickness, 10f, 1500f, "0", " m");
+            Slider("云形尺度系数", ref environment.cloudScale, 0.2f, 3f);
+            GUILayout.Label("尺度系数越大，云形越小、越密。", mutedStyle);
+            Slider("移动速度", ref environment.cloudSpeed, 0f, 5f);
+            GUILayout.Space(8);
+            GUILayout.Label("渲染质量", sectionStyle);
+            float steps = environment.cloudSteps;
+            Slider("采样步数", ref steps, 16f, 256f, "0");
+            environment.cloudSteps = Mathf.RoundToInt(steps);
+            Slider("渲染距离", ref environment.cloudDrawDistance, 1000f, 18000f, "0", " m");
+            GUILayout.Label("步数和距离越高，渲染开销越大。", mutedStyle);
+            if (GUI.changed) sky.SetDebugSettings(environment);
+        }
+
+        private void DrawSky()
+        {
+            environment = sky.GetDebugSettings();
+            GUI.changed = false;
+            float hours = environment.timeOfDay * 24f;
+            Slider("昼夜时刻", ref hours, 0f, 24f, "0.00", " h");
+            environment.timeOfDay = hours / 24f;
+            Slider("太阳方位", ref environment.sunAzimuth, 0f, 360f, "0", "°");
+            Slider("太阳光强", ref environment.sunStrength, 0f, 5f);
+            Slider("雨雾程度", ref environment.rain, 0f, 1f);
+            GUILayout.Label("雨雾同时影响天空散射、云形和海面雾霭。\n天空和云的调整会同步刷新海面反射。", mutedStyle);
+            if (GUI.changed) sky.SetDebugSettings(environment);
+        }
+
+        private void ResetCurrentTab()
+        {
+            if (tab == 0 && water != null && waterBound)
+            {
+                seaState = initialSeaState;
+                gain = initialGain;
+                share = initialShare;
+                wind = initialWind.Copy();
+                surface = initialSurface;
+                water.SetDebugSimulation(seaState, gain, share, wind);
+                water.SetSurfaceSettings(surface);
+            }
+            else if (sky != null && skyBound)
+            {
+                environment = sky.GetDebugSettings();
+                if (tab == 1)
+                {
+                    environment.cloudsEnabled = initialEnvironment.cloudsEnabled;
+                    environment.cloudCoverage = initialEnvironment.cloudCoverage;
+                    environment.cloudBase = initialEnvironment.cloudBase;
+                    environment.cloudThickness = initialEnvironment.cloudThickness;
+                    environment.cloudScale = initialEnvironment.cloudScale;
+                    environment.cloudSpeed = initialEnvironment.cloudSpeed;
+                    environment.cloudDrawDistance = initialEnvironment.cloudDrawDistance;
+                    environment.cloudSteps = initialEnvironment.cloudSteps;
+                }
+                else
+                {
+                    environment.timeOfDay = initialEnvironment.timeOfDay;
+                    environment.sunAzimuth = initialEnvironment.sunAzimuth;
+                    environment.sunStrength = initialEnvironment.sunStrength;
+                    environment.rain = initialEnvironment.rain;
+                }
+                sky.SetDebugSettings(environment);
+            }
+        }
+
+        private void OnDisable()
+        {
+            if (activePanel == this) activePanel = null;
+        }
+
+        private void OnDestroy()
+        {
+            Destroy(panelTexture);
+            Destroy(buttonTexture);
+            Destroy(selectedTexture);
+            Destroy(font);
+        }
+    }
+}

@@ -20,6 +20,8 @@ namespace Water
         [Range(0f, 1.6f)] public float choppiness = 0.9f;
         public int seed = 1337;
 
+        public WindSeaSettings Copy() => (WindSeaSettings)MemberwiseClone();
+
         // Fetch-limited significant height, capped by a fully developed sea (Pierson-Moskowitz).
         public float SignificantHeight()
         {

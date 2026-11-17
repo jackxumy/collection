@@ -18,6 +18,7 @@ namespace Water
 
         private void OnEnable()
         {
+            if (Application.isPlaying) EnvironmentDebugPanel.EnsureForScene();
             Vector3 angles = transform.eulerAngles;
             yaw = angles.y;
             pitch = Mathf.DeltaAngle(0f, angles.x);
@@ -27,6 +28,12 @@ namespace Water
         {
             if (!Application.isFocused)
                 return;
+
+            if (EnvironmentDebugPanel.CapturesPointer)
+            {
+                StopLooking();
+                return;
+            }
 
             if (Input.GetMouseButtonUp(1) || Input.GetKeyDown(KeyCode.Escape))
                 StopLooking();
@@ -63,6 +70,8 @@ namespace Water
             Cursor.visible = false;
             looking = true;
         }
+
+        public void ReleaseLookForUI() => StopLooking();
 
         private void StopLooking()
         {

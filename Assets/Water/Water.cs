@@ -75,6 +75,66 @@ namespace Water
         private OceanFFT fft;
         private CommandBuffer fftCommands;
 
+        public SeaState CurrentSeaState => seaState;
+        public float DisplayGain => displayGain;
+        public float SwellShare => swellShare;
+        public WindSeaSettings CopyWindSeaSettings() => windSea.Copy();
+
+        public void SetDebugSimulation(SeaState state, float gain, float share, WindSeaSettings wind)
+        {
+            seaState = state;
+            displayGain = Mathf.Clamp(gain, 0.1f, 16f);
+            swellShare = Mathf.Clamp01(share);
+            windSea = wind.Copy();
+            // Apply at most once on the next frame, including during slider drags.
+            dirty = true;
+        }
+
+        [Serializable]
+        public struct SurfaceSettings
+        {
+            public float sharpCrests, roughness, capillary, subsurface, haze;
+            public bool horizonFade;
+            public Color scatter;
+        }
+
+        public SurfaceSettings GetSurfaceSettings()
+        {
+            var renderer = GetComponent<MeshRenderer>();
+            var block = new MaterialPropertyBlock();
+            renderer.GetPropertyBlock(block);
+            Material material = renderer.sharedMaterial;
+            float Read(string name)
+            {
+                int id = Shader.PropertyToID(name);
+                return block.HasProperty(id) ? block.GetFloat(id) : material.GetFloat(id);
+            }
+            int scatterId = Shader.PropertyToID("_ScatterColor");
+            Vector4 scatter = block.HasProperty(scatterId) ? block.GetVector(scatterId) : material.GetVector(scatterId);
+            return new SurfaceSettings
+            {
+                sharpCrests = Read("_SharpCrestStrength"), roughness = Read("_Roughness"),
+                capillary = Read("_CapillaryStrength"), subsurface = Read("_SubsurfaceStrength"),
+                haze = Read("_HazeDensity"), horizonFade = Read("_HorizonFade") > 0.5f,
+                scatter = new Color(scatter.x, scatter.y, scatter.z, 1)
+            };
+        }
+
+        public void SetSurfaceSettings(SurfaceSettings settings)
+        {
+            if (meshRenderer == null || properties == null)
+                return;
+            meshRenderer.GetPropertyBlock(properties);
+            properties.SetFloat("_SharpCrestStrength", Mathf.Clamp(settings.sharpCrests, 0f, 2f));
+            properties.SetFloat("_Roughness", Mathf.Clamp(settings.roughness, 0.08f, 0.65f));
+            properties.SetFloat("_CapillaryStrength", Mathf.Clamp01(settings.capillary));
+            properties.SetFloat("_SubsurfaceStrength", Mathf.Clamp(settings.subsurface, 0f, 12f));
+            properties.SetFloat("_HazeDensity", Mathf.Clamp01(settings.haze));
+            properties.SetFloat("_HorizonFade", settings.horizonFade ? 1f : 0f);
+            properties.SetVector("_ScatterColor", new Vector4(settings.scatter.r, settings.scatter.g, settings.scatter.b, 0));
+            meshRenderer.SetPropertyBlock(properties);
+        }
+
         public void SetSeaState(SeaState state)
         {
             seaState = state;
