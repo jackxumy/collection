@@ -1,6 +1,6 @@
 // Tessendorf FFT ocean: JONSWAP wind sea, Donelan-Banner directional spreading, choppy
 // displacement. One patch per dispatch group; three cascades with incommensurate sizes are
-// driven from RadarWave.OceanFFT so their tiling periods never line up.
+// driven from Water.OceanFFT so their tiling periods never line up.
 #pragma kernel InitSpectrum
 #pragma kernel TimeSpectrum
 #pragma kernel FFTRows

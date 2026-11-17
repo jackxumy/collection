@@ -1,6 +1,6 @@
 using UnityEngine;
 
-namespace RadarWave
+namespace Water
 {
     [DisallowMultipleComponent]
     [RequireComponent(typeof(Camera))]

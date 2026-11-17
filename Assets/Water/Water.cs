@@ -3,13 +3,13 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 
-namespace RadarWave
+namespace Water
 {
     [ExecuteAlways]
     [DisallowMultipleComponent]
     [RequireComponent(typeof(MeshFilter), typeof(MeshRenderer))]
-    [AddComponentMenu("Water/Radar Wave Ocean")]
-    public sealed class RadarWaveOcean : MonoBehaviour
+    [AddComponentMenu("Water/Water")]
+    public sealed class Water : MonoBehaviour
     {
         private const int SwellCount = 32;
         private const float Gravity = 9.81f;
@@ -177,7 +177,8 @@ namespace RadarWave
             verticalMargin = (verticalMargin * 1.91f * 1.115f + windSeaHeight * 2.05f) * 1.95f;
             // Two standard deviations of the combined (independent) sea heights.
             float heightScale = 0.5f * Mathf.Sqrt(swellHeight * swellHeight + windSeaHeight * windSeaHeight) + 1e-3f;
-            verticalMargin += heightScale * 1.05f;
+            // Two bounded ridge octaves (1 + 0.34), at material strength up to 2.
+            verticalMargin += heightScale * 2.68f;
             fft?.Configure(windSea, heading + windSea.directionOffset);
             float halfSize = Mathf.Clamp(wavelength * 3f, 60f, 1200f);
             float horizon = horizonDistance;
@@ -276,7 +277,7 @@ namespace RadarWave
                 float angularFrequency = Tau * frequency;
                 float k = angularFrequency * angularFrequency / Gravity;
                 // Give one quarter of the swell energy to a crossing system while preserving
-                // the period distribution and total variance supplied by the radar spectrum.
+                // the period distribution and total variance supplied by the wave spectrum.
                 bool crossing = i % 4 == 1;
                 float spread = crossing ? 36f : 50f;
                 float bearing = heading + (crossing ? -63f : 0f);
@@ -367,7 +368,7 @@ namespace RadarWave
                     }
                 }
 
-                mesh = new Mesh { name = "Radar Wave Grid", hideFlags = HideFlags.HideAndDontSave };
+                mesh = new Mesh { name = "Water Grid", hideFlags = HideFlags.HideAndDontSave };
                 if (vertices.Length > ushort.MaxValue)
                     mesh.indexFormat = IndexFormat.UInt32;
                 mesh.vertices = vertices;

@@ -7,7 +7,7 @@ Material:
   m_CorrespondingSourceObject: {fileID: 0}
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
-  m_Name: RadarWaveOcean
+  m_Name: Water
   m_Shader: {fileID: 4800000, guid: 9febc04693124061b14ed6560476134f, type: 3}
   m_ValidKeywords: []
   m_InvalidKeywords: []

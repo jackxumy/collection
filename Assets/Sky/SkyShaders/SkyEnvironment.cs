@@ -1,7 +1,7 @@
 using UnityEngine;
 using UnityEngine.Rendering;
 
-namespace RadarWave
+namespace Water
 {
     [ExecuteAlways]
     [DisallowMultipleComponent]
@@ -10,7 +10,7 @@ namespace RadarWave
         [SerializeField, Range(0f, 1f)] private float timeOfDay = 0.302f;
         [SerializeField] private Light sun;
         [SerializeField] private Shader reflectionShader;
-        [SerializeField] private RadarWaveOcean reflectionOcean;
+        [SerializeField] private Water reflectionOcean;
 
         private const float CloudBase = 144f;
         private const float CloudTop = 240f;
@@ -58,7 +58,7 @@ namespace RadarWave
             UpdateSkyLight();
             viewCamera = GetComponent<Camera>();
             if (reflectionOcean == null)
-                reflectionOcean = FindFirstObjectByType<RadarWaveOcean>();
+                reflectionOcean = FindFirstObjectByType<Water>();
             if (viewCamera != null && reflectionShader != null && reflectionShader.isSupported &&
                 SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf))
             {

@@ -2,7 +2,7 @@ using System;
 using UnityEngine;
 using UnityEngine.Rendering;
 
-namespace RadarWave
+namespace Water
 {
     [Serializable]
     public sealed class WindSeaSettings

@@ -1,4 +1,4 @@
-Shader "Radar Wave/Ocean"
+Shader "Water"
 {
     Properties
     {
@@ -6,6 +6,7 @@ Shader "Radar Wave/Ocean"
         _Roughness ("Reflection roughness", Range(0.08, 0.65)) = 0.18
         _ScatterColor ("Water scatter albedo (linear RGB)", Vector) = (0.034, 0.076, 0.109, 0)
         _CapillaryStrength ("Capillary ripples (smallest waves)", Range(0, 1)) = 0.45
+        _SharpCrestStrength ("Sharp crest strength (selected waves)", Range(0, 2)) = 1.65
         _SubsurfaceStrength ("Crest subsurface scattering", Range(0, 12)) = 0.85
         _HazeDensity ("Marine haze extinction (1/km)", Range(0, 1)) = 0.035
     }
@@ -18,7 +19,7 @@ Shader "Radar Wave/Ocean"
 
         HLSLINCLUDE
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
-        #include "RadarWaveSurface.hlsl"
+        #include "WaterSurface.hlsl"
 
         struct Varyings
         {

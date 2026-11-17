@@ -2,7 +2,7 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
 
-namespace RadarWave
+namespace Water
 {
     public sealed class WorldCloudRendererFeature : ScriptableRendererFeature
     {

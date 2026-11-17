@@ -2,7 +2,7 @@ using System;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 
-namespace RadarWave
+namespace Water
 {
     // Original IterationRP noise and combined atmosphere table. Texture formats
     // are explicitly linear: colour conversion would corrupt density/optical depth.
