@@ -25,7 +25,7 @@ float TraceFogCloudSunVisibility(float3 position, float shadowFootprint)
         float3 samplePosition = position + _VoxelSunDirection * (enter + (i + 0.5) * width);
         column += CloudDensities(samplePosition, false, mips.x, mips.y, mips.z).x;
     }
-    return exp(-column * width * CloudExtinction());
+    return exp(-column * width * 0.85 * _VoxelCloudLayer.z);
 }
 
 float FogCloudSunVisibility(float3 position, float shadowFootprint)
