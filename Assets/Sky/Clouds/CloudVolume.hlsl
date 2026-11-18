@@ -53,9 +53,12 @@ float2 CloudDensities(float3 p,bool detail,float baseMip,float detailMip,float w
     float top = lerp(0.86, 0.99, saturate((1.0 - coverage) * 0.68 + weather.g * 0.32));
     top = lerp(top, 0.40, saturate(-profile));
     top = lerp(top, 1.0, saturate(profile));
-    float localHeight = height / top;
-    if (localHeight >= 1.0) return 0;
-    float4 baseNoise=SAMPLE_TEXTURE3D_LOD(_CloudShapeNoise,sampler_CloudShapeNoise,cloudPos*.0007+wind*10,baseMip);
+    float baseLift = 0.11 * weather.b;
+    float localHeight = (height - baseLift) / (top - baseLift);
+    if (localHeight <= 0.0 || localHeight >= 1.0) return 0;
+    float floorFilter = 1.45 * (1.0 - smoothstep(0.035, 0.34, localHeight));
+    float4 baseNoise=SAMPLE_TEXTURE3D_LOD(_CloudShapeNoise,sampler_CloudShapeNoise,
+        cloudPos*.0007+wind*10,max(baseMip, floorFilter));
     float worley=dot(baseNoise.gba,float3(.4,.4,.2));
     float baseDensity=RemapCloudDensity(baseNoise.r,worley-1,1);
     float shape=CloudTopCurve(1-localHeight)*.5+CloudSmoothCurve(1.15-localHeight*1.43)*.5;
@@ -66,21 +69,26 @@ float2 CloudDensities(float3 p,bool detail,float baseMip,float detailMip,float w
     baseDensity*=lerp(1,CloudTopCurve(localHeight*3),_VoxelRain);
     baseDensity=RemapCloudDensity(baseDensity,coverage,1);
     baseDensity*=CloudSmoothCurve(localHeight*1.8-.8)*2+1;
-    baseDensity=saturate(baseDensity*CloudTopCurve(localHeight*1.8));
+    // Keep a coherent shelf beneath the rising lobes of developed cumulus.
+    float lowerBody = lerp(CloudTopCurve(localHeight * 1.8), 1.0, saturate(profile) * 0.8);
+    baseDensity = saturate(baseDensity * lowerBody);
     baseDensity*=smoothstep(0, _CloudShapeControls.y, localHeight);
     if(baseDensity<=1e-5 || !detail || _CloudShapeControls.z <= 0.0) return baseDensity.xx;
     float3 detailPosition = cloudPos * (0.007 * _CloudShapeControls.w);
     detailPosition.y *= lerp(1.65, 0.75, saturate(0.5 + profile * 0.5));
     float3 erosion = SAMPLE_TEXTURE3D_LOD(_CloudErosionNoise, sampler_CloudErosionNoise,
         detailPosition + wind*140, detailMip).rgb;
-    float edge = (1-dot(erosion,float3(.625,.25,.125))) * (.21-_VoxelRain*.11) * _CloudShapeControls.z;
+    float erosionHeight = lerp(0.38, 1.0, smoothstep(0.08, 0.55, localHeight));
+    float edge = (1-dot(erosion,float3(.625,.25,.125))) * (.21-_VoxelRain*.11) *
+        _CloudShapeControls.z * erosionHeight;
     return float2(baseDensity,RemapCloudDensity(baseDensity,edge,1));
 }
 float3 CloudFilterMips(float footprint)
 {
     float scale=4.5*_VoxelCloudLayer.z;
     float baseMip=clamp(log2(max(1,footprint*scale*.0007*128)),0,7);
-    float detailMip=clamp(log2(max(1,footprint*scale*.007*32*_CloudShapeControls.w*1.65)),0,5);
+    float verticalDetail = lerp(1.65, 0.75, saturate(0.5 + _CloudShapeControls.x * 0.5));
+    float detailMip=clamp(log2(max(1,footprint*scale*.007*32*_CloudShapeControls.w*max(1.0, verticalDetail))),0,5);
     float weatherMip=clamp(log2(max(1,footprint*scale*8.5e-5*128*_CloudDensityControls.y)),0,7);
     return float3(baseMip,detailMip,weatherMip);
 }
@@ -125,7 +133,10 @@ float2 TraceCloudLighting(float3 position, float3 direction, float sigmaT, float
     {
         float stepLength = index == steps - 1 ? exit - travelled : min(width, exit - travelled);
         float3 samplePosition = position + direction * (travelled + 0.5 * stepLength);
-        float sampleDensity = FilteredCloudDensities(samplePosition, stepLength * 0.5, false).x;
+        // Filter the lighting cone separately from the view ray. The latter
+        // retains small billows, while the cone only resolves their broad shadows.
+        float lightFootprint = max(7.5 / _VoxelCloudLayer.z, stepLength * 0.65);
+        float sampleDensity = FilteredCloudDensities(samplePosition, lightFootprint, false).x;
         float depthStep = sampleDensity * sigmaT * stepLength;
         // Integrate a slowly attenuated, isotropic source along the cone.
         // Optical-depth weighting keeps its strength independent of step count.
@@ -210,8 +221,11 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
     float forward = _CloudLightControls.x;
     float3 phase = float3(CloudPhaseTerm(cosine, forward),
         CloudPhaseTerm(cosine, forward * 0.6), CloudPhaseTerm(cosine, forward * 0.32));
-    float3 sun = lerp(SkyLuminance(_VoxelCloudLightColor).xxx, _VoxelCloudLightColor, 0.12);
-    float3 sky = lerp(SkyLuminance(_VoxelCloudSkyColor).xxx, _VoxelCloudSkyColor, 0.24) * 1.15;
+    float daylightTint = lerp(0.18, 0.48, 1.0 - smoothstep(0.18, 0.65, elevation));
+    float3 sun = lerp(SkyLuminance(_VoxelCloudLightColor).xxx, _VoxelCloudLightColor, daylightTint);
+    const float3 clearSkyTint = float3(0.57, 0.73, 1.0);
+    float3 sky = lerp(SkyLuminance(_VoxelCloudSkyColor) * clearSkyTint / SkyLuminance(clearSkyTint),
+        _VoxelCloudSkyColor, 0.28 + 0.50 * _VoxelRain) * 1.15;
     if (twilight > 0.0)
     {
         float3 zenith = CloudSkyRadiance(float3(0, 1, 0), (_VoxelCloudLayer.x + _VoxelCloudLayer.y) * 0.5);
@@ -236,7 +250,7 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
         float farStep = min(segmentStep, max(nearStep, max(footprint * 0.5, distance / 256.0)));
         float width = min(farStep, exit - distance);
         float center = distance + 0.5 * width;
-        float3 mips = CloudFilterMips(max(footprint, width / 3.0));
+        float3 mips = CloudFilterMips(max(0.72 * footprint, width * 0.28));
         float3 p = origin + direction * center;
         // The uneroded field bounds the detailed density.
         float probe = CloudDensities(p, false, mips.x, mips.y, mips.z).x;

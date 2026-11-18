@@ -271,7 +271,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 4d3f0e42b4094550b812ae85b0256863, type: 3}
   m_Name:
   m_EditorClassIdentifier:
-  timeOfDay: 0.302
+  timeOfDay: 0.31
   sun: {fileID: 410087040}
   reflectionShader: {fileID: 4800000, guid: c90b09a25a274faebab384eea9835d1f, type: 3}
   reflectionOcean: {fileID: 703004}

@@ -8,26 +8,27 @@ namespace Water
     [DisallowMultipleComponent]
     public sealed class SkyEnvironment : MonoBehaviour
     {
-        [SerializeField, Range(0f, 1f)] private float timeOfDay = 0.302f;
+        [SerializeField, Range(0f, 1f)] private float timeOfDay = 0.31f;
         [SerializeField] private Light sun;
         [SerializeField] private Shader reflectionShader;
         [SerializeField] private Water reflectionOcean;
 
-        [SerializeField, Range(0f, 360f)] private float sunAzimuth = 325f;
+        [SerializeField, Range(0f, 360f)] private float sunAzimuth = 30f;
         [SerializeField, Range(0f, 5f)] private float sunStrength = 1.65f;
         [SerializeField, Range(0f, 1f)] private float rain;
         [SerializeField] private bool cloudsEnabled = true;
-        [SerializeField, Range(0f, 1f)] private float cloudCoverage = 0.28f;
-        [SerializeField, Min(0f)] private float cloudBase = 144f;
-        [SerializeField, Min(1f)] private float cloudThickness = 96f;
-        [SerializeField, Range(0.2f, 3f)] private float cloudScale = 1f;
+        [SerializeField, Range(0f, 1f)] private float cloudCoverage = 0.34f;
+        [SerializeField, Min(0f)] private float cloudBase = 195f;
+        [SerializeField, Min(1f)] private float cloudThickness = 245f;
+        [SerializeField, Range(0.2f, 3f)] private float cloudScale = 0.68f;
         [SerializeField, Range(0f, 5f)] private float cloudSpeed = 1f;
-        [SerializeField, Range(16, 256)] private int cloudSteps = 124;
+        [SerializeField, Range(16, 256)] private int cloudSteps = 152;
         [SerializeField, Range(1000f, 18000f)] private float cloudDrawDistance = 6000f;
         [SerializeField] private CloudAppearance cloudAppearance = new CloudAppearance
         {
-            density = 1f, weatherScale = 1f, bottomFade = 0.06f, erosion = 1f, detailScale = 1f,
-            forwardScattering = 0.73f, diffusion = 1f, skyFill = 1f, lightSteps = 10
+            density = 0.62f, weatherScale = 0.90f, profile = 0.40f, bottomFade = 0.065f,
+            erosion = 0.72f, detailScale = 1.18f, forwardScattering = 0.70f,
+            diffusion = 0.90f, skyFill = 1f, lightSteps = 12
         };
         [Header("Volumetric fog")]
         [SerializeField] private bool fogEnabled = true;
