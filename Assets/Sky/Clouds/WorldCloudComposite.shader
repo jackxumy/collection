@@ -12,7 +12,7 @@ Shader "Hidden/Sky/WorldCloudComposite"
             #pragma target 3.5
             #pragma vertex Vert
             #pragma fragment Frag
-            #include "CloudVolume.hlsl"
+            #include "../Fog/FogVolume.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
 
             float4 Vert(uint vertexID : SV_VertexID) : SV_POSITION
@@ -43,14 +43,14 @@ Shader "Hidden/Sky/WorldCloudComposite"
                     ray = SafeNormalize(middle - origin);
                 }
                 float footprint = max(length(ddx(ray)), length(ddy(ray)));
-                float distanceLimit = CloudDrawDistance();
+                float distanceLimit = max(CloudDrawDistance(), WorldFogDistance);
                 if (hasSurface)
                 {
                     float3 surface = ComputeWorldSpacePosition(uv, surfaceDepth, UNITY_MATRIX_I_VP);
                     distanceLimit = min(distanceLimit, max(0, dot(surface - origin, ray)));
                 }
-                float4 cloud = CloudVolume(origin, ray, distanceLimit, footprint);
-                return half4(cloud.rgb, 1.0 - cloud.a);
+                float4 volume = WorldVolume(origin, ray, distanceLimit, footprint);
+                return half4(volume.rgb, 1.0 - volume.a);
             }
             ENDHLSL
         }

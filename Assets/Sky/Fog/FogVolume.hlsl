@@ -1,0 +1,130 @@
+#ifndef SKY_FOG_VOLUME_INCLUDED
+#define SKY_FOG_VOLUME_INCLUDED
+
+#include "FogCloudShadow.hlsl"
+
+float3 FogSource(float3 position, float footprint, float3 ambient, float solarPhase, bool cloudShadows)
+{
+    float elevation = _VoxelSunDirection.y;
+    if (elevation <= 0.0)
+        return ambient;
+    float sunlight = exp(-min(20.0, FogSunOpticalDepth(position.y, elevation)));
+    float visibility = cloudShadows && sunlight > 1e-4 ? FogCloudSunVisibility(position, footprint) : 1.0;
+    return ambient + _WorldFogSun * ((0.25 / PI) * (1.0 - sunlight) * saturate(elevation * 8.0) +
+        solarPhase * sunlight * visibility);
+}
+
+float4 IntegrateFog(float4 fog, float3 sourceStart, float3 sourceEnd, float opticalDepth)
+{
+    float transmission = exp(-opticalDepth);
+    float opacity = 1.0 - transmission;
+    // Mean position under Beer–Lambert extinction for a linear source.
+    float mean = opticalDepth < 0.05 ? 0.5 - opticalDepth / 12.0 :
+        rcp(opticalDepth) - transmission / opacity;
+    return float4(fog.rgb + fog.a * opacity * lerp(sourceStart, sourceEnd, mean), fog.a * transmission);
+}
+
+void AccumulateFog(float start, float end, float limit, float cloudDistance, float density,
+    float3 sourceStart, float3 sourceEnd, inout float4 fog, inout float4 front)
+{
+    float clippedEnd = min(end, limit);
+    if (start >= clippedEnd)
+        return;
+
+    // Clip the integral through the reconstructed source. Neither intersection
+    // moves the lighting samples or changes their filter width.
+    if (cloudDistance > start && cloudDistance < clippedEnd)
+    {
+        float fraction = (cloudDistance - start) / (end - start);
+        front = IntegrateFog(fog, sourceStart, lerp(sourceStart, sourceEnd, fraction),
+            density * (cloudDistance - start));
+    }
+    float fraction = (clippedEnd - start) / (end - start);
+    fog = IntegrateFog(fog, sourceStart, lerp(sourceStart, sourceEnd, fraction),
+        density * (clippedEnd - start));
+    if (cloudDistance >= clippedEnd)
+        front = fog;
+}
+
+float FogStep(float distance, float enter, float quality, float pixelSpread)
+{
+    return max((192.0 + 2.5 * (distance - enter)) / quality, pixelSpread * distance * 0.5);
+}
+
+// Share one near-to-far sampling grid for fog on both sides of the cloud.
+float4 MarchFog(float3 origin, float3 ray, float enter, float layerExit, float limit,
+    float cloudDistance, float quality, float pixelSpread, out float4 front)
+{
+    float4 fog = float4(0, 0, 0, 1);
+    front = fog;
+    float3 ambient = lerp(SkyLuminance(_WorldFogSky).xxx, _WorldFogSky, 0.08) * (0.32 / PI);
+    float elevation = _VoxelSunDirection.y;
+    float2 sunSlope = _VoxelSunDirection.xz / max(0.002, elevation);
+    float shadowSweep = length(ray.xz - ray.y * sunSlope);
+    float pixelProjection = pixelSpread / max(0.06, elevation);
+    bool cloudShadows = _VoxelCloudsEnabled > 0.5 && _VoxelCloudCoverage > 0.0;
+    float cosine = clamp(dot(ray, _VoxelSunDirection), -1.0, 1.0);
+    float solarPhase = (CloudPhase(cosine, 0.65) * 0.7 + 0.02) * _WorldFogBeamStrength +
+        0.12 + 0.18 * saturate(elevation);
+
+    // Use the same approach as the cloud march: fine near steps, then scale
+    // the sampling and filtering with distance and the projected pixel size.
+    float distance = enter;
+    float stepSize = FogStep(distance, enter, quality, pixelSpread);
+    float3 startSource = FogSource(origin + ray * distance,
+        max(stepSize * shadowSweep * 0.5, pixelProjection * distance), ambient, solarPhase, cloudShadows);
+    [loop] for (int i = 0; i < 128 && distance < limit && fog.a > 0.003; i++)
+    {
+        float end = min(layerExit, distance + stepSize);
+        float center = (distance + end) * 0.5;
+        float nextStep = FogStep(end, enter, quality, pixelSpread);
+        float3 centerSource = FogSource(origin + ray * center,
+            max((stepSize + nextStep) * shadowSweep * 0.25, pixelProjection * center),
+            ambient, solarPhase, cloudShadows);
+        float3 endSource = FogSource(origin + ray * end,
+            max(nextStep * shadowSweep * 0.5, pixelProjection * end), ambient, solarPhase, cloudShadows);
+        float nearDensity = FogDensity(origin.y + ray.y * ((distance + center) * 0.5));
+        float farDensity = FogDensity(origin.y + ray.y * ((center + end) * 0.5));
+        AccumulateFog(distance, center, limit, cloudDistance, nearDensity, startSource, centerSource, fog, front);
+        AccumulateFog(center, end, limit, cloudDistance, farDensity, centerSource, endSource, fog, front);
+        distance = end;
+        stepSize = nextStep;
+        startSource = endSource;
+    }
+    return fog;
+}
+
+float4 WorldVolume(float3 origin, float3 ray, float surfaceDistance, float pixelSpread)
+{
+    float cloudDistance;
+    float4 cloud = CloudVolume(origin, ray, surfaceDistance, pixelSpread, cloudDistance);
+    if (_WorldFogLayer.z <= 0.0)
+        return cloud;
+
+    float enter = 0.0;
+    float layerExit = WorldFogDistance;
+    if (abs(ray.y) > 1e-5)
+    {
+        float bottom = (_WorldFogLayer.x - origin.y) / ray.y;
+        float top = (_WorldFogLayer.y - origin.y) / ray.y;
+        enter = max(enter, min(bottom, top));
+        layerExit = min(layerExit, max(bottom, top));
+    }
+    else if (origin.y < _WorldFogLayer.x || origin.y >= _WorldFogLayer.y)
+        return cloud;
+
+    float limit = min(surfaceDistance, layerExit);
+    if (limit <= enter)
+        return cloud;
+
+    float quality = clamp(_WorldFogLayer.w, 8.0, 48.0);
+    if (_VoxelReflectionPass > 0.5)
+        quality = min(quality, 24.0);
+
+    float4 front;
+    float4 fog = MarchFog(origin, ray, enter, layerExit, limit, cloudDistance, quality, pixelSpread, front);
+    // The cloud attenuates only the fog behind its opacity-weighted depth.
+    return float4(lerp(front.rgb, fog.rgb, cloud.a) + front.a * cloud.rgb, fog.a * cloud.a);
+}
+
+#endif

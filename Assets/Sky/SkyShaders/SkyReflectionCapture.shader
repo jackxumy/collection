@@ -10,7 +10,7 @@ Shader "Hidden/Sky/ReflectionCapture"
             #pragma target 3.5
             #pragma vertex ReflectionVert
             #pragma fragment ReflectionFrag
-            #include "../Clouds/CloudVolume.hlsl"
+            #include "../Fog/FogVolume.hlsl"
 
             float3 _OceanReflectionOrigin;
             float3 _OceanFaceForward;
@@ -39,10 +39,22 @@ Shader "Hidden/Sky/ReflectionCapture"
             {
                 float3 ray = normalize(input.ray);
                 float pixelSpread = max(length(ddx(ray)), length(ddy(ray)));
-                float4 cloud = CloudVolume(_OceanReflectionOrigin, ray, CloudDrawDistance(), pixelSpread);
+                float4 volume = WorldVolume(_OceanReflectionOrigin, ray,
+                    max(CloudDrawDistance(), WorldFogDistance), pixelSpread);
                 float3 sky = SkyRadiance(ray, _OceanReflectionOrigin.y, 0.0);
-                return half4(sky * cloud.a + cloud.rgb, 1);
+                return half4(sky * volume.a + volume.rgb, 1);
             }
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "FogCloudShadow"
+            HLSLPROGRAM
+            #pragma target 3.5
+            #pragma vertex ShadowVert
+            #pragma fragment ShadowFrag
+            #include "../Fog/FogCloudShadow.hlsl"
             ENDHLSL
         }
     }

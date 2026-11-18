@@ -11,7 +11,7 @@ namespace Water
         [SerializeField] private SkyEnvironment sky;
         [SerializeField] private bool expanded;
         private const float Width = 350f;
-        private static readonly string[] Tabs = { "水面", "云", "天空" };
+        private static readonly string[] Tabs = { "水面", "云", "天空", "雾" };
         private static EnvironmentDebugPanel activePanel;
         private int tab;
         private Vector2 scroll;
@@ -190,7 +190,9 @@ namespace Water
                 }
                 else if (sky != null && skyBound)
                 {
-                    if (tab == 1) DrawClouds(); else DrawSky();
+                    if (tab == 1) DrawClouds();
+                    else if (tab == 2) DrawSky();
+                    else DrawFog();
                 }
                 else MissingTarget("没有找到天空环境组件");
                 GUILayout.EndScrollView();
@@ -321,7 +323,22 @@ namespace Water
             Slider("太阳方位", ref environment.sunAzimuth, 0f, 360f, "0", "°");
             Slider("太阳光强", ref environment.sunStrength, 0f, 5f);
             Slider("雨雾程度", ref environment.rain, 0f, 1f);
-            GUILayout.Label("雨雾同时影响天空散射、云形和海面雾霭。\n天空和云的调整会同步刷新海面反射。", mutedStyle);
+            GUILayout.Label("雨雾同时影响天空散射、云形和体积雾浓度。", mutedStyle);
+            if (GUI.changed) sky.SetDebugSettings(environment);
+        }
+
+        private void DrawFog()
+        {
+            environment = sky.GetDebugSettings();
+            GUI.changed = false;
+            Toggle("体积雾", ref environment.fogEnabled);
+            Slider("雾底相对海面高度", ref environment.fogBase, -10f, 512f, "0.0", " m");
+            Slider("雾层厚度", ref environment.fogHeight, 1f, 512f, "0", " m");
+            Slider("浓度", ref environment.fogDensity, 0f, 10f);
+            Slider("光束强度", ref environment.fogBeamStrength, 0f, 12f);
+            float steps = environment.fogSteps;
+            Slider("采样质量", ref steps, 8f, 48f, "0");
+            environment.fogSteps = Mathf.RoundToInt(steps);
             if (GUI.changed) sky.SetDebugSettings(environment);
         }
 
@@ -351,12 +368,21 @@ namespace Water
                     environment.cloudDrawDistance = initialEnvironment.cloudDrawDistance;
                     environment.cloudSteps = initialEnvironment.cloudSteps;
                 }
-                else
+                else if (tab == 2)
                 {
                     environment.timeOfDay = initialEnvironment.timeOfDay;
                     environment.sunAzimuth = initialEnvironment.sunAzimuth;
                     environment.sunStrength = initialEnvironment.sunStrength;
                     environment.rain = initialEnvironment.rain;
+                }
+                else
+                {
+                    environment.fogEnabled = initialEnvironment.fogEnabled;
+                    environment.fogBase = initialEnvironment.fogBase;
+                    environment.fogHeight = initialEnvironment.fogHeight;
+                    environment.fogDensity = initialEnvironment.fogDensity;
+                    environment.fogBeamStrength = initialEnvironment.fogBeamStrength;
+                    environment.fogSteps = initialEnvironment.fogSteps;
                 }
                 sky.SetDebugSettings(environment);
             }

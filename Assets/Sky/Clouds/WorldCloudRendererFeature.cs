@@ -19,7 +19,8 @@ namespace Water
 
         private bool ShouldRender(in CameraData camera)
         {
-            return pass != null && Shader.GetGlobalFloat("_VoxelCloudsEnabled") > 0.5f &&
+            return pass != null && (Shader.GetGlobalFloat("_VoxelCloudsEnabled") > 0.5f ||
+                Shader.GetGlobalVector("_WorldFogLayer").z > 0f) &&
                 camera.renderType == CameraRenderType.Base &&
                 (camera.cameraType == CameraType.Game || camera.cameraType == CameraType.SceneView);
         }
@@ -62,7 +63,7 @@ namespace Water
 
             public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData)
             {
-                var commands = CommandBufferPool.Get("World volumetric clouds");
+                var commands = CommandBufferPool.Get("World volumetric clouds and fog");
                 CoreUtils.DrawFullScreen(commands, material);
                 context.ExecuteCommandBuffer(commands);
                 CommandBufferPool.Release(commands);

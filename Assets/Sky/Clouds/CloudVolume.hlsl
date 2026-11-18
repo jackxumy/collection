@@ -2,6 +2,7 @@
 #define SKY_CLOUD_VOLUME_INCLUDED
 
 #include "../SkyShaders/SkyRadiance.hlsl"
+#include "../Fog/AerosolFog.hlsl"
 #include "CloudShadowSampling.hlsl"
 #include "CloudLighting.hlsl"
 
@@ -117,8 +118,10 @@ float3 ApplyCloudAerialPerspective(float3 radiance, float opacity, float3 origin
     return radiance * air + _VoxelCloudSkyColor * (1.0 - air) * (opacity * 0.35);
 }
 
-float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float pixelSpread)
+float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float pixelSpread,
+    out float visibleDistance)
 {
+    visibleDistance = maximumDistance;
     float enter, exit;
     if (_VoxelCloudsEnabled < 0.5 || _VoxelCloudCoverage <= 0 ||
         !CloudRayInterval(origin, direction, min(CloudDrawDistance(), maximumDistance), enter, exit))
@@ -174,7 +177,10 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
         center += offset * (rear - front) * (5.0 / 18.0) / density;
         p = origin + direction * center;
         float opticalDepth = CloudLightOpticalDepth(p, lightDirection, sigmaT);
-        float3 source = CloudSource(sun, sky, opticalDepth, saturate(CloudHeight(p.y)),
+        float sunlight = 1.0;
+        if (_WorldFogLayer.z > 0.0 && p.y < _WorldFogLayer.y && _VoxelSunDirection.y > 0.0)
+            sunlight = exp(-min(20.0, FogSunOpticalDepth(p.y, _VoxelSunDirection.y)));
+        float3 source = CloudSource(sun * sunlight, sky, opticalDepth, saturate(CloudHeight(p.y)),
             density, sunElevation, cosine, phase, verticalOpticalDepth);
         float stepTransmission = exp(-density * sigmaT * width);
         float weight = transmission * (1.0 - stepTransmission);
@@ -185,8 +191,11 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
     }
 
     if (accumulatedWeight > 1e-5)
+    {
+        visibleDistance = weightedDistance / accumulatedWeight;
         scattered = ApplyCloudAerialPerspective(scattered, 1.0 - transmission, origin, direction,
-            weightedDistance / accumulatedWeight);
+            visibleDistance);
+    }
     return float4(max(0, scattered), saturate(transmission));
 }
 #endif

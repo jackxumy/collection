@@ -3,6 +3,7 @@
 
 #include "../Sky/SkyShaders/SkyRadiance.hlsl"
 #include "../Sky/Clouds/CloudShadowSampling.hlsl"
+#include "../Sky/Fog/AerosolFog.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/CommonLighting.hlsl"
 
 #define WATER_SWELL_COUNT 32
@@ -612,6 +613,8 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, f
 
     float3 skyAmbient = OceanSkyAmbient(positionWS.y);
     float3 sunIrradiance = _VoxelSunColor * CloudSunVisibility(positionWS);
+    if (_WorldFogLayer.z > 0.0 && _VoxelSunDirection.y > 0.0)
+        sunIrradiance *= exp(-min(20.0, FogSunOpticalDepth(positionWS.y, _VoxelSunDirection.y)));
 
     // Upwelling light from the water column: irradiance reflectance times downwelling light.
     float3 downwelling = skyAmbient + sunIrradiance * (saturate(light.y) * INV_PI);
