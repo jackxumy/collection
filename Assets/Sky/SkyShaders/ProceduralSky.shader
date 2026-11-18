@@ -18,6 +18,8 @@ Shader "Sky/Procedural"
                 // Unity draws the sky cube with a translation-free view matrix.
                 // Its world direction must not subtract the camera position.
                 float3 d=normalize(i.ray);
+                [branch] if (OceanHorizonRay(d, _WorldSpaceCameraPos.y))
+                    return half4(DistantOceanRadiance(d, _WorldSpaceCameraPos.y), 1);
                 return half4(SkyRadiance(d), 1);
             }
             ENDHLSL

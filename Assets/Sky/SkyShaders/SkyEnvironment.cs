@@ -38,6 +38,7 @@ namespace Water
         [SerializeField, Range(0f, 12f)] private float fogBeamStrength = 8f;
         [SerializeField, Range(8, 48)] private int fogSteps = 24;
         private bool environmentDirty;
+        private static readonly int OceanHorizonPlaneId = Shader.PropertyToID("_OceanHorizonPlane");
         private const int ReflectionSize = 256;
         private static readonly Vector3[] FaceForward =
         {
@@ -79,6 +80,7 @@ namespace Water
             if (reflectionOcean == null)
                 reflectionOcean = FindFirstObjectByType<Water>();
             ApplyEnvironment();
+            RenderPipelineManager.beginCameraRendering += BindOceanHorizon;
             if (viewCamera != null && reflectionShader != null && reflectionShader.isSupported &&
                 SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf))
             {
@@ -178,6 +180,15 @@ namespace Water
         private void OnValidate() => environmentDirty = true;
 
         private float SeaLevel => reflectionOcean != null ? reflectionOcean.transform.position.y : 0f;
+
+        private void BindOceanHorizon(ScriptableRenderContext context, Camera camera)
+        {
+            bool visible = reflectionOcean != null && reflectionOcean.HasVisibleSurface &&
+                !camera.orthographic && (camera.cullingMask & (1 << reflectionOcean.gameObject.layer)) != 0 &&
+                (camera.cameraType == CameraType.SceneView ||
+                    (camera.cameraType == CameraType.Game && camera.clearFlags == CameraClearFlags.Skybox));
+            Shader.SetGlobalVector(OceanHorizonPlaneId, new Vector4(SeaLevel, visible ? 1f : 0f, 0f, 0f));
+        }
 
         private void ApplyEnvironment()
         {
@@ -319,7 +330,9 @@ namespace Water
 
         private void OnDisable()
         {
+            RenderPipelineManager.beginCameraRendering -= BindOceanHorizon;
             RenderPipelineManager.beginCameraRendering -= CaptureSky;
+            Shader.SetGlobalVector(OceanHorizonPlaneId, Vector4.zero);
             Shader.SetGlobalFloat("_VoxelCloudsEnabled", 0f);
             Shader.SetGlobalVector("_WorldFogLayer", Vector4.zero);
             fogCloudShadow.Release();

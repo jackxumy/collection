@@ -65,4 +65,26 @@ float3 SkyRadiance(float3 d, float altitude, float discWeight)
     return result;
 }
 float3 SkyRadiance(float3 d) { return SkyRadiance(d, _WorldSpaceCameraPos.y, 1.0); }
+
+float2 _OceanHorizonPlane; // sea level, enabled for the current camera
+
+bool OceanHorizonRay(float3 ray, float altitude)
+{
+    return _OceanHorizonPlane.y > 0.5 && altitude > _OceanHorizonPlane.x && ray.y < 0.0;
+}
+
+float3 DistantOceanRadiance(float3 ray, float altitude)
+{
+    // Shade the continuation by distance to the sea plane, including beyond
+    // the mesh and camera far plane. Haze converges to the sky at the horizon.
+    float3 horizontal = dot(ray.xz, ray.xz) > 1e-8
+        ? normalize(float3(ray.x, 0.0, ray.z))
+        : float3(0.0, 0.0, 1.0);
+    float3 horizon = SkyRadiance(horizontal, altitude, 0.0);
+    float distanceKm = max(0.0, altitude - _OceanHorizonPlane.x) * 0.001 / max(-ray.y, 1e-6);
+    float transmission = exp(-0.045 * (1.0 + 3.0 * _VoxelRain) * distanceKm);
+    // Only the broad water tint remains here. Resolved waves and specular
+    // reflections belong to the mesh, where the surface normals are known.
+    return horizon * lerp(1.0, float3(0.32, 0.43, 0.54), transmission);
+}
 #endif

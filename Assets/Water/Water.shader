@@ -26,6 +26,7 @@ Shader "Water"
             float4 positionCS : SV_POSITION;
             float3 positionWS : TEXCOORD0;
             float2 restXZ : TEXCOORD1;
+            float2 skirtXZ : TEXCOORD2;
         };
 
         Varyings Vert(float3 positionOS : POSITION)
@@ -46,6 +47,7 @@ Shader "Water"
             }
             output.positionWS = position;
             output.restXZ = rest.xz;
+            output.skirtXZ = positionOS.xz;
             output.positionCS = TransformWorldToHClip(position);
             return output;
         }
@@ -68,6 +70,21 @@ Shader "Water"
                 float2 rest = input.restXZ;
                 float pixelWidth = max(length(ddx(rest)), length(ddy(rest)));
 
+                bool joinSky = OceanHorizonRay(eye, cameraPosition.y);
+                float fade = 0.0;
+                if (joinSky)
+                {
+                    // Radial distances reach the shared background before either
+                    // boundary without tracing the square skirt into the image.
+                    float skirtExtent = length(input.skirtXZ) / _WaveSettings.w;
+                    float clipExtent = distanceToEye * _ProjectionParams.w;
+                    // Keep the final join when the optional broad fade is off.
+                    float start = lerp(0.85, 0.65, _HorizonFade);
+                    fade = smoothstep(start, 0.95, max(skirtExtent, clipExtent));
+                    [branch] if (fade >= 1.0)
+                        return half4(DistantOceanRadiance(eye, cameraPosition.y), 1.0);
+                }
+
                 SeaSample sea = evaluateSeaPixel(rest, eye, pixelWidth);
                 float3 light = _VoxelDaylight > 0.03
                     ? SkyApparentSunDirection(_VoxelSunDirection, GetCameraPositionWS().y)
@@ -76,10 +93,11 @@ Shader "Water"
                 float3 horizon = OceanHorizonSky(eye, input.positionWS.y);
                 color = ApplyOceanHaze(color, horizon, distanceToEye);
 
-                float fade = _HorizonFade * smoothstep(_WaveSettings.w * 0.8, _WaveSettings.w, length(toPixel.xz));
-                // Leave a water contribution at the horizon. The marine haze
-                // already attenuates the wave contrast along the sightline.
-                color = lerp(color, horizon, fade * 0.35);
+                [branch] if (fade > 0.0)
+                    color = lerp(color, DistantOceanRadiance(eye, cameraPosition.y), fade);
+                else if (!joinSky)
+                    color = lerp(color, horizon, 0.35 * _HorizonFade *
+                        smoothstep(_WaveSettings.w * 0.8, _WaveSettings.w, length(toPixel.xz)));
 
                 return half4(color, 1.0);
             }

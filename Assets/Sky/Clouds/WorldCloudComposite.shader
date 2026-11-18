@@ -49,6 +49,11 @@ Shader "Hidden/Sky/WorldCloudComposite"
                     float3 surface = ComputeWorldSpacePosition(uv, surfaceDepth, UNITY_MATRIX_I_VP);
                     distanceLimit = min(distanceLimit, max(0, dot(surface - origin, ray)));
                 }
+                else if (OceanHorizonRay(ray, origin.y))
+                {
+                    // The background sea occludes fog below its plane just as the mesh does.
+                    distanceLimit = min(distanceLimit, (origin.y - _OceanHorizonPlane.x) / -ray.y);
+                }
                 float4 volume = WorldVolume(origin, ray, distanceLimit, footprint);
                 return half4(volume.rgb, 1.0 - volume.a);
             }

@@ -78,6 +78,7 @@ namespace Water
         public SeaState CurrentSeaState => seaState;
         public float DisplayGain => displayGain;
         public float SwellShare => swellShare;
+        internal bool HasVisibleSurface => isActiveAndEnabled && mesh != null && meshRenderer.enabled;
         public WindSeaSettings CopyWindSeaSettings() => windSea.Copy();
 
         public void SetDebugSimulation(SeaState state, float gain, float share, WindSeaSettings wind)

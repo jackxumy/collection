@@ -11,6 +11,7 @@
 /[Aa]rtifacts/
 /sysinfo.txt
 /crashlytics-build.properties
+/Assets/StylizedCoconutIsland
 
 # IDE caches and Unity-generated project files
 /.vs/
@@ -30,6 +31,8 @@
 !/Assets/Scenes/OceanFlyCamera.cs.meta
 !/Assets/EnvironmentControls.meta
 !/Assets/EnvironmentControls/**/*.meta
+!/Assets/StylizedCoconutIsland.meta
+!/Assets/StylizedCoconutIsland/**/*.meta
 
 # OS metadata
 .DS_Store
