@@ -20,7 +20,8 @@ namespace Water
         private bool ShouldRender(in CameraData camera)
         {
             return pass != null && (Shader.GetGlobalFloat("_VoxelCloudsEnabled") > 0.5f ||
-                Shader.GetGlobalVector("_WorldFogLayer").z > 0f) &&
+                Shader.GetGlobalVector("_WorldFogLayer").z > 0f ||
+                IslandShore.IsUnderwater(camera.camera.transform.position)) &&
                 camera.renderType == CameraRenderType.Base &&
                 (camera.cameraType == CameraType.Game || camera.cameraType == CameraType.SceneView);
         }

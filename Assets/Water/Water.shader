@@ -19,6 +19,7 @@ Shader "Water"
 
         HLSLINCLUDE
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+        #include "Shore/IslandShore.hlsl"
         #include "WaterSurface.hlsl"
 
         struct Varyings
@@ -27,9 +28,10 @@ Shader "Water"
             float3 positionWS : TEXCOORD0;
             float2 restXZ : TEXCOORD1;
             float2 skirtXZ : TEXCOORD2;
+            float waveWeight : TEXCOORD3;
         };
 
-        Varyings Vert(float3 positionOS : POSITION)
+        Varyings Vert(float3 positionOS : POSITION, float2 gridSample : TEXCOORD0)
         {
             Varyings output;
             float3 rest = TransformObjectToWorld(positionOS);
@@ -42,12 +44,14 @@ Shader "Water"
             [branch] if (weight > 0.0)
             {
                 float3 displaced = rest;
-                displaceSea(displaced);
+                displaceSea(displaced, max(gridSample.x, 0.01));
                 position = lerp(rest, displaced, weight);
             }
+            ShapeIslandWave(rest, weight, position);
             output.positionWS = position;
             output.restXZ = rest.xz;
             output.skirtXZ = positionOS.xz;
+            output.waveWeight = weight;
             output.positionCS = TransformWorldToHClip(position);
             return output;
         }
@@ -69,6 +73,8 @@ Shader "Water"
                 float3 eye = toPixel / distanceToEye;
                 float2 rest = input.restXZ;
                 float pixelWidth = max(length(ddx(rest)), length(ddy(rest)));
+                IslandShoreSample shore = SampleIslandShore(input.positionWS);
+                ClipIslandWater(input.positionWS, shore);
 
                 bool joinSky = OceanHorizonRay(eye, cameraPosition.y);
                 float fade = 0.0;
@@ -86,10 +92,18 @@ Shader "Water"
                 }
 
                 SeaSample sea = evaluateSeaPixel(rest, eye, pixelWidth);
+                float shoaling = IslandShoalWeight(shore);
+                [branch] if (shoaling > 0.0)
+                {
+                    float3 shapedNormal = IslandWaveNormal(rest, input.waveWeight, pixelWidth);
+                    sea.normal = SafeNormalize(lerp(sea.normal, shapedNormal, shoaling * .85));
+                    sea.reflectionNormal = SafeNormalize(lerp(sea.reflectionNormal, shapedNormal, shoaling * .65));
+                }
                 float3 light = _VoxelDaylight > 0.03
                     ? SkyApparentSunDirection(_VoxelSunDirection, GetCameraPositionWS().y)
                     : -_VoxelSunDirection;
-                float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth);
+                float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth, shore);
+                color = ShadeIslandFoam(color, input.positionWS, rest, -eye, _VoxelDaylight, shore);
                 float3 horizon = OceanHorizonSky(eye, input.positionWS.y);
                 color = ApplyOceanHaze(color, horizon, distanceToEye);
 
@@ -114,7 +128,11 @@ Shader "Water"
             #pragma target 3.5
             #pragma vertex Vert
             #pragma fragment DepthFrag
-            float DepthFrag(Varyings input) : SV_Target { return input.positionCS.z; }
+            float DepthFrag(Varyings input) : SV_Target
+            {
+                ClipIslandWater(input.positionWS, SampleIslandShore(input.positionWS));
+                return input.positionCS.z;
+            }
             ENDHLSL
         }
 
@@ -130,7 +148,13 @@ Shader "Water"
             half4 DepthNormalsFrag(Varyings input) : SV_Target
             {
                 float3 normal = SafeNormalize(cross(ddx(input.positionWS), ddy(input.positionWS)));
+                float pixelWidth = max(length(ddx(input.restXZ)), length(ddy(input.restXZ)));
+                IslandShoreSample shore = SampleIslandShore(input.positionWS);
+                ClipIslandWater(input.positionWS, shore);
                 normal *= normal.y < 0.0 ? -1.0 : 1.0;
+                float shoaling = IslandShoalWeight(shore);
+                [branch] if (shoaling > 0.0)
+                    normal = SafeNormalize(lerp(normal, IslandWaveNormal(input.restXZ, input.waveWeight, pixelWidth), shoaling));
                 #if defined(_GBUFFER_NORMALS_OCT)
                     float2 octNormal = PackNormalOctQuadEncode(normal);
                     return half4(PackFloat2To888(saturate(octNormal * 0.5 + 0.5)), 0.0);

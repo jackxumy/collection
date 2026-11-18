@@ -285,7 +285,7 @@ float sharpCrestDisplacement(float2 rest, float height, float footprint,
 }
 
 // Vertex displacement: Gerstner swell plus the FFT wind sea. Normals are evaluated per pixel.
-void displaceSea(inout float3 position)
+void displaceSea(inout float3 position, float gridSpacing)
 {
     float2 rest = position.xz;
     float baseHeight = position.y;
@@ -294,7 +294,7 @@ void displaceSea(inout float3 position)
         addGerstner(rest, _SwellWaves[i], _SwellDirections[i].xyz, position);
     float2 dRestX, dRestZ;
     float2 windRest = windSeaCoordinates(rest, 0, dRestX, dRestZ);
-    float spacing = _GridSpacing * max(length(dRestX), length(dRestZ));
+    float spacing = gridSpacing * max(length(dRestX), length(dRestZ));
     float2 envelopeGradient;
     float meanSquare;
     float envelope = windEnvelope(rest, 0, envelopeGradient, meanSquare);
@@ -302,10 +302,10 @@ void displaceSea(inout float3 position)
     position += fftDisplacement(windRest, spacing, capillaryHeight) * envelope;
     float3 crestDerivative;
     float crestHeight = position.y - baseHeight - capillaryHeight * envelope;
-    position += crestDisplacement(crestHeight, _GridSpacing, crestDerivative);
+    position += crestDisplacement(crestHeight, gridSpacing, crestDerivative);
     float2 sharpGradient;
     float sharpHeightDerivative, sharpVariance;
-    position.y += sharpCrestDisplacement(rest, crestHeight, _GridSpacing,
+    position.y += sharpCrestDisplacement(rest, crestHeight, gridSpacing,
         sharpGradient, sharpHeightDerivative, sharpVariance);
 }
 
@@ -598,7 +598,8 @@ float4 FilteredOceanSky(float3 normal, float3 view, float altitude, float lostVa
     return reflected;
 }
 
-float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, float pixelWidth)
+float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, float pixelWidth,
+    IslandShoreSample shore)
 {
     float3 normal = sea.normal;
     float lostVariance = sea.lostVariance;
@@ -619,6 +620,7 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, f
     // Upwelling light from the water column: irradiance reflectance times downwelling light.
     float3 downwelling = skyAmbient + sunIrradiance * (saturate(light.y) * INV_PI);
     float3 body = _ScatterColor.rgb * downwelling;
+    body = IslandWaterBody(body, positionWS, view, light, downwelling, shore);
 
     // Sunlight transmitted through thin wave crests when looking toward the sun.
     float crest = saturate(sea.height / max(_WaveHeightScale, 1e-3) * 0.5 + 0.5);

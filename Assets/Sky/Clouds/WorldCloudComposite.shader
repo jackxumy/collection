@@ -13,6 +13,7 @@ Shader "Hidden/Sky/WorldCloudComposite"
             #pragma vertex Vert
             #pragma fragment Frag
             #include "../Fog/FogVolume.hlsl"
+            #include "../../Water/Shore/IslandShore.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
 
             float4 Vert(uint vertexID : SV_VertexID) : SV_POSITION
@@ -44,9 +45,14 @@ Shader "Hidden/Sky/WorldCloudComposite"
                 }
                 float footprint = max(length(ddx(ray)), length(ddy(ray)));
                 float distanceLimit = max(CloudDrawDistance(), WorldFogDistance);
+                float3 surface = hasSurface ? ComputeWorldSpacePosition(uv, surfaceDepth, UNITY_MATRIX_I_VP) : origin;
+                if (origin.y < _IslandShoreLevels.z && SampleIslandShore(origin).coverage > 0.0)
+                {
+                    return IslandUnderwater(origin, ray, surface, hasSurface, _VoxelSunDirection,
+                        _VoxelDaylight, hasSurface ? CloudSunVisibility(surface) : 0.0);
+                }
                 if (hasSurface)
                 {
-                    float3 surface = ComputeWorldSpacePosition(uv, surfaceDepth, UNITY_MATRIX_I_VP);
                     distanceLimit = min(distanceLimit, max(0, dot(surface - origin, ray)));
                 }
                 else if (OceanHorizonRay(ray, origin.y))

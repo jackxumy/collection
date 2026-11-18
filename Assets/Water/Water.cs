@@ -16,6 +16,7 @@ namespace Water
         private const float Tau = 2f * Mathf.PI;
         private const float SwellSteepness = 0.28f;
         private const int SkirtRings = 32;
+        private const float CenterSpacing = 0.32f;
 
         [Serializable]
         public struct SeaState
@@ -59,6 +60,8 @@ namespace Water
         private static readonly int GridSpacingId = Shader.PropertyToID("_GridSpacing");
         private static readonly int WaveSettingsId = Shader.PropertyToID("_WaveSettings");
         private static readonly int WaveHeightScaleId = Shader.PropertyToID("_WaveHeightScale");
+        private static readonly int CoastSwellId = Shader.PropertyToID("_CoastSwell");
+        private static readonly int CoastSwellVectorId = Shader.PropertyToID("_CoastSwellVector");
 
         private readonly Vector4[] swellWaves = new Vector4[SwellCount];
         private readonly Vector4[] swellDirections = new Vector4[SwellCount];
@@ -196,8 +199,8 @@ namespace Water
             if (followCamera == null || mesh == null || !Application.IsPlaying(gameObject))
                 return;
 
-            // Shift by whole grid cells. Wave phases use world XZ, so overlapping vertices keep their phase.
-            float spacing = 2f * meshHalfSize / builtSegments;
+            // Snap the camera-centered grid by its finest step. The wave phase stays in world space.
+            float spacing = 2f * meshHalfSize / builtSegments * CenterSpacing;
             Vector3 displacement = followCamera.position - gridOrigin;
             Vector3 center = gridOrigin;
             center.x += Mathf.Round(displacement.x / spacing) * spacing;
@@ -207,6 +210,7 @@ namespace Water
 
         private void OnDisable()
         {
+            Shader.SetGlobalVector(CoastSwellId, Vector4.zero);
             RenderPipelineManager.beginContextRendering -= SimulateFFT;
             fft?.Dispose();
             fft = null;
@@ -240,6 +244,23 @@ namespace Water
             float heightScale = 0.5f * Mathf.Sqrt(swellHeight * swellHeight + windSeaHeight * windSeaHeight) + 1e-3f;
             // Two bounded ridge octaves (1 + 0.34), at material strength up to 2.
             verticalMargin += heightScale * 2.68f;
+            int guide = 0;
+            float best = float.MaxValue;
+            float peakFrequency = Tau / tp;
+            for (int i = 0; i < swellWaves.Length; i++)
+            {
+                float frequency = Mathf.Sqrt(swellWaves[i].y * Gravity);
+                Vector4 travel = swellDirections[i];
+                float score = Mathf.Abs(frequency / peakFrequency - 1f) +
+                    1f - Vector2.Dot(new Vector2(travel.x, travel.y), direction);
+                if (score >= best) continue;
+                best = score;
+                guide = i;
+            }
+            Vector4 wave = swellWaves[guide], waveDirection = swellDirections[guide];
+            Shader.SetGlobalVector(CoastSwellId, new Vector4(wave.z, wave.w, heightScale, 0f));
+            Shader.SetGlobalVector(CoastSwellVectorId, new Vector4(
+                waveDirection.x * wave.y, waveDirection.y * wave.y, waveDirection.x, waveDirection.y));
             fft?.Configure(windSea, heading + windSea.directionOffset);
             float halfSize = Mathf.Clamp(wavelength * 3f, 60f, 1200f);
             float horizon = horizonDistance;
@@ -369,11 +390,23 @@ namespace Water
                 int perimeter = 4 * segments;
                 int rings = horizon > halfSize * 1.01f ? SkirtRings : 0;
                 var vertices = new Vector3[stride * stride + perimeter * rings];
+                var gridSamples = new Vector2[vertices.Length];
                 var indices = new int[6 * segments * segments + 6 * perimeter * rings];
-                float spacing = halfSize * 2f / segments;
+                var axis = new float[stride];
+                for (int i = 0; i < stride; i++)
+                {
+                    float t = 2f * i / segments - 1f;
+                    axis[i] = halfSize * t * Mathf.Lerp(CenterSpacing, 1f, t * t);
+                }
                 for (int z = 0; z <= segments; z++)
                 for (int x = 0; x <= segments; x++)
-                    vertices[z * stride + x] = new Vector3(x * spacing - halfSize, 0f, z * spacing - halfSize);
+                {
+                    int i = z * stride + x;
+                    vertices[i] = new Vector3(axis[x], 0f, axis[z]);
+                    float dx = (axis[Mathf.Min(x + 1, segments)] - axis[Mathf.Max(0, x - 1)]) / (x == 0 || x == segments ? 1f : 2f);
+                    float dz = (axis[Mathf.Min(z + 1, segments)] - axis[Mathf.Max(0, z - 1)]) / (z == 0 || z == segments ? 1f : 2f);
+                    gridSamples[i] = new Vector2(Mathf.Max(dx, dz), 0f);
+                }
 
                 int next = 0;
                 for (int z = 0; z < segments; z++)
@@ -433,6 +466,7 @@ namespace Water
                 if (vertices.Length > ushort.MaxValue)
                     mesh.indexFormat = IndexFormat.UInt32;
                 mesh.vertices = vertices;
+                mesh.uv = gridSamples;
                 mesh.SetIndices(indices, MeshTopology.Triangles, 0, false);
                 meshFilter.sharedMesh = mesh;
                 meshHalfSize = halfSize;

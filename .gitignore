@@ -31,6 +31,8 @@
 !/Assets/Scenes/OceanFlyCamera.cs.meta
 !/Assets/EnvironmentControls.meta
 !/Assets/EnvironmentControls/**/*.meta
+!/Assets/Water/Shore.meta
+!/Assets/Water/Shore/**/*.meta
 !/Assets/StylizedCoconutIsland.meta
 !/Assets/StylizedCoconutIsland/**/*.meta
 
