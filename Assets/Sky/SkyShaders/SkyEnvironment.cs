@@ -24,6 +24,11 @@ namespace Water
         [SerializeField, Range(0f, 5f)] private float cloudSpeed = 1f;
         [SerializeField, Range(16, 256)] private int cloudSteps = 124;
         [SerializeField, Range(1000f, 18000f)] private float cloudDrawDistance = 6000f;
+        [SerializeField] private CloudAppearance cloudAppearance = new CloudAppearance
+        {
+            density = 1f, weatherScale = 1f, bottomFade = 0.06f, erosion = 1f, detailScale = 1f,
+            forwardScattering = 0.73f, diffusion = 1f, skyFill = 1f, lightSteps = 10
+        };
         [Header("Volumetric fog")]
         [SerializeField] private bool fogEnabled = true;
         [SerializeField, Range(-10f, 512f)] private float fogBase;
@@ -92,12 +97,42 @@ namespace Water
         }
 
         [Serializable]
+        public struct CloudAppearance
+        {
+            [Range(0.1f, 3f)] public float density;
+            [Range(0.25f, 4f)] public float weatherScale;
+            [Range(-1f, 1f)] public float profile;
+            [Range(0.02f, 0.25f)] public float bottomFade;
+            [Range(0f, 2f)] public float erosion;
+            [Range(0.25f, 4f)] public float detailScale;
+            [Range(0.2f, 0.9f)] public float forwardScattering;
+            [Range(0f, 2f)] public float diffusion;
+            [Range(0f, 2f)] public float skyFill;
+            [Range(4, 20)] public int lightSteps;
+
+            internal void Clamp()
+            {
+                density = Mathf.Clamp(density, 0.1f, 3f);
+                weatherScale = Mathf.Clamp(weatherScale, 0.25f, 4f);
+                profile = Mathf.Clamp(profile, -1f, 1f);
+                bottomFade = Mathf.Clamp(bottomFade, 0.02f, 0.25f);
+                erosion = Mathf.Clamp(erosion, 0f, 2f);
+                detailScale = Mathf.Clamp(detailScale, 0.25f, 4f);
+                forwardScattering = Mathf.Clamp(forwardScattering, 0.2f, 0.9f);
+                diffusion = Mathf.Clamp(diffusion, 0f, 2f);
+                skyFill = Mathf.Clamp(skyFill, 0f, 2f);
+                lightSteps = Mathf.Clamp(lightSteps, 4, 20);
+            }
+        }
+
+        [Serializable]
         public struct DebugSettings
         {
             public float timeOfDay, sunAzimuth, sunStrength, rain;
             public bool cloudsEnabled;
             public float cloudCoverage, cloudBase, cloudThickness, cloudScale, cloudSpeed, cloudDrawDistance;
             public int cloudSteps;
+            public CloudAppearance cloudAppearance;
             public bool fogEnabled;
             public float fogBase, fogHeight, fogDensity, fogBeamStrength;
             public int fogSteps;
@@ -109,6 +144,7 @@ namespace Water
             cloudsEnabled = cloudsEnabled, cloudCoverage = cloudCoverage, cloudBase = cloudBase,
             cloudThickness = cloudThickness, cloudScale = cloudScale, cloudSpeed = cloudSpeed,
             cloudDrawDistance = cloudDrawDistance, cloudSteps = cloudSteps,
+            cloudAppearance = cloudAppearance,
             fogEnabled = fogEnabled, fogBase = fogBase, fogHeight = fogHeight,
             fogDensity = fogDensity, fogBeamStrength = fogBeamStrength, fogSteps = fogSteps
         };
@@ -127,6 +163,8 @@ namespace Water
             cloudSpeed = Mathf.Clamp(settings.cloudSpeed, 0f, 5f);
             cloudSteps = Mathf.Clamp(settings.cloudSteps, 16, 256);
             cloudDrawDistance = Mathf.Clamp(settings.cloudDrawDistance, 1000f, 18000f);
+            cloudAppearance = settings.cloudAppearance;
+            cloudAppearance.Clamp();
             fogEnabled = settings.fogEnabled;
             fogBase = Mathf.Clamp(settings.fogBase, -10f, 512f);
             fogHeight = Mathf.Clamp(settings.fogHeight, 1f, 512f);
@@ -150,6 +188,13 @@ namespace Water
             Shader.SetGlobalFloat("_VoxelCloudCoverage", cloudCoverage);
             Shader.SetGlobalFloat("_VoxelCloudSteps", cloudSteps);
             Shader.SetGlobalFloat("_VoxelCloudDrawDistance", cloudDrawDistance);
+            cloudAppearance.Clamp();
+            Shader.SetGlobalVector("_CloudShapeControls", new Vector4(cloudAppearance.profile,
+                cloudAppearance.bottomFade, cloudAppearance.erosion, cloudAppearance.detailScale));
+            Shader.SetGlobalVector("_CloudLightControls", new Vector4(cloudAppearance.forwardScattering,
+                cloudAppearance.diffusion, cloudAppearance.skyFill, cloudAppearance.lightSteps));
+            Shader.SetGlobalVector("_CloudDensityControls", new Vector4(cloudAppearance.density,
+                cloudAppearance.weatherScale, 0f, 0f));
             Shader.SetGlobalVector("_VoxelCloudLayer", new Vector4(cloudBase,
                 cloudBase + cloudThickness, cloudScale, cloudSpeed));
             lastSeaLevel = SeaLevel;
@@ -183,7 +228,8 @@ namespace Water
             Shader.SetGlobalVector("_VoxelSunColor", direct);
             Shader.SetGlobalFloat("_OceanSunStrength", sunStrength);
             Shader.SetGlobalFloat("_VoxelDaylight", daylight);
-            Shader.SetGlobalVector("_VoxelCloudLightColor", daylight > 0.03f ? cloudSolar * sunStrength : cloudLunar * 3f);
+            Shader.SetGlobalVector("_VoxelCloudLightColor", cloudSolar * sunStrength);
+            Shader.SetGlobalVector("_VoxelCloudMoonColor", cloudLunar * 3f);
             Shader.SetGlobalVector("_VoxelCloudSkyColor", cloudSky + new Color(0.035f, 0.05f, 0.08f) * night);
             Shader.SetGlobalVector("_WorldFogSun", fogSolar * sunStrength);
             Shader.SetGlobalVector("_WorldFogSky", fogSky + new Color(0.035f, 0.05f, 0.08f) * night);

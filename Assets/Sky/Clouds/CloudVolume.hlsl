@@ -8,9 +8,15 @@
 
 TEXTURE3D(_CloudShapeNoise); SAMPLER(sampler_CloudShapeNoise);
 TEXTURE3D(_CloudErosionNoise); SAMPLER(sampler_CloudErosionNoise);
-float3 _VoxelCloudLightColor, _VoxelCloudSkyColor;
+float3 _VoxelCloudLightColor, _VoxelCloudMoonColor, _VoxelCloudSkyColor;
 float _VoxelCloudCoverage, _VoxelTime, _VoxelReflectionPass;
 float _VoxelCloudSteps, _VoxelCloudDrawDistance;
+float4 _CloudShapeControls, _CloudLightControls, _CloudDensityControls;
+
+float CloudExtinction()
+{
+    return 0.85 * _VoxelCloudLayer.z * _CloudDensityControls.x;
+}
 
 float CloudDrawDistance()
 {
@@ -34,36 +40,48 @@ float2 CloudDensities(float3 p,bool detail,float baseMip,float detailMip,float w
     float scale=4.5*_VoxelCloudLayer.z;
     float3 cloudPos=p*scale+float3(30*height,0,-12*height);
     float3 wind=float3(1,_VoxelRain*.1-.05,-.4)*(_VoxelTime*.0005*_VoxelCloudLayer.w);
-    float weather=SAMPLE_TEXTURE3D_LOD(_CloudShapeNoise,sampler_CloudShapeNoise,
-        cloudPos*float3(8.5e-5,1e-5,8.5e-5)+wind+.68,weatherMip).r;
-    float coverage=RemapCloudDensity(1-weather,_VoxelCloudCoverage*.2,_VoxelCloudCoverage);
+    // A weather column controls both occupancy and vertical development.
+    float2 weatherUV = p.xz * (scale * 8.5e-5 * _CloudDensityControls.y) + wind.xz + 0.68;
+    float4 weather = SAMPLE_TEXTURE3D_LOD(_CloudShapeNoise, sampler_CloudShapeNoise,
+        float3(weatherUV.x, 0.68 + wind.y, weatherUV.y), weatherMip);
+    float coverage=RemapCloudDensity(1-weather.r,_VoxelCloudCoverage*.2,_VoxelCloudCoverage);
     // The shaped base field is bounded by one. Remapping it with coverage=1
     // is identically zero; skip the base noise fetch and erosion in empty weather.
     // This changes neither integration steps nor nonempty cloud densities.
     if(coverage>=1) return 0;
+    float profile = _CloudShapeControls.x;
+    float top = lerp(0.86, 0.99, saturate((1.0 - coverage) * 0.68 + weather.g * 0.32));
+    top = lerp(top, 0.40, saturate(-profile));
+    top = lerp(top, 1.0, saturate(profile));
+    float localHeight = height / top;
+    if (localHeight >= 1.0) return 0;
     float4 baseNoise=SAMPLE_TEXTURE3D_LOD(_CloudShapeNoise,sampler_CloudShapeNoise,cloudPos*.0007+wind*10,baseMip);
     float worley=dot(baseNoise.gba,float3(.4,.4,.2));
     float baseDensity=RemapCloudDensity(baseNoise.r,worley-1,1);
-    float shape=CloudTopCurve(1-height)*.5+CloudSmoothCurve(1.15-height*1.43)*.5;
+    float shape=CloudTopCurve(1-localHeight)*.5+CloudSmoothCurve(1.15-localHeight*1.43)*.5;
+    shape *= lerp(1.0, lerp(0.78, 1.32, smoothstep(0.08, 0.60, localHeight)), saturate(profile));
     // The original profile had a hard density jump at the slab bottom. A
     // continuous boundary keeps the same cloud shape when crossing the layer.
-    baseDensity*=shape*(sqrt(saturate(height*2.5))*.2+.8);
-    baseDensity*=lerp(1,CloudTopCurve(height*3),_VoxelRain);
+    baseDensity*=shape*(sqrt(saturate(localHeight*2.5))*.2+.8);
+    baseDensity*=lerp(1,CloudTopCurve(localHeight*3),_VoxelRain);
     baseDensity=RemapCloudDensity(baseDensity,coverage,1);
-    baseDensity*=CloudSmoothCurve(height*1.8-.8)*2+1;
-    baseDensity=saturate(baseDensity*CloudTopCurve(height*1.8));
-    baseDensity*=smoothstep(0,.06,height);
-    if(baseDensity<=1e-5 || !detail) return baseDensity.xx;
-    float3 erosion=SAMPLE_TEXTURE3D_LOD(_CloudErosionNoise,sampler_CloudErosionNoise,cloudPos*.007+wind*140,detailMip).rgb;
-    float edge=(1-dot(erosion,float3(.625,.25,.125)))*(.21-_VoxelRain*.11);
+    baseDensity*=CloudSmoothCurve(localHeight*1.8-.8)*2+1;
+    baseDensity=saturate(baseDensity*CloudTopCurve(localHeight*1.8));
+    baseDensity*=smoothstep(0, _CloudShapeControls.y, localHeight);
+    if(baseDensity<=1e-5 || !detail || _CloudShapeControls.z <= 0.0) return baseDensity.xx;
+    float3 detailPosition = cloudPos * (0.007 * _CloudShapeControls.w);
+    detailPosition.y *= lerp(1.65, 0.75, saturate(0.5 + profile * 0.5));
+    float3 erosion = SAMPLE_TEXTURE3D_LOD(_CloudErosionNoise, sampler_CloudErosionNoise,
+        detailPosition + wind*140, detailMip).rgb;
+    float edge = (1-dot(erosion,float3(.625,.25,.125))) * (.21-_VoxelRain*.11) * _CloudShapeControls.z;
     return float2(baseDensity,RemapCloudDensity(baseDensity,edge,1));
 }
 float3 CloudFilterMips(float footprint)
 {
     float scale=4.5*_VoxelCloudLayer.z;
     float baseMip=clamp(log2(max(1,footprint*scale*.0007*128)),0,7);
-    float detailMip=clamp(log2(max(1,footprint*scale*.007*32)),0,5);
-    float weatherMip=clamp(log2(max(1,footprint*scale*8.5e-5*128)),0,7);
+    float detailMip=clamp(log2(max(1,footprint*scale*.007*32*_CloudShapeControls.w*1.65)),0,5);
+    float weatherMip=clamp(log2(max(1,footprint*scale*8.5e-5*128*_CloudDensityControls.y)),0,7);
     return float3(baseMip,detailMip,weatherMip);
 }
 float2 FilteredCloudDensities(float3 p,float footprint,bool detail)
@@ -82,29 +100,72 @@ bool CloudRayInterval(float3 origin, float3 direction, float limit, out float en
     return exit > enter;
 }
 
-float CloudLightOpticalDepth(float3 position, float3 direction, float sigmaT)
+float2 TraceCloudLighting(float3 position, float3 direction, float sigmaT, float twilight)
 {
     float enter, exit;
-    if (!CloudRayInterval(position, direction, 6000.0 * (_VoxelCloudLayer.y - _VoxelCloudLayer.x) / 3500.0, enter, exit))
+    float thickness = _VoxelCloudLayer.y - _VoxelCloudLayer.x;
+    float reach = min(CloudDrawDistance(), thickness * lerp(6000.0 / 3500.0, 18.0, twilight));
+    if (!CloudRayInterval(position, direction, reach, enter, exit))
         return 0;
 
-    const float ratio = 1.55;
-    const int steps = 8;
-    float width = max(exit * (ratio - 1.0) / (pow(ratio, steps) - 1.0), (_VoxelCloudLayer.y - _VoxelCloudLayer.x) / 3500.0);
-    float travelled = 0;
+    int steps = (int)clamp(_CloudLightControls.w, 4, 20);
+    if (_VoxelReflectionPass > 0.5)
+        steps = min(steps, 10);
+    // Keep the first lighting samples close to the droplet, even when a
+    // grazing sun ray can travel through several neighboring clouds.
+    float span = exit - enter;
+    float nearScale = max(0.5, thickness * 0.015);
+    float growth = pow(1.0 + span / nearScale, 1.0 / steps);
+    float width = max(span / steps * 1e-4, nearScale * (growth - 1.0));
+    float travelled = enter;
     float opticalDepth = 0;
-    [loop] for (int index = 0; index < steps && travelled < exit; index++)
+    float diffuse = 0;
+    float diffuseTransmission = 1.0;
+    [loop] for (int index = 0; index < steps && travelled < exit && opticalDepth < 30.0; index++)
     {
-        float stepLength = min(width, exit - travelled);
+        float stepLength = index == steps - 1 ? exit - travelled : min(width, exit - travelled);
         float3 samplePosition = position + direction * (travelled + 0.5 * stepLength);
-        opticalDepth += FilteredCloudDensities(samplePosition, stepLength * 0.5, false).x * stepLength;
+        float sampleDensity = FilteredCloudDensities(samplePosition, stepLength * 0.5, false).x;
+        float depthStep = sampleDensity * sigmaT * stepLength;
+        // Integrate a slowly attenuated, isotropic source along the cone.
+        // Optical-depth weighting keeps its strength independent of step count.
+        if (_CloudLightControls.y > 0.0)
+        {
+            float nextTransmission = diffuseTransmission * exp(-0.12 * depthStep);
+            float build = 1.0 - exp(-0.75 * (opticalDepth + 0.5 * depthStep));
+            float falloff = nearScale / (nearScale + travelled + 0.5 * stepLength);
+            diffuse += (diffuseTransmission - nextTransmission) * build * sqrt(falloff);
+            diffuseTransmission = nextTransmission;
+        }
+        opticalDepth += depthStep;
         travelled += stepLength;
-        width *= ratio;
+        width *= growth;
     }
-    return opticalDepth * sigmaT;
+    return float2(opticalDepth, diffuse * 1.15);
 }
 
-float3 ApplyCloudAerialPerspective(float3 radiance, float opacity, float3 origin, float3 ray, float distance)
+float3 CloudSkyRadiance(float3 direction, float altitude)
+{
+    float3 unusedTransmission;
+    float3 apparent = SkyApparentSunDirection(_VoxelSunDirection, altitude);
+    float3 sky = SampleAtmosphereRadiance(altitude, direction, _VoxelSunDirection, apparent, _VoxelRain, unusedTransmission);
+    return SkyTwilightTint(sky, direction, _VoxelSunDirection);
+}
+
+float3 CloudTwilightSun(float3 p)
+{
+    // The local zenith tilts along the curved atmosphere. A cloud farther
+    // sunward or higher up can stay illuminated after the nearby base is dark.
+    float altitude = max(p.y + _VoxelAltitudeOffset, 1.0);
+    float r = min(AtmospherePlanetRadius + altitude * 0.001, AtmosphereOuterRadius - 0.001);
+    float localElevation = clamp(_VoxelSunDirection.y +
+        dot(p.xz, _VoxelSunDirection.xz) * (0.001 / r), -1.0, 1.0);
+    float3 transmission = AtmosphereSunTransmission(r, localElevation);
+    return AtmosphereLmsToRgb(transmission * float3(1.68194, 1.85149, 1.91198)) * _OceanSunStrength;
+}
+
+float3 ApplyCloudAerialPerspective(float3 radiance, float opacity, float3 origin, float3 ray, float distance,
+    float twilight)
 {
     float2 density = 0;
     [unroll] for (int sample = 0; sample < 4; sample++)
@@ -113,9 +174,18 @@ float3 ApplyCloudAerialPerspective(float3 radiance, float opacity, float3 origin
         density += exp(-heightKm / float2(8.0, 1.2));
     }
     float2 column = density * (distance * 0.00025);
-    float3 extinction = column.x * float3(0.0058, 0.0136, 0.0331) + column.y * 0.00444;
+    float3 extinction = column.x * float3(0.0058, 0.0136, 0.0331) +
+        column.y * (0.00444 + 0.040 * twilight + 0.025 * _VoxelRain);
     float3 air = exp(-extinction);
-    return radiance * air + _VoxelCloudSkyColor * (1.0 - air) * (opacity * 0.35);
+    float3 sky = _VoxelCloudSkyColor * 0.35;
+    if (twilight > 0.0)
+    {
+        // Use the sky radiance along the sightline; below the horizontal use
+        // the visible horizon as the source of diffuse airlight over the sea.
+        float3 airDirection = SafeNormalize(float3(ray.x, max(0.015, ray.y), ray.z));
+        sky = lerp(sky, CloudSkyRadiance(airDirection, origin.y) * 0.65, twilight);
+    }
+    return radiance * air + sky * (1.0 - air) * opacity;
 }
 
 float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float pixelSpread,
@@ -129,16 +199,27 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
 
     // The original field has lower densities than the demo actor. Calibrate
     // its extinction in inverse world metres before integrating sun or view rays.
-    float sigmaT = 0.85 * _VoxelCloudLayer.z;
+    float sigmaT = CloudExtinction();
     float verticalOpticalDepth = sigmaT * (_VoxelCloudLayer.y - _VoxelCloudLayer.x);
-    float3 lightDirection = _VoxelDaylight > 0.03 ? _VoxelSunDirection : -_VoxelSunDirection;
+    float elevation = _VoxelSunDirection.y;
+    float twilight = (1.0 - smoothstep(0.015, 0.22, elevation)) * smoothstep(-0.16, -0.025, elevation);
+    float moonWeight = 1.0 - smoothstep(-0.05, -0.02, elevation);
+    float3 lightDirection = moonWeight < 0.5 ? _VoxelSunDirection : -_VoxelSunDirection;
     float sunElevation = saturate(lightDirection.y);
-    float cosine = clamp(dot(-direction, lightDirection), -1.0, 1.0);
-    float phase = CloudPhaseTerm(cosine);
-    float twilight = 1.0 - smoothstep(0.025, 0.2, _VoxelSunDirection.y);
-    float3 sun = lerp(SkyLuminance(_VoxelCloudLightColor).xxx, _VoxelCloudLightColor, lerp(0.12, 1.0, twilight));
+    float cosine = clamp(dot(direction, lightDirection), -1.0, 1.0);
+    float forward = _CloudLightControls.x;
+    float3 phase = float3(CloudPhaseTerm(cosine, forward),
+        CloudPhaseTerm(cosine, forward * 0.6), CloudPhaseTerm(cosine, forward * 0.32));
+    float3 sun = lerp(SkyLuminance(_VoxelCloudLightColor).xxx, _VoxelCloudLightColor, 0.12);
     float3 sky = lerp(SkyLuminance(_VoxelCloudSkyColor).xxx, _VoxelCloudSkyColor, 0.24) * 1.15;
+    if (twilight > 0.0)
+    {
+        float3 zenith = CloudSkyRadiance(float3(0, 1, 0), (_VoxelCloudLayer.x + _VoxelCloudLayer.y) * 0.5);
+        float3 diffuse = max(zenith * 1.5, _VoxelCloudSkyColor * float3(0.30, 0.45, 0.72));
+        sky = lerp(sky, diffuse, twilight);
+    }
 
+    sky *= _CloudLightControls.z;
     int steps = (int)clamp(_VoxelCloudSteps, 8, 512);
     if (_VoxelReflectionPass > 0.5)
         steps = min(steps, 64);
@@ -176,12 +257,25 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
 
         center += offset * (rear - front) * (5.0 / 18.0) / density;
         p = origin + direction * center;
-        float opticalDepth = CloudLightOpticalDepth(p, lightDirection, sigmaT);
+        float3 directLight = 0.0;
+        if (moonWeight < 0.5)
+        {
+            directLight = sun;
+            if (twilight > 0.0)
+                directLight = lerp(sun, CloudTwilightSun(p), twilight);
+            directLight *= 1.0 - smoothstep(0.0, 0.5, moonWeight);
+        }
+        else
+            directLight = _VoxelCloudMoonColor * smoothstep(0.5, 1.0, moonWeight);
+
+        float2 light = 0.0;
+        if (SkyLuminance(directLight) > 1e-5)
+            light = TraceCloudLighting(p, lightDirection, sigmaT, twilight);
         float sunlight = 1.0;
         if (_WorldFogLayer.z > 0.0 && p.y < _WorldFogLayer.y && _VoxelSunDirection.y > 0.0)
             sunlight = exp(-min(20.0, FogSunOpticalDepth(p.y, _VoxelSunDirection.y)));
-        float3 source = CloudSource(sun * sunlight, sky, opticalDepth, saturate(CloudHeight(p.y)),
-            density, sunElevation, cosine, phase, verticalOpticalDepth);
+        float3 source = CloudSource(directLight * sunlight, sky, light, saturate(CloudHeight(p.y)),
+            density, sunElevation, phase, verticalOpticalDepth, twilight, _CloudLightControls.y);
         float stepTransmission = exp(-density * sigmaT * width);
         float weight = transmission * (1.0 - stepTransmission);
         scattered += source * weight;
@@ -194,7 +288,7 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
     {
         visibleDistance = weightedDistance / accumulatedWeight;
         scattered = ApplyCloudAerialPerspective(scattered, 1.0 - transmission, origin, direction,
-            visibleDistance);
+            visibleDistance, twilight);
     }
     return float4(max(0, scattered), saturate(transmission));
 }

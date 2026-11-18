@@ -16,6 +16,7 @@ namespace Water
         private int tab;
         private Vector2 scroll;
         private bool swellOpen, windOpen, surfaceOpen = true;
+        private bool cloudShapeOpen = true, cloudLightingOpen = true;
         private Water.SeaState seaState, initialSeaState;
         private WindSeaSettings wind, initialWind;
         private float gain, share, initialGain, initialShare;
@@ -304,6 +305,28 @@ namespace Water
             GUILayout.Label("尺度系数越大，云形越小、越密。", mutedStyle);
             Slider("移动速度", ref environment.cloudSpeed, 0f, 5f);
             GUILayout.Space(8);
+            ref var appearance = ref environment.cloudAppearance;
+            Foldout("云形与细节", ref cloudShapeOpen);
+            if (cloudShapeOpen)
+            {
+                Slider("云体密度", ref appearance.density, 0.1f, 3f);
+                Slider("云团分布尺度系数", ref appearance.weatherScale, 0.25f, 4f);
+                Slider("垂直廓形", ref appearance.profile, -1f, 1f);
+                GUILayout.Label("从薄层积云过渡到积云和塔状积云。", mutedStyle);
+                Slider("云底过渡宽度", ref appearance.bottomFade, 0.02f, 0.25f);
+                Slider("边缘侵蚀强度", ref appearance.erosion, 0f, 2f);
+                Slider("边缘细节尺度系数", ref appearance.detailScale, 0.25f, 4f);
+            }
+            Foldout("云层光照", ref cloudLightingOpen);
+            if (cloudLightingOpen)
+            {
+                Slider("前向散射", ref appearance.forwardScattering, 0.2f, 0.9f);
+                Slider("云内漫射", ref appearance.diffusion, 0f, 2f);
+                Slider("天空补光", ref appearance.skyFill, 0f, 2f);
+                float lightSteps = appearance.lightSteps;
+                Slider("光照采样步数", ref lightSteps, 4f, 20f, "0");
+                appearance.lightSteps = Mathf.RoundToInt(lightSteps);
+            }
             GUILayout.Label("渲染质量", sectionStyle);
             float steps = environment.cloudSteps;
             Slider("采样步数", ref steps, 16f, 256f, "0");
@@ -367,6 +390,7 @@ namespace Water
                     environment.cloudSpeed = initialEnvironment.cloudSpeed;
                     environment.cloudDrawDistance = initialEnvironment.cloudDrawDistance;
                     environment.cloudSteps = initialEnvironment.cloudSteps;
+                    environment.cloudAppearance = initialEnvironment.cloudAppearance;
                 }
                 else if (tab == 2)
                 {
