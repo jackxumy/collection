@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace Water
@@ -15,13 +16,22 @@ namespace Water
         private static readonly int BoundsId = Shader.PropertyToID("_IslandShoreBounds");
         private static readonly int WorldToIslandId = Shader.PropertyToID("_WorldToIslandShore");
         private static readonly int LevelsId = Shader.PropertyToID("_IslandShoreLevels");
+        private static readonly int TerrainFieldId = Shader.PropertyToID("_IslandTerrainField");
+        private static readonly int TerrainBoundsId = Shader.PropertyToID("_IslandTerrainBounds");
+        private static readonly int TerrainLevelsId = Shader.PropertyToID("_IslandTerrainLevels");
         private Water ocean;
+        private Terrain terrain;
+        private Texture2D terrainField;
+        private bool terrainDirty;
         private static IslandShore active;
 
         private void OnEnable()
         {
             active = this;
             ocean = FindFirstObjectByType<Water>();
+            terrain = GetComponentInChildren<Terrain>();
+            terrainDirty = true;
+            TerrainCallbacks.heightmapChanged += OnHeightmapChanged;
             Bind();
         }
 
@@ -33,8 +43,13 @@ namespace Water
             if (shoreField == null || ocean == null || !ocean.isActiveAndEnabled)
             {
                 Shader.SetGlobalVector(BoundsId, Vector4.zero);
+                Shader.SetGlobalVector(TerrainBoundsId, Vector4.zero);
                 return;
             }
+
+            if (terrainDirty)
+                BuildTerrainField();
+            BindTerrainField();
 
             Shader.SetGlobalTexture(FieldId, shoreField);
             Shader.SetGlobalTexture(CausticsId, caustics);
@@ -46,9 +61,105 @@ namespace Water
 
         private void OnDisable()
         {
+            TerrainCallbacks.heightmapChanged -= OnHeightmapChanged;
+            ReleaseTerrainField();
             if (active != this) return;
             active = null;
             Shader.SetGlobalVector(BoundsId, Vector4.zero);
+            Shader.SetGlobalVector(TerrainBoundsId, Vector4.zero);
+        }
+
+        private void OnHeightmapChanged(Terrain changed, RectInt region, bool synched)
+        {
+            if (changed == terrain && synched)
+                terrainDirty = true;
+        }
+
+        private void ReleaseTerrainField()
+        {
+            if (terrainField == null) return;
+            if (Application.IsPlaying(gameObject)) Destroy(terrainField);
+            else DestroyImmediate(terrainField);
+            terrainField = null;
+        }
+
+        private void BindTerrainField()
+        {
+            if (terrainField == null)
+            {
+                Shader.SetGlobalVector(TerrainBoundsId, Vector4.zero);
+                return;
+            }
+
+            Vector3 origin = transform.InverseTransformPoint(terrain.transform.position);
+            Vector3 size = terrain.terrainData.size;
+            Shader.SetGlobalTexture(TerrainFieldId, terrainField);
+            Shader.SetGlobalVector(TerrainBoundsId, new Vector4(origin.x, origin.z, size.x, size.z));
+            Shader.SetGlobalVector(TerrainLevelsId, new Vector4(terrain.transform.position.y, size.y,
+                terrainField.width - 1, 0f));
+        }
+
+        private void BuildTerrainField()
+        {
+            terrainDirty = false;
+            ReleaseTerrainField();
+            if (terrain == null || terrain.terrainData == null || !SystemInfo.SupportsTextureFormat(TextureFormat.RGFloat))
+                return;
+
+            var data = terrain.terrainData;
+            int width = data.heightmapResolution;
+            var pixels = BuildSpillHeights(data.GetHeights(0, 0, width, width));
+            terrainField = new Texture2D(width, width, TextureFormat.RGFloat, false, true)
+            {
+                name = "Island terrain bed and spill heights",
+                hideFlags = HideFlags.HideAndDontSave,
+                wrapMode = TextureWrapMode.Clamp
+            };
+            terrainField.SetPixelData(pixels, 0);
+            terrainField.Apply(false, true);
+        }
+
+        private static Vector2[] BuildSpillHeights(float[,] heights)
+        {
+            int width = heights.GetLength(0);
+            var pixels = new Vector2[width * width];
+            var visited = new bool[pixels.Length];
+            var frontier = new SortedSet<(float level, int index)>();
+
+            // Each cell's spill height is the lowest barrier along any path
+            // to the ocean. A trough below that barrier cannot fill the basin.
+            void Visit(int x, int z, float pathLevel)
+            {
+                int index = z * width + x;
+                if (visited[index]) return;
+                visited[index] = true;
+                float bed = heights[z, x];
+                float level = Mathf.Max(pathLevel, bed);
+                pixels[index] = new Vector2(bed, level);
+                frontier.Add((level, index));
+            }
+
+            for (int i = 0; i < width; i++)
+            {
+                Visit(i, 0, 0f);
+                Visit(i, width - 1, 0f);
+                Visit(0, i, 0f);
+                Visit(width - 1, i, 0f);
+            }
+
+            while (frontier.Count > 0)
+            {
+                var next = frontier.Min;
+                frontier.Remove(next);
+                int x = next.index % width;
+                int z = next.index / width;
+                if (x > 0) Visit(x - 1, z, next.level);
+                if (x + 1 < width) Visit(x + 1, z, next.level);
+                if (z > 0) Visit(x, z - 1, next.level);
+                if (z + 1 < width) Visit(x, z + 1, next.level);
+            }
+
+            return pixels;
         }
 
         internal static bool IsUnderwater(Vector3 point)

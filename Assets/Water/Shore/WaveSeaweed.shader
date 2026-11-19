@@ -37,8 +37,9 @@ Shader "Water/Wave Seaweed"
 
             float depth = _IslandShoreLevels.z - at.y;
             float submerged = smoothstep(-.08, .20, depth);
-            float phase = ShoreBreakerPhase(shore, at.xz);
-            float2 travel = _CoastSwellVector.zw;
+            ShorePropagation wave = EvaluateShorePropagation(shore, at.xz);
+            float phase = wave.phase;
+            float2 travel = wave.direction;
             float2 across = float2(-travel.y, travel.x);
             float strength = submerged * shore.coverage * exp2(-max(depth, 0.0) / 7.5)
                 * saturate(_CoastSwell.z * 1.7);

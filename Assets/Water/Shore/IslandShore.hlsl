@@ -5,6 +5,9 @@ TEXTURE2D(_IslandShoreField);
 SAMPLER(sampler_IslandShoreField);
 TEXTURE2D(_IslandCaustics);
 SAMPLER(sampler_IslandCaustics);
+TEXTURE2D(_IslandTerrainField);
+float4 _IslandTerrainBounds;
+float4 _IslandTerrainLevels; // terrain world Y, height scale, last heightmap sample
 float4 _IslandShoreBounds;
 float4 _IslandShoreLevels; // island base, island Y scale, sea level, atlas width
 float4x4 _WorldToIslandShore;
@@ -18,6 +21,7 @@ struct IslandShoreSample
     float distanceToLand;
     float distanceToRock;
     float coverage;
+    float2 uv;
 };
 
 IslandShoreSample SampleIslandShore(float3 positionWS)
@@ -29,24 +33,85 @@ IslandShoreSample SampleIslandShore(float3 positionWS)
     [branch] if (any(uv <= 0.0) || any(uv >= 1.0)) return shore;
     float4 heights = SAMPLE_TEXTURE2D_LOD(_IslandShoreField, sampler_IslandShoreField, uv, 0);
     shore.bed = heights.x * _IslandShoreLevels.y + _IslandShoreLevels.x;
-    // Use the opaque rock's actual depth where its surface is visible. This
-    // sampled conservative height also rejects waves inside a solid reef.
+    // Retain the reef height for underwater caustic detection.
     int2 cell = int2(uv * _IslandShoreLevels.w);
     shore.rock = LOAD_TEXTURE2D(_IslandShoreField, cell).y * _IslandShoreLevels.y + _IslandShoreLevels.x;
     shore.distanceToLand = heights.z;
     shore.distanceToRock = heights.w;
     float2 border = min(uv, 1.0 - uv) * _IslandShoreBounds.zw;
     shore.coverage = smoothstep(0.0, 6.0, min(border.x, border.y));
+    shore.uv = uv;
     return shore;
 }
 
-float ShoreBreakerPhase(IslandShoreSample shore, float2 pos)
+float2 ShoreInwardNormal(float2 uv)
 {
-    float distance = max(0.0, shore.distanceToLand);
-    // Continue the selected offshore Gerstner phase. Its shoreward phase
-    // advance compresses the crests in shallow water and vanishes offshore.
-    float compression = 4.6 * exp(-distance * .14);
-    return dot(_CoastSwellVector.xy, pos) - _CoastSwell.x * _Time.y + _CoastSwell.y + compression;
+    float2 stepUV = 2.0 / _IslandShoreBounds.zw;
+    float2 x = float2(stepUV.x, 0.0);
+    float2 z = float2(0.0, stepUV.y);
+    float2 gradient = float2(
+        SAMPLE_TEXTURE2D_LOD(_IslandShoreField, sampler_IslandShoreField, uv + x, 0).z -
+        SAMPLE_TEXTURE2D_LOD(_IslandShoreField, sampler_IslandShoreField, uv - x, 0).z,
+        SAMPLE_TEXTURE2D_LOD(_IslandShoreField, sampler_IslandShoreField, uv + z, 0).z -
+        SAMPLE_TEXTURE2D_LOD(_IslandShoreField, sampler_IslandShoreField, uv - z, 0).z);
+    float2 worldGradient = mul(float3(gradient.x, 0.0, gradient.y), (float3x3)_WorldToIslandShore).xz;
+    return dot(worldGradient, worldGradient) > 1e-6 ? -normalize(worldGradient) : _CoastSwellVector.zw;
+}
+
+struct ShorePropagation
+{
+    float phase;
+    float2 direction;
+    float waveNumber;
+    float shoaling;
+    float swashPhase;
+    float2 shoreline;
+};
+
+ShorePropagation EvaluateShorePropagation(IslandShoreSample shore, float2 xz)
+{
+    const float gravity = 9.81;
+    float2 offshore = _CoastSwellVector.xy;
+    float kDeep = length(offshore);
+    ShorePropagation wave;
+    wave.phase = dot(offshore, xz) - _CoastSwell.x * _Time.y + _CoastSwell.y;
+    wave.direction = _CoastSwellVector.zw;
+    wave.waveNumber = max(.001, kDeep);
+    wave.shoaling = 1.0;
+    wave.swashPhase = wave.phase;
+    wave.shoreline = xz;
+    if (shore.coverage <= 0.0 || kDeep <= .001) return wave;
+
+    // Linear shallow water gives c = sqrt(g*h). Integrate the shore-normal
+    // slowness over a regularized shelf profile in signed-distance space.
+    // This phase is single-valued across headlands and bathymetry steps:
+    // the local slope and locally normalized direction never enter its value.
+    float range = clamp(.95 / kDeep, 6.0, 18.0);
+    float distance = clamp(shore.distanceToLand, 0.0, range);
+    const float shelfSlope = .16;
+    const float depthFloorDistance = 1.0;
+    float scale = sqrt(kDeep / shelfSlope);
+    float root = sqrt(distance + depthFloorDistance);
+    float edge = sqrt(range + depthFloorDistance);
+    // Equivalent to integrating a sqrt(g*h) shelf with a zero-slope
+    // phase correction at the offshore boundary.
+    float2 inward = ShoreInwardNormal(shore.uv);
+    wave.shoreline += inward * clamp(shore.distanceToLand, -3.0, 3.0);
+    wave.swashPhase += dot(offshore, wave.shoreline - xz) + scale * (edge - 1.0) * (edge - 1.0) / edge;
+    wave.phase += scale * (edge - root) * (edge - root) / edge;
+    float correction = scale * (rcp(root) - rcp(edge));
+    float2 waveVector = offshore + inward * correction;
+    wave.waveNumber = max(kDeep, length(waveVector));
+    wave.direction = waveVector * rsqrt(max(dot(waveVector, waveVector), 1e-6));
+
+    // Actual bathymetry controls shoaling and breaking. A depth floor keeps
+    // the linear solution bounded at the wet/dry boundary.
+    float depth = max(.16, _IslandShoreLevels.z - shore.bed);
+    float shallowBlend = 1.0 - smoothstep(.4, clamp(1.0 / kDeep, .8, 12.0), depth);
+    float shallowSpeed = sqrt(gravity * depth);
+    float offshoreGroupSpeed = .5 * sqrt(gravity / kDeep);
+    wave.shoaling = lerp(1.0, clamp(sqrt(offshoreGroupSpeed / shallowSpeed), .8, 1.55), shallowBlend);
+    return wave;
 }
 
 float ShoreIncomingHeight(float2 xz)
@@ -59,43 +124,43 @@ float ShoreIncomingHeight(float2 xz)
     return max(0.0, 2.0 * _CoastSwell.z - .002) * lerp(.55, 1.34, group * group);
 }
 
+float IslandSwashHeight(IslandShoreSample shore, ShorePropagation wave)
+{
+    // Wet and dry points on a shore-normal transect share one signed
+    // driving level, so the bank drops with the water below it.
+    float amplitude = min(.45, .18 * ShoreIncomingHeight(wave.shoreline));
+    return amplitude * sin(wave.swashPhase) * smoothstep(-3.0, -.25, shore.distanceToLand);
+}
+
 struct ShoreBreaker
 {
     float phase;
+    float waveNumber;
     float amplitude;
-    float orbit;
-    float lean;
     float breaking;
+    float swash;
 };
 
 ShoreBreaker EvaluateShoreBreaker(IslandShoreSample shore, float2 xz)
 {
-    float depth = max(.14, _IslandShoreLevels.z - shore.bed);
-    float kDeep = max(.016, length(_CoastSwellVector.xy));
-    // Approximate the dispersion relation in finite depth. It approaches
-    // omega/sqrt(g*h) in shallow water and the offshore k in deep water.
-    float k = kDeep / sqrt(max(.025, tanh(kDeep * depth)));
-    float kh = min(8.0, k * depth);
-    float groupRatio = (kDeep / k) * (1.0 + 2.0 * kh / max(.01, sinh(2.0 * kh)));
+    float depth = max(.16, _IslandShoreLevels.z - shore.bed);
+    ShorePropagation propagation = EvaluateShorePropagation(shore, xz);
     float incoming = ShoreIncomingHeight(xz);
-    float height = incoming * clamp(rsqrt(max(.08, groupRatio)), .9, 1.65);
+    float height = incoming * propagation.shoaling;
     float limit = .78 * depth;
-    float amplitude = .5 * min(height, limit);
-    float orbit = amplitude / max(.055, tanh(kh));
-    float excess = height / limit;
-    // As the crest's orbital speed approaches crest speed (k * orbit),
-    // the face steepens. Limit the orbit before the surface folds.
-    float nonlinear = smoothstep(.52, 1.14, excess) * smoothstep(.20, .95, height);
-    orbit *= 1.0 + nonlinear * 1.22;
-    float phaseRate = max(k, kDeep + .70 * exp(-max(0.0, shore.distanceToLand) * .14));
     ShoreBreaker wave;
-    wave.phase = ShoreBreakerPhase(shore, xz);
-    wave.amplitude = amplitude;
-    wave.orbit = min(orbit, .75 / phaseRate);
-    wave.lean = min(amplitude * .58, .16 / phaseRate) * nonlinear;
-    wave.breaking = smoothstep(.83, 1.18, excess) * smoothstep(.25, .85, incoming) *
-        smoothstep(.15, .65, depth) * smoothstep(.32, .71, k * orbit);
+    wave.phase = propagation.phase;
+    wave.waveNumber = propagation.waveNumber;
+    wave.amplitude = .5 * min(height, limit);
+    wave.breaking = smoothstep(.72, 1.22, height / limit) * smoothstep(.15, .7, incoming) *
+        smoothstep(.12, .5, depth) * (1.0 - smoothstep(2.0, 5.0, depth));
+    wave.swash = IslandSwashHeight(shore, propagation);
     return wave;
+}
+
+float ShoreWaveResolution(float waveNumber, float footprint)
+{
+    return 1.0 - smoothstep(.8, 2.6, waveNumber * footprint);
 }
 
 float IslandShoalWeight(IslandShoreSample shore)
@@ -105,81 +170,87 @@ float IslandShoalWeight(IslandShoreSample shore)
         smoothstep(-7.0, -1.0, shore.distanceToLand);
 }
 
-float ShoreRunup(IslandShoreSample shore, float2 xz)
+float IslandWaveHeight(IslandShoreSample shore, float2 xz, float footprint)
 {
-    float crest = smoothstep(-.2, 1.0, sin(ShoreBreakerPhase(shore, xz)));
-    return min(.7, .24 * ShoreIncomingHeight(xz)) * crest -
-        .077 * max(0.0, -shore.distanceToLand);
-}
-
-float2 ShoreTravelDirection(IslandShoreSample shore, float2 xz)
-{
-    float3 at = float3(xz.x, _IslandShoreLevels.z, xz.y);
-    float2 samples = float2(
-        SampleIslandShore(at + float3(.62, 0.0, 0.0)).distanceToLand,
-        SampleIslandShore(at + float3(0.0, 0.0, .62)).distanceToLand);
-    float2 outward = (samples - shore.distanceToLand) / .62;
-    // Advance the phase along the downhill distance field and use that
-    // phase gradient for the horizontal component of the bent orbit.
-    float advance = .644 * exp(-max(0.0, shore.distanceToLand) * .14);
-    float2 gradient = _CoastSwellVector.xy - outward * advance;
-    return dot(gradient, gradient) > 1e-6 ? normalize(gradient) : _CoastSwellVector.zw;
-}
-
-float3 IslandWaveOffset(IslandShoreSample shore, float2 xz, float displacementWeight)
-{
-    float depth = _IslandShoreLevels.z - shore.bed;
     ShoreBreaker wave = EvaluateShoreBreaker(shore, xz);
-    float sine, cosine;
-    sincos(wave.phase, sine, cosine);
-    float crest = saturate(sine);
-    float orbit = wave.orbit * cosine + wave.lean * crest * crest;
-    float wet = smoothstep(.05, .82, depth);
-    float2 direction = _CoastSwellVector.zw;
-    if (wet > 0.0 && shore.coverage > .1)
-        direction = ShoreTravelDirection(shore, xz);
-    float2 horizontal = direction * orbit * wet;
-    float vertical = lerp(ShoreRunup(shore, xz), wave.amplitude * sine, wet);
-    return float3(horizontal.x, vertical, horizontal.y) * lerp(.72, 1.0, displacementWeight);
+    float depth = _IslandShoreLevels.z - shore.bed;
+    float resolved = ShoreWaveResolution(wave.waveNumber, footprint);
+    // The rising bed itself limits runup. A steep bank naturally wets
+    // over a much shorter distance than a gently sloping beach.
+    return lerp(wave.swash, wave.amplitude * sin(wave.phase), smoothstep(.15, .85, depth)) * resolved;
 }
 
-void ShapeIslandWave(float3 rest, float displacementWeight, inout float3 position)
+void ShapeIslandWave(float3 rest, IslandShoreSample shore, float footprint, inout float3 position)
 {
-    IslandShoreSample shore = SampleIslandShore(rest);
     float shoal = IslandShoalWeight(shore);
     [branch] if (shoal <= 0.0) return;
-    position = lerp(position, rest + IslandWaveOffset(shore, rest.xz, displacementWeight), shoal);
+    float depth = max(0.0, _IslandShoreLevels.z - shore.bed);
+    float offshoreDetail = clamp(position.y - rest.y, -.28 * depth, .28 * depth) *
+        (.27 * smoothstep(.2, .8, depth));
+    float height = IslandWaveHeight(shore, rest.xz, footprint) + offshoreDetail;
+    // A single-valued heightfield near shore avoids crossing triangles as
+    // the wave direction changes across headlands or steep bed features.
+    position.xz = lerp(position.xz, rest.xz, shoal);
+    position.y = lerp(position.y, rest.y + height, shoal);
 }
 
-float3 IslandWavePoint(float2 xz, float displacementWeight)
+float IslandShoreHeightAt(float2 xz, float footprint)
 {
-    float3 at = float3(xz.x, _IslandShoreLevels.z, xz.y);
-    return at + IslandWaveOffset(SampleIslandShore(at), xz, displacementWeight);
+    IslandShoreSample shore = SampleIslandShore(float3(xz.x, _IslandShoreLevels.z, xz.y));
+    float shoal = IslandShoalWeight(shore);
+    return shoal > 0.0 ? IslandWaveHeight(shore, xz, footprint) * shoal : 0.0;
 }
 
-float3 IslandWaveNormal(float2 xz, float displacementWeight, float pixelWidth)
+float3 IslandWaveNormal(float2 xz, float footprint)
 {
-    // Re-evaluate the continuous height at the fragment. Derivatives of the
-    // mesh positions only describe each rasterized triangle's flat plane.
-    float stepSize = clamp(pixelWidth * .5, .38, 1.1);
+    float stepSize = clamp(footprint * .5, .48, 2.0);
     float2 x = float2(stepSize, 0.0);
     float2 z = x.yx;
-    float3 dx = IslandWavePoint(xz + x, displacementWeight) - IslandWavePoint(xz - x, displacementWeight);
-    float3 dz = IslandWavePoint(xz + z, displacementWeight) - IslandWavePoint(xz - z, displacementWeight);
-    float3 normal = SafeNormalize(cross(dz, dx));
-    return normal.y < 0.0 ? -normal : normal;
+    float dx = IslandShoreHeightAt(xz + x, footprint) - IslandShoreHeightAt(xz - x, footprint);
+    float dz = IslandShoreHeightAt(xz + z, footprint) - IslandShoreHeightAt(xz - z, footprint);
+    return normalize(float3(-dx, 2.0 * stepSize, -dz));
+}
+
+float2 SampleTerrainBoundary(IslandShoreSample shore)
+{
+    float2 fallback = shore.bed.xx;
+    if (_IslandTerrainBounds.z <= 0.0) return fallback;
+    float2 local = shore.uv * _IslandShoreBounds.zw + _IslandShoreBounds.xy;
+    float2 uv = (local - _IslandTerrainBounds.xy) / _IslandTerrainBounds.zw;
+    if (any(uv < 0.0) || any(uv > 1.0)) return fallback;
+
+    int last = (int)_IslandTerrainLevels.z;
+    float2 grid = uv * last;
+    int2 cell = min(int2(grid), last - 1);
+    float2 f = grid - cell;
+    float2 a = LOAD_TEXTURE2D(_IslandTerrainField, cell).rg;
+    float2 b = LOAD_TEXTURE2D(_IslandTerrainField, cell + int2(1, 0)).rg;
+    float2 c = LOAD_TEXTURE2D(_IslandTerrainField, cell + int2(0, 1)).rg;
+    float2 d = LOAD_TEXTURE2D(_IslandTerrainField, cell + int2(1, 1)).rg;
+    float2 plane = a + f.x * (b - a) + f.y * (c - a);
+    float2 twist = d - b - c + a;
+    // The conservative envelope covers either terrain triangle diagonal.
+    float2 height = plane + max(min(f.x, f.y) * twist, max(0.0, f.x + f.y - 1.0) * twist);
+    return height * _IslandTerrainLevels.y + _IslandTerrainLevels.x;
 }
 
 void ClipIslandWater(float3 positionWS, IslandShoreSample shore)
 {
-    [branch] if (shore.coverage > 0.0)
+    if (shore.coverage > 0.0)
     {
-        clip(positionWS.y - max(shore.bed + .008, shore.rock + .025));
-        if (shore.bed >= _IslandShoreLevels.z)
+        float2 boundary = SampleTerrainBoundary(shore);
+        float seaLevel = _IslandShoreLevels.z;
+        float waterLevel = positionWS.y;
+        float swashWeight = smoothstep(seaLevel - .25, seaLevel - .03, boundary.y);
+        if (swashWeight > 0.0)
         {
-            float runup = ShoreRunup(shore, positionWS.xz);
-            clip(_IslandShoreLevels.z + runup - shore.bed - .008);
+            ShorePropagation wave = EvaluateShorePropagation(shore, positionWS.xz);
+            float swashLevel = seaLevel + IslandSwashHeight(shore, wave);
+            waterLevel = lerp(waterLevel, min(waterLevel, swashLevel), swashWeight);
         }
+        // Require a continuous route to the sea at the current surface height.
+        // Opaque reef geometry still supplies its own depth.
+        clip(waterLevel - max(boundary.x, boundary.y) - .025);
     }
 }
 
@@ -207,20 +278,25 @@ float3 IslandWaterBody(float3 openBody, float3 position, float3 view, float3 sun
     return lerp(openBody, shelf * downwelling, bottomWeight);
 }
 
-float3 ShadeIslandFoam(float3 color, float3 position, float2 rest, float3 view, float daylight, IslandShoreSample shore)
+float3 ShadeIslandFoam(float3 color, float3 position, float2 dx, float2 dy, float3 view,
+    float daylight, IslandShoreSample shore)
 {
     [branch] if (shore.coverage <= 0.0) return color;
     float depth = max(0.0, position.y - shore.bed);
-    ShoreBreaker wave = EvaluateShoreBreaker(SampleIslandShore(float3(rest.x, _IslandShoreLevels.z, rest.y)), rest);
+    ShoreBreaker wave = EvaluateShoreBreaker(shore, position.xz);
+    float footprint = max(length(dx), length(dy));
+    float crestWeight = ShoreWaveResolution(wave.waveNumber * 2.0, footprint);
     float crest = pow(saturate(.5 + .5 * sin(wave.phase + .27)), 3.0);
-    float noise = SAMPLE_TEXTURE2D(_IslandCaustics, sampler_IslandCaustics,
-        position.xz * .38 + float2(_Time.y * .11, -_Time.y * .066)).r;
-    float patches = SAMPLE_TEXTURE2D(_IslandCaustics, sampler_IslandCaustics,
-        position.xz * .095 + float2(-_Time.y * .022, _Time.y * .038)).r;
+    crest = lerp(.3125, crest, crestWeight);
+    float noise = SAMPLE_TEXTURE2D_GRAD(_IslandCaustics, sampler_IslandCaustics,
+        position.xz * .30 + float2(_Time.y * .11, -_Time.y * .066), dx * .30, dy * .30).r;
+    float patches = SAMPLE_TEXTURE2D_GRAD(_IslandCaustics, sampler_IslandCaustics,
+        position.xz * .095 + float2(-_Time.y * .022, _Time.y * .038), dx * .095, dy * .095).r;
     float trailing = smoothstep(.44, .92, crest + noise * .38) * lerp(.32, 1.0, smoothstep(.06, .36, patches));
     float breaker = trailing * wave.breaking
         * smoothstep(-3.1, -.5, shore.distanceToLand);
-    float swash = (1.0 - smoothstep(.03, .30, depth)) * smoothstep(.61, .92, crest + noise * .34);
+    float edge = max(.23, .18 * footprint);
+    float swash = (1.0 - smoothstep(.04, .12 + edge, depth)) * smoothstep(.50, .93, crest + noise * .28);
     float impact = (1.0 - smoothstep(.36, 2.5, shore.distanceToRock))
         * smoothstep(.26, .72, noise + .30 * crest);
     float foam = saturate(max(max(breaker * .66, swash * .72), impact * .84)) * shore.coverage
