@@ -25,6 +25,17 @@ namespace Water
         private bool terrainDirty;
         private static IslandShore active;
 
+        internal bool HasReefAt(Vector2 xz, float elevation)
+        {
+            if (shoreField == null || !shoreField.isReadable || localBounds.z <= 0f || localBounds.w <= 0f)
+                return false;
+            Vector3 local = transform.InverseTransformPoint(new Vector3(xz.x, elevation, xz.y));
+            float u = (local.x - localBounds.x) / localBounds.z;
+            float v = (local.z - localBounds.y) / localBounds.w;
+            if (u < 0f || v < 0f || u >= 1f || v >= 1f) return false;
+            return shoreField.GetPixel((int)(u * shoreField.width), (int)(v * shoreField.height)).g > local.y;
+        }
+
         private void OnEnable()
         {
             active = this;

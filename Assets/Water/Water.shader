@@ -20,6 +20,7 @@ Shader "Water"
         HLSLINCLUDE
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Shore/IslandShore.hlsl"
+        #include "Shore/Interactions/ShoreInteraction.hlsl"
         #include "WaterSurface.hlsl"
 
         struct Varyings
@@ -49,6 +50,7 @@ Shader "Water"
                 position = lerp(rest, displaced, weight);
             }
             ShapeIslandWave(rest, SampleIslandShore(rest), shoreSpacing, position);
+            position.y += SampleShoreWater(position.xz).x * (1.0 - smoothstep(.15, .42, shoreSpacing));
             output.positionWS = position;
             output.restXZ = rest.xz;
             output.skirtXZ = positionOS.xz;
@@ -102,11 +104,29 @@ Shader "Water"
                     sea.normal = SafeNormalize(lerp(sea.normal, shapedNormal, shoaling * .85));
                     sea.reflectionNormal = SafeNormalize(lerp(sea.reflectionNormal, shapedNormal, shoaling * .65));
                 }
+                float interactionFoam = SampleShoreWater(input.positionWS.xz).y;
+                float2 rippleSlope = 0.0;
+                float2 interactionUV = (input.positionWS.xz - _ShoreInteractionBounds.xy) * _ShoreInteractionBounds.zw;
+                bool interacts = _ShoreInteractionBounds.z > 0.0 && all(abs(interactionUV - .5) < .5);
+                [branch] if (interacts)
+                {
+                    rippleSlope = ShoreRippleSlope(input.positionWS.xz, pixelWidth);
+                    float3 rippleNormal = float3(rippleSlope.x, 0.0, rippleSlope.y) * 1.55;
+                    sea.normal = SafeNormalize(sea.normal - rippleNormal);
+                    sea.reflectionNormal = SafeNormalize(sea.reflectionNormal - rippleNormal);
+                }
                 float3 light = _VoxelDaylight > 0.03
                     ? SkyApparentSunDirection(_VoxelSunDirection, GetCameraPositionWS().y)
                     : -_VoxelSunDirection;
-                float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth, shore);
-                color = ShadeIslandFoam(color, input.positionWS, foamDx, foamDy, -eye, _VoxelDaylight, shore);
+                float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth, shore, rippleSlope);
+                float3 shoreFoamColor = ShadeIslandFoam(color, input.positionWS, foamDx, foamDy, -eye, _VoxelDaylight, shore);
+                // Keep the normal-driven ripples readable through the broad
+                // breaker foam around the actor, with a smooth spatial return.
+                float clearWater = interacts ? .72 * (1.0 - smoothstep(2.8, 5.6, length(input.skirtXZ))) : 0.0;
+                float3 glintDirection = SafeNormalize(light - eye * .45);
+                float opticalContrast = clamp(dot(rippleSlope, glintDirection.xz) * 2.8, -.30, .34);
+                color = lerp(shoreFoamColor, color * (1.0 + opticalContrast), clearWater);
+                color = lerp(color, float3(.68, .81, .79) * (.25 + .75 * _VoxelDaylight), interactionFoam);
                 float3 horizon = OceanHorizonSky(eye, input.positionWS.y);
                 color = ApplyOceanHaze(color, horizon, distanceToEye);
 

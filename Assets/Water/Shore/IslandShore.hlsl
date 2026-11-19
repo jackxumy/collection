@@ -234,20 +234,22 @@ float2 SampleTerrainBoundary(IslandShoreSample shore)
     return height * _IslandTerrainLevels.y + _IslandTerrainLevels.x;
 }
 
+float ShoreVisibleLevel(float surface, float2 xz, IslandShoreSample shore, float spill)
+{
+    float seaLevel = _IslandShoreLevels.z;
+    float swashWeight = smoothstep(seaLevel - .25, seaLevel - .03, spill);
+    [branch] if (swashWeight <= 0.0) return surface;
+    ShorePropagation wave = EvaluateShorePropagation(shore, xz);
+    float swashLevel = seaLevel + IslandSwashHeight(shore, wave);
+    return lerp(surface, min(surface, swashLevel), swashWeight);
+}
+
 void ClipIslandWater(float3 positionWS, IslandShoreSample shore)
 {
     if (shore.coverage > 0.0)
     {
         float2 boundary = SampleTerrainBoundary(shore);
-        float seaLevel = _IslandShoreLevels.z;
-        float waterLevel = positionWS.y;
-        float swashWeight = smoothstep(seaLevel - .25, seaLevel - .03, boundary.y);
-        if (swashWeight > 0.0)
-        {
-            ShorePropagation wave = EvaluateShorePropagation(shore, positionWS.xz);
-            float swashLevel = seaLevel + IslandSwashHeight(shore, wave);
-            waterLevel = lerp(waterLevel, min(waterLevel, swashLevel), swashWeight);
-        }
+        float waterLevel = ShoreVisibleLevel(positionWS.y, positionWS.xz, shore, boundary.y);
         // Require a continuous route to the sea at the current surface height.
         // Opaque reef geometry still supplies its own depth.
         clip(waterLevel - max(boundary.x, boundary.y) - .025);
@@ -267,13 +269,14 @@ float IslandCausticPattern(float3 p, float3 light)
 }
 
 float3 IslandWaterBody(float3 openBody, float3 position, float3 view, float3 sun,
-    float3 downwelling, IslandShoreSample shore)
+    float3 downwelling, IslandShoreSample shore, float2 rippleSlope)
 {
     [branch] if (shore.coverage <= 0.0 || view.y <= 0.0) return openBody;
     float depth = max(0.0, position.y - shore.bed);
     float bottomWeight = exp(-depth * (.22 + .16 / max(view.y, .21))) * shore.coverage;
     float3 shelf = lerp(float3(.06, .25, .25), float3(.31, .42, .30), exp(-depth * .52));
-    float caustic = IslandCausticPattern(float3(position.x, shore.bed, position.z), sun);
+    float2 floorXZ = position.xz - rippleSlope * min(depth, 1.2) * .52;
+    float caustic = IslandCausticPattern(float3(floorXZ.x, shore.bed, floorXZ.y), sun);
     shelf += float3(.20, .24, .12) * caustic * exp(-depth * .34) * saturate(sun.y);
     return lerp(openBody, shelf * downwelling, bottomWeight);
 }

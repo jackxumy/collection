@@ -599,7 +599,7 @@ float4 FilteredOceanSky(float3 normal, float3 view, float altitude, float lostVa
 }
 
 float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, float pixelWidth,
-    IslandShoreSample shore)
+    IslandShoreSample shore, float2 rippleSlope)
 {
     float3 normal = sea.normal;
     float lostVariance = sea.lostVariance;
@@ -620,7 +620,7 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, f
     // Upwelling light from the water column: irradiance reflectance times downwelling light.
     float3 downwelling = skyAmbient + sunIrradiance * (saturate(light.y) * INV_PI);
     float3 body = _ScatterColor.rgb * downwelling;
-    body = IslandWaterBody(body, positionWS, view, light, downwelling, shore);
+    body = IslandWaterBody(body, positionWS, view, light, downwelling, shore, rippleSlope);
 
     // Sunlight transmitted through thin wave crests when looking toward the sun.
     float crest = saturate(sea.height / max(_WaveHeightScale, 1e-3) * 0.5 + 0.5);

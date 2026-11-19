@@ -1,0 +1,171 @@
+#pragma kernel Clear
+#pragma kernel Scroll
+#pragma kernel UpdateBeach
+#pragma kernel StepWater
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+float4 _ShoreTime;
+#define _Time _ShoreTime
+#include "../../IslandShore.hlsl"
+#undef _Time
+
+Texture2D<float4> _Previous;
+Texture2D<float4> _WaterState;
+Texture2D<float4> _BeachState;
+Texture2D<float4> _Incoming;
+RWTexture2D<float4> _Result;
+RWTexture2D<float4> _IncomingResult;
+float4 _InteractionArea;
+float _DeltaSeconds;
+int _FieldSize;
+int _StepCount;
+float4 _Steps[8];   // position XZ and forward XZ
+int _InjectSteps;
+float4 _ScrollOffset;
+
+float2 CellPosition(int2 cell)
+{
+    return _InteractionArea.xy + (_InteractionArea.zw / _FieldSize) * (cell + .5);
+}
+
+[numthreads(8, 8, 1)]
+void Clear(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint)_FieldSize)) return;
+    _Result[id.xy] = 0;
+}
+
+[numthreads(8, 8, 1)]
+void Scroll(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint)_FieldSize)) return;
+    int2 source = int2(id.xy) + int2(_ScrollOffset.xy);
+    if (any(source < 0) || any(source >= _FieldSize)) _Result[id.xy] = 0;
+    else _Result[id.xy] = _Previous[source];
+}
+
+[numthreads(8, 8, 1)]
+void UpdateBeach(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint)_FieldSize)) return;
+    float2 xz = CellPosition(id.xy);
+    float sea = _IslandShoreLevels.z;
+    IslandShoreSample shore = SampleIslandShore(float3(xz.x, sea, xz.y));
+    if (shore.coverage <= 0.0)
+    {
+        _Result[id.xy] = 0;
+        _IncomingResult[id.xy] = 0;
+        return;
+    }
+
+    float2 terrain = SampleTerrainBoundary(shore);
+    float eta = IslandWaveHeight(shore, xz, 0.0);
+    float wave = sea + eta;
+    float depth = ShoreVisibleLevel(wave, xz, shore, terrain.y) - max(terrain.x, terrain.y) - .025;
+    float bare = clamp(depth, 0.0, 2.5);
+    // The baked reef crest raises the local bottom. Surfacing geometry
+    // closes the cell; submerged geometry reduces its face conductance.
+    float effective = min(bare, max(0.0, wave - shore.rock - .025));
+    float submerged = smoothstep(-.012, .055, depth);
+    float2 history = _Previous[id.xy].rg;
+    float wetness = max(history.r * exp(-.13 * _DeltaSeconds), submerged);
+    float print = history.g * exp(-(.055 + submerged * 4.8) * _DeltaSeconds);
+    [loop] for (int i = 0; i < _StepCount; i++)
+    {
+        float4 step = _Steps[i];
+        float2 offset = xz - step.xy;
+        if (dot(offset, offset) > .05) continue;
+        float2 forward = step.zw;
+        float2 local = float2(dot(offset, float2(forward.y, -forward.x)), dot(offset, forward));
+        float heel = length((local + float2(0, .060)) / float2(.061, .074));
+        float toe = length((local - float2(0, .052)) / float2(.081, .096));
+        float stamp = 1.0 - smoothstep(.57, 1.02, min(heel, toe));
+        print = max(print, stamp * (1.0 - submerged));
+    }
+
+    _Result[id.xy] = float4(wetness, print, effective, bare);
+    ShorePropagation incident = EvaluateShorePropagation(shore, xz);
+    // Couple the long-wave component within the linear disturbance budget.
+    float incidentHeight = .10 * tanh(eta / .14);
+    float2 incomingFlux = incident.direction * (incidentHeight * sqrt(9.81 * bare));
+    _IncomingResult[id.xy] = float4(incidentHeight, incomingFlux, 0.0);
+}
+
+// Linearized shallow water on a staggered grid: h_t = -div(q),
+// q_t = -g*H*grad(h). Normal flux vanishes across dry faces.
+float FaceFlux(int2 from, int2 to, float oldFlux, float2 eta, int axis, float dtOverDx)
+{
+    float2 depthA = _BeachState[from].ba;
+    float2 depthB = _BeachState[to].ba;
+    float faceDepth = min(depthA.x, depthB.x);
+    float bareDepth = min(depthA.y, depthB.y);
+    if (bareDepth < .018) return 0.0;
+    float forcing = 0.0;
+    [branch] if (bareDepth - faceDepth > .025)
+    {
+        float4 incomingA = _Incoming[from];
+        float4 incomingB = _Incoming[to];
+        // Solve the scattered wave on top of the rendered incident wave.
+        // At a solid face their normal flows cancel; at a shoal the depth
+        // contrast drives the correction to incident pressure.
+        if (faceDepth < .018) return -.5 * (incomingA[axis] + incomingB[axis]);
+        forcing = (faceDepth - bareDepth) * (incomingB.r - incomingA.r);
+    }
+    if (faceDepth < .018) return 0.0;
+    float drag = 1.1 + .08 / faceDepth;
+    return (oldFlux - 9.81 * dtOverDx * (faceDepth * (eta.y - eta.x) + forcing)) /
+        (1.0 + drag * _DeltaSeconds);
+}
+
+float FootImpulse(float2 xz)
+{
+    float perturbation = 0.0;
+    [loop] for (int i = 0; i < _StepCount; i++)
+    {
+        float2 offset = xz - _Steps[i].xy;
+        float r2 = dot(offset, offset);
+        if (r2 > .42) continue;
+        int2 source = clamp(int2((_Steps[i].xy - _InteractionArea.xy) *
+            (_FieldSize / _InteractionArea.zw)), 0, _FieldSize - 1);
+        float wet = smoothstep(.035, .15, _BeachState[source].b);
+        // A compact depression and displaced rim exchange volume at contact.
+        perturbation += .13 * wet * (.25 * exp(-9.45 * r2) - exp(-37.8 * r2));
+    }
+    return perturbation;
+}
+
+[numthreads(8, 8, 1)]
+void StepWater(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint)_FieldSize)) return;
+    int2 p = id.xy;
+    int edge = min(min(p.x, p.y), min(_FieldSize - 1 - p.x, _FieldSize - 1 - p.y));
+    float d = _BeachState[p].b;
+    if (edge == 0 || d < .018)
+    {
+        _Result[p] = 0;
+        return;
+    }
+
+    int2 left = p - int2(1, 0);
+    int2 down = p - int2(0, 1);
+    int2 right = p + int2(1, 0);
+    int2 up = p + int2(0, 1);
+    float4 state = _WaterState[p];
+    float4 west = _WaterState[left];
+    float4 south = _WaterState[down];
+    float dtOverDx = _DeltaSeconds * _FieldSize / _InteractionArea.z;
+    float qEast = FaceFlux(p, right, state.g, float2(state.r, _WaterState[right].r), 1, dtOverDx);
+    float qNorth = FaceFlux(p, up, state.b, float2(state.r, _WaterState[up].r), 2, dtOverDx);
+    float qWest = FaceFlux(left, p, west.g, float2(west.r, state.r), 1, dtOverDx);
+    float qSouth = FaceFlux(down, p, south.b, float2(south.r, state.r), 2, dtOverDx);
+    float eta = state.r - dtOverDx * (qEast - qWest + qNorth - qSouth);
+    if (_InjectSteps != 0) eta += FootImpulse(CellPosition(p));
+
+    float sponge = 1.0 - smoothstep(1.0, 32.0, edge);
+    float absorb = exp(-9.0 * sponge * sponge * _DeltaSeconds);
+    eta = clamp(eta, -min(.12, d * .8), .12);
+    // Foam is only a brief accent on the sharpest positive crests.
+    float crest = smoothstep(.052, .098, eta) * .10;
+    _Result[p] = float4(eta * absorb, qEast * absorb, qNorth * absorb, crest);
+}

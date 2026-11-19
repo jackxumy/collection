@@ -17,6 +17,8 @@ namespace Water
         private const float SwellSteepness = 0.28f;
         private const int SkirtRings = 32;
         private const float CenterSpacing = 0.32f;
+        private const float DetailRadius = 4.2f;
+        private const float DetailGridFraction = .24f;
 
         [Serializable]
         public struct SeaState
@@ -73,6 +75,8 @@ namespace Water
         private float meshHalfSize;
         private float meshHorizon;
         private int builtSegments;
+        private bool builtDetail;
+        private Transform detailTarget;
         private bool dirty;
         private Vector3 gridOrigin;
         private OceanFFT fft;
@@ -83,6 +87,13 @@ namespace Water
         public float SwellShare => swellShare;
         internal bool HasVisibleSurface => isActiveAndEnabled && mesh != null && meshRenderer.enabled;
         public WindSeaSettings CopyWindSeaSettings() => windSea.Copy();
+
+        internal void SetDetailTarget(Transform target)
+        {
+            if (detailTarget == target) return;
+            detailTarget = target;
+            dirty = true;
+        }
 
         public void SetDebugSimulation(SeaState state, float gain, float share, WindSeaSettings wind)
         {
@@ -196,12 +207,14 @@ namespace Water
 
         private void LateUpdate()
         {
-            if (followCamera == null || mesh == null || !Application.IsPlaying(gameObject))
+            Transform target = detailTarget != null ? detailTarget : followCamera;
+            if (target == null || mesh == null || !Application.IsPlaying(gameObject))
                 return;
 
             // Snap the camera-centered grid by its finest step. The wave phase stays in world space.
-            float spacing = 2f * meshHalfSize / builtSegments * CenterSpacing;
-            Vector3 displacement = followCamera.position - gridOrigin;
+            float spacing = 2f / builtSegments * (builtDetail
+                ? DetailRadius / DetailGridFraction : meshHalfSize * CenterSpacing);
+            Vector3 displacement = target.position - gridOrigin;
             Vector3 center = gridOrigin;
             center.x += Mathf.Round(displacement.x / spacing) * spacing;
             center.z += Mathf.Round(displacement.z / spacing) * spacing;
@@ -382,8 +395,11 @@ namespace Water
 
         private void UpdateMesh(float halfSize, float horizon, float verticalMargin)
         {
+            bool detail = detailTarget != null;
             int segments = Mathf.Clamp(meshSegments, 32, 512);
-            if (mesh == null || builtSegments != segments || meshHalfSize != halfSize || meshHorizon != horizon)
+            if (detail) segments = Mathf.Max(segments, 352);
+            if (mesh == null || builtSegments != segments || meshHalfSize != halfSize || meshHorizon != horizon ||
+                builtDetail != detail)
             {
                 ReleaseMesh();
                 int stride = segments + 1;
@@ -396,7 +412,7 @@ namespace Water
                 for (int i = 0; i < stride; i++)
                 {
                     float t = 2f * i / segments - 1f;
-                    axis[i] = halfSize * t * Mathf.Lerp(CenterSpacing, 1f, t * t);
+                    axis[i] = detail ? DetailCoordinate(t, halfSize) : halfSize * t * Mathf.Lerp(CenterSpacing, 1f, t * t);
                 }
                 for (int z = 0; z <= segments; z++)
                 for (int x = 0; x <= segments; x++)
@@ -472,12 +488,27 @@ namespace Water
                 meshHalfSize = halfSize;
                 meshHorizon = horizon;
                 builtSegments = segments;
+                builtDetail = detail;
             }
 
             // Wave orbits can move vertices out of the undeformed grid bounds.
             float horizontalExtent = Mathf.Max(halfSize + verticalMargin * 1.25f + 1f, horizon);
             mesh.bounds = new Bounds(Vector3.zero,
                 new Vector3(2f * horizontalExtent, 2f * (verticalMargin + 1f), 2f * horizontalExtent));
+        }
+
+        private static float DetailCoordinate(float t, float halfSize)
+        {
+            float radius = Mathf.Abs(t);
+            if (radius <= DetailGridFraction)
+                return t * (DetailRadius / DetailGridFraction);
+
+            // Match spacing at the join, then widen the same connected grid
+            // toward the sea. The horizon skirt still shares its outer edge.
+            float outer = (radius - DetailGridFraction) / (1f - DetailGridFraction);
+            float span = halfSize - DetailRadius;
+            float slope = DetailRadius / DetailGridFraction * (1f - DetailGridFraction) / span;
+            return Mathf.Sign(t) * (DetailRadius + span * Mathf.Lerp(outer * outer * outer, outer, slope));
         }
 
         private void ReleaseMesh()

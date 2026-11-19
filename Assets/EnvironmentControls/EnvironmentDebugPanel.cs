@@ -23,6 +23,7 @@ namespace Water
         private Water.SurfaceSettings surface, initialSurface;
         private SkyEnvironment.DebugSettings environment, initialEnvironment;
         private bool waterBound, skyBound;
+        private ShoreInteractionDemo cameraDemo;
         private GUIStyle panelStyle, titleStyle, labelStyle, mutedStyle, buttonStyle, selectedStyle, sectionStyle;
         private Texture2D panelTexture, buttonTexture, selectedTexture;
         private Font font;
@@ -84,6 +85,8 @@ namespace Water
             activePanel = this;
             BindTargets();
         }
+
+        private void Start() => cameraDemo = FindFirstObjectByType<ShoreInteractionDemo>();
 
         private void BindTargets()
         {
@@ -172,6 +175,12 @@ namespace Water
                 if (GUILayout.Button("收起 ‹", buttonStyle, GUILayout.Width(76))) ToggleExpanded();
                 GUILayout.EndHorizontal();
                 GUILayout.Label("实时预览 · F1 折叠 / 展开", mutedStyle);
+                if (cameraDemo != null)
+                {
+                    string cameraAction = cameraDemo.IsFollowingCharacter ? "切换到自由相机" : "切换到人物第三人称";
+                    if (GUILayout.Button(cameraAction + " · F2", buttonStyle))
+                        cameraDemo.ToggleCameraMode();
+                }
                 GUILayout.Space(10);
                 GUILayout.BeginHorizontal();
                 for (int i = 0; i < Tabs.Length; i++)
@@ -199,7 +208,10 @@ namespace Water
                 GUILayout.EndScrollView();
                 GUILayout.Space(8);
                 if (GUILayout.Button("恢复当前页初始值", buttonStyle)) ResetCurrentTab();
-                GUILayout.Label("仅在运行期间调试，不写入材质或场景资源。\n右键拖动视角 · WASD 移动 · Q/E 升降", mutedStyle);
+                string cameraHelp = cameraDemo != null && cameraDemo.IsFollowingCharacter
+                    ? (cameraDemo.HasAutomaticRoute ? "WASD 移动 · 右键转向 · F3 自动路线" : "WASD 移动 · 右键转向")
+                    : "右键拖动视角 · WASD 移动 · Q/E 升降";
+                GUILayout.Label("仅在运行期间调试，不写入材质或场景资源。\n" + cameraHelp, mutedStyle);
                 GUILayout.EndArea();
             }
             finally
