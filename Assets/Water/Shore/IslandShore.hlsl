@@ -27,20 +27,24 @@ struct IslandShoreSample
 IslandShoreSample SampleIslandShore(float3 positionWS)
 {
     IslandShoreSample shore = (IslandShoreSample)0;
-    [branch] if (_IslandShoreBounds.z <= 0.0) return shore;
-    float2 local = mul(_WorldToIslandShore, float4(positionWS, 1.0)).xz;
-    float2 uv = (local - _IslandShoreBounds.xy) / _IslandShoreBounds.zw;
-    [branch] if (any(uv <= 0.0) || any(uv >= 1.0)) return shore;
-    float4 heights = SAMPLE_TEXTURE2D_LOD(_IslandShoreField, sampler_IslandShoreField, uv, 0);
-    shore.bed = heights.x * _IslandShoreLevels.y + _IslandShoreLevels.x;
-    // Retain the reef height for underwater caustic detection.
-    int2 cell = int2(uv * _IslandShoreLevels.w);
-    shore.rock = LOAD_TEXTURE2D(_IslandShoreField, cell).y * _IslandShoreLevels.y + _IslandShoreLevels.x;
-    shore.distanceToLand = heights.z;
-    shore.distanceToRock = heights.w;
-    float2 border = min(uv, 1.0 - uv) * _IslandShoreBounds.zw;
-    shore.coverage = smoothstep(0.0, 6.0, min(border.x, border.y));
-    shore.uv = uv;
+    [branch] if (all(_IslandShoreBounds.zw > 0.0))
+    {
+        float2 local = mul(_WorldToIslandShore, float4(positionWS, 1.0)).xz;
+        float2 uv = (local - _IslandShoreBounds.xy) / _IslandShoreBounds.zw;
+        [branch] if (all(uv > 0.0) && all(uv < 1.0))
+        {
+            float4 heights = SAMPLE_TEXTURE2D_LOD(_IslandShoreField, sampler_IslandShoreField, uv, 0);
+            shore.bed = heights.x * _IslandShoreLevels.y + _IslandShoreLevels.x;
+            // Retain the reef height for underwater caustic detection.
+            int2 cell = int2(uv * _IslandShoreLevels.w);
+            shore.rock = LOAD_TEXTURE2D(_IslandShoreField, cell).y * _IslandShoreLevels.y + _IslandShoreLevels.x;
+            shore.distanceToLand = heights.z;
+            shore.distanceToRock = heights.w;
+            float2 border = min(uv, 1.0 - uv) * _IslandShoreBounds.zw;
+            shore.coverage = smoothstep(0.0, 6.0, min(border.x, border.y));
+            shore.uv = uv;
+        }
+    }
     return shore;
 }
 
@@ -238,10 +242,14 @@ float ShoreVisibleLevel(float surface, float2 xz, IslandShoreSample shore, float
 {
     float seaLevel = _IslandShoreLevels.z;
     float swashWeight = smoothstep(seaLevel - .25, seaLevel - .03, spill);
-    [branch] if (swashWeight <= 0.0) return surface;
-    ShorePropagation wave = EvaluateShorePropagation(shore, xz);
-    float swashLevel = seaLevel + IslandSwashHeight(shore, wave);
-    return lerp(surface, min(surface, swashLevel), swashWeight);
+    float visibleLevel = surface;
+    [branch] if (swashWeight > 0.0)
+    {
+        ShorePropagation wave = EvaluateShorePropagation(shore, xz);
+        float swashLevel = seaLevel + IslandSwashHeight(shore, wave);
+        visibleLevel = lerp(surface, min(surface, swashLevel), swashWeight);
+    }
+    return visibleLevel;
 }
 
 void ClipIslandWater(float3 positionWS, IslandShoreSample shore)

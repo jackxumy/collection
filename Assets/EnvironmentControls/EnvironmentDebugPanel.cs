@@ -177,9 +177,14 @@ namespace Water
                 GUILayout.Label("实时预览 · F1 折叠 / 展开", mutedStyle);
                 if (cameraDemo != null)
                 {
-                    string cameraAction = cameraDemo.IsFollowingCharacter ? "切换到自由相机" : "切换到人物第三人称";
+                    string cameraAction = cameraDemo.IsFollowingCharacter ? "切换到自由相机" : "进入岸边交互";
                     if (GUILayout.Button(cameraAction + " · F2", buttonStyle))
                         cameraDemo.ToggleCameraMode();
+                    if (cameraDemo.IsFollowingCharacter)
+                    {
+                        string bodyAction = cameraDemo.IsControllingBall ? "切换到人物" : "切换到滚动球";
+                        if (GUILayout.Button(bodyAction + " · F4", buttonStyle)) cameraDemo.ToggleBody();
+                    }
                 }
                 GUILayout.Space(10);
                 GUILayout.BeginHorizontal();
@@ -208,9 +213,14 @@ namespace Water
                 GUILayout.EndScrollView();
                 GUILayout.Space(8);
                 if (GUILayout.Button("恢复当前页初始值", buttonStyle)) ResetCurrentTab();
-                string cameraHelp = cameraDemo != null && cameraDemo.IsFollowingCharacter
-                    ? (cameraDemo.HasAutomaticRoute ? "WASD 移动 · 右键转向 · F3 自动路线" : "WASD 移动 · 右键转向")
-                    : "右键拖动视角 · WASD 移动 · Q/E 升降";
+                string cameraHelp = "右键拖动视角 · WASD 移动 · Q/E 升降";
+                if (cameraDemo != null && cameraDemo.IsFollowingCharacter)
+                {
+                    cameraHelp = cameraDemo.IsControllingBall
+                        ? "WASD 滚动 · 空格跳跃 · 右键旋转镜头"
+                        : "WASD 移动 · Shift 跑步 · 空格跳跃 · 右键旋转镜头";
+                    if (cameraDemo.HasAutomaticRoute) cameraHelp += " · F3 自动路线";
+                }
                 GUILayout.Label("仅在运行期间调试，不写入材质或场景资源。\n" + cameraHelp, mutedStyle);
                 GUILayout.EndArea();
             }
@@ -259,6 +269,11 @@ namespace Water
 
         private void DrawWater()
         {
+            bool controlsEnabled = GUI.enabled;
+            GUI.enabled = controlsEnabled && water.CanShowWireframe;
+            if (GUILayout.Button(water.IsWireframe ? "切换到真实感海面" : "切换到三角网格线框", buttonStyle))
+                water.ToggleWireframe();
+            GUI.enabled = controlsEnabled;
             GUI.changed = false;
             Foldout("涌浪", ref swellOpen);
             if (swellOpen)

@@ -9,8 +9,12 @@ namespace Water
     [DefaultExecutionOrder(120)]
     public sealed class ShoreInteractionDemo : MonoBehaviour
     {
-        private const float WalkSpeed = 1.12f;
+        private const float WalkSpeed = 2.65f;
+        private const float RunSpeed = 6.25f;
+        private const float BallSpeed = 7.5f;
+        private const float JumpBuffer = .14f;
         private const float LegTravel = 4.25f;
+        private const float BallRadius = .43f;
         private Camera view;
         private OceanFlyCamera flyCamera;
         private Terrain terrain;
@@ -20,17 +24,37 @@ namespace Water
         private Material beachMaterial;
         private Material mannequinMaterial;
         private GameObject actor;
+        private CharacterController character;
+        private ShoreCollision collision;
+        private TerrainCollider groundCollider;
+        private Rigidbody ball;
+        private Material ballMaterial;
+        private Texture2D ballTexture;
+        private PhysicMaterial ballTraction;
+        private bool controlsBall;
+        private Vector3 ballTravelStart;
+        private float ballTravel;
+        private float ballJumpUntil = -1f;
+        private float ballNextJump;
+        private float verticalSpeed;
+        private Vector3 characterVelocity;
+        private float characterTravelSpeed;
+        private float characterJumpUntil = -1f;
         private Transform detailFocus;
         private Bounds[] reefs;
         private Matrix4x4 reefTransform;
         private float reefSeaLevel;
         private Transform[] feet;
-        private readonly float[] contactPhase = new float[2];
+        private readonly float[] walkContacts = new float[2];
+        private readonly float[] runContacts = new float[2];
         private PlayableGraph animationGraph;
         private AnimationClipPlayable walk;
         private AnimationClipPlayable idle;
+        private AnimationClipPlayable run;
         private AnimationMixerPlayable mixer;
         private float walkLength;
+        private float runLength;
+        private float runWeight;
         private float cycle;
         private float movingWeight;
         private Vector2 routeCenter;
@@ -42,12 +66,17 @@ namespace Water
         private bool autoWalk;
         private bool hasRoute;
         private float cameraOrbit;
+        private float targetCameraOrbit;
+        private Vector3 cameraFocus;
+        private float cameraDistance;
         private bool flyWasEnabled;
         private Vector3 savedCameraPosition;
         private Quaternion savedCameraRotation;
 
         internal bool IsFollowingCharacter => field != null;
-        internal bool HasAutomaticRoute => hasRoute;
+        internal bool HasAutomaticRoute => hasRoute && !controlsBall;
+        internal bool IsControllingBall => controlsBall;
+        private Transform ControlledBody => controlsBall ? ball.transform : actor.transform;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Install()
@@ -64,49 +93,195 @@ namespace Water
                 UpdateReefPreview();
                 return;
             }
-            if (hasRoute && Input.GetKeyDown(KeyCode.F3)) autoWalk = !autoWalk;
+            if (Input.GetKeyDown(KeyCode.F4)) ToggleBody();
+            if (HasAutomaticRoute && Input.GetKeyDown(KeyCode.F3)) autoWalk = !autoWalk;
             if (Input.GetMouseButton(1) && !EnvironmentDebugPanel.CapturesPointer)
-                cameraOrbit += Input.GetAxisRaw("Mouse X") * 3f;
+                targetCameraOrbit += Input.GetAxisRaw("Mouse X") * 3f;
+            bool wantsJump = Input.GetKeyDown(KeyCode.Space);
+            if (controlsBall)
+            {
+                if (wantsJump) ballJumpUntil = Time.time + JumpBuffer;
+                return;
+            }
 
             Vector2 position = new Vector2(actor.transform.position.x, actor.transform.position.z);
             Vector2 desired = autoWalk ? AutomaticMotion(position) : ManualMotion();
-            bool moving = MoveCharacter(desired, Time.deltaTime);
-            if (!moving && autoWalk && desired.sqrMagnitude > .001f) autoWalk = false;
-            UpdateDetailFocus();
+            bool wantsRun = !autoWalk && (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift));
+            bool wasRunning = runWeight >= .5f;
+            runWeight = Mathf.MoveTowards(runWeight, wantsRun ? 1f : 0f, Time.deltaTime * 8f);
+            bool moving = MoveCharacter(desired, Time.deltaTime, wantsJump);
+            if (character.isGrounded && autoWalk && characterVelocity.sqrMagnitude > .8f && characterTravelSpeed < .09f)
+                autoWalk = false;
 
-            movingWeight = Mathf.MoveTowards(movingWeight, moving ? 1f : 0f, Time.deltaTime * 7f);
+            movingWeight = Mathf.MoveTowards(movingWeight, moving ? 1f : 0f, Time.deltaTime * 10f);
             float previousCycle = cycle;
-            cycle += Time.deltaTime * movingWeight / walkLength;
+            float cadence = Mathf.Clamp(characterTravelSpeed / Mathf.Lerp(1.85f, 4.5f, runWeight), .25f, 1.5f);
+            cycle += Time.deltaTime * movingWeight * cadence * Mathf.Lerp(1f / walkLength, 1f / runLength, runWeight);
             walk.SetTime(Mathf.Repeat(cycle, 1f) * walkLength);
+            run.SetTime(Mathf.Repeat(cycle, 1f) * runLength);
             idle.SetTime(Time.timeSinceLevelLoad % idle.GetAnimationClip().length);
             mixer.SetInputWeight(0, 1f - movingWeight);
-            mixer.SetInputWeight(1, movingWeight);
+            mixer.SetInputWeight(1, movingWeight * (1f - runWeight));
+            mixer.SetInputWeight(2, movingWeight * runWeight);
             animationGraph.Evaluate();
-            if (moving && movingWeight > .45f)
+            bool isRunning = runWeight >= .5f;
+            float[] contactPhase = isRunning ? runContacts : walkContacts;
+            if (moving && character.isGrounded && movingWeight > .45f && isRunning == wasRunning)
             {
                 for (int i = 0; i < feet.Length; i++)
                 {
                     if (Mathf.FloorToInt(cycle - contactPhase[i]) == Mathf.FloorToInt(previousCycle - contactPhase[i]))
                         continue;
                     Vector3 sole = feet[i].position + actor.transform.forward * .055f;
-                    sole.y = GroundHeight(new Vector2(sole.x, sole.z));
-                    field.Stamp(sole, actor.transform.forward);
+                    sole.y = actor.transform.position.y;
+                    StampGroundContact(sole, actor.transform.forward, 1f, isRunning ? .13f : .092f);
                 }
             }
         }
 
-        private bool MoveCharacter(Vector2 desired, float delta)
+        private bool MoveCharacter(Vector2 desired, float delta, bool wantsJump)
         {
-            if (desired.sqrMagnitude <= .001f) return false;
             Vector3 position = actor.transform.position;
-            Vector2 next = new Vector2(position.x, position.z) + desired * (delta * WalkSpeed);
-            float ground = GroundHeight(next);
-            if (!CanWalk(next, ground, ocean.transform.position.y) || Mathf.Abs(ground - position.y) >= .22f)
-                return false;
-            actor.transform.SetPositionAndRotation(new Vector3(next.x, ground + .015f, next.y),
-                Quaternion.RotateTowards(actor.transform.rotation,
-                    Quaternion.LookRotation(new Vector3(desired.x, 0f, desired.y)), delta * 460f));
-            return true;
+            Vector3 direction = new Vector3(desired.x, 0f, desired.y);
+            bool grounded = character.isGrounded;
+            if (wantsJump) characterJumpUntil = Time.time + JumpBuffer;
+            bool jumping = grounded && Time.time <= characterJumpUntil;
+            if (jumping) characterJumpUntil = -1f;
+            if (grounded) verticalSpeed = jumping ? 5.4f : -1.6f;
+            verticalSpeed += Physics.gravity.y * 1.65f * delta;
+            character.stepOffset = grounded && !jumping ? .30f : 0f;
+            float sea = ocean.transform.position.y;
+            float wading = Mathf.InverseLerp(.10f, 1.15f, sea - position.y);
+            float speed = (autoWalk ? 1.85f : Mathf.Lerp(WalkSpeed, RunSpeed, runWeight)) *
+                Mathf.Lerp(1f, .78f, wading);
+            float acceleration = grounded ? (direction.sqrMagnitude > .001f ? 27f : 36f) : 13f;
+            characterVelocity = Vector3.MoveTowards(characterVelocity, direction * speed, acceleration * delta);
+            CollisionFlags hit = character.Move((characterVelocity + Vector3.up * verticalSpeed) * delta);
+            if ((hit & CollisionFlags.Above) != 0) verticalSpeed = Mathf.Min(0f, verticalSpeed);
+            if ((hit & CollisionFlags.Below) != 0)
+            {
+                if (!grounded && verticalSpeed < -2f)
+                    StampGroundContact(actor.transform.position, actor.transform.forward, .9f, .17f);
+                verticalSpeed = -1.6f;
+            }
+            if (direction.sqrMagnitude > .001f)
+                actor.transform.rotation = Quaternion.RotateTowards(actor.transform.rotation,
+                    Quaternion.LookRotation(direction), delta * 840f);
+
+            Vector3 current = actor.transform.position;
+            if (position.y > sea && current.y <= sea && !grounded && verticalSpeed < -2f)
+                field.Stamp(current, actor.transform.forward, 0f, .17f);
+            Vector3 displacement = current - position;
+            displacement.y = 0f;
+            characterTravelSpeed = displacement.magnitude / Mathf.Max(.0001f, delta);
+            return characterTravelSpeed > .17f;
+        }
+
+        private void StampGroundContact(Vector3 contact, Vector3 forward, float sand, float water, float radius = 0f)
+        {
+            var ray = new Ray(contact + Vector3.up * .18f, Vector3.down);
+            if (groundCollider.Raycast(ray, out RaycastHit hit, .34f)) contact.y = hit.point.y;
+            else sand = 0f;
+            field.Stamp(contact, forward, sand, water, radius);
+        }
+
+        internal void ToggleBody()
+        {
+            if (field == null) return;
+            autoWalk = false;
+            controlsBall = !controlsBall;
+            if (controlsBall && ball == null) CreateBall();
+            actor.SetActive(!controlsBall);
+            ball.gameObject.SetActive(controlsBall);
+            characterVelocity = Vector3.zero;
+            characterTravelSpeed = 0f;
+            characterJumpUntil = ballJumpUntil = -1f;
+            ballTravelStart = ball.position;
+            ballTravel = 0f;
+            detailFocus.position = ControlledBody.position;
+            ResetCameraFollow();
+        }
+
+        private void CreateBall()
+        {
+            var sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            sphere.name = "Shore rolling ball";
+            sphere.transform.SetPositionAndRotation(actor.transform.position + Vector3.up * (BallRadius + .04f),
+                actor.transform.rotation);
+            sphere.transform.localScale = Vector3.one * (BallRadius * 2f);
+            ballMaterial = new Material(mannequinMaterial);
+            ballMaterial.DisableKeyword("_EMISSION");
+            ballTexture = new Texture2D(32, 16, TextureFormat.RGBA32, false);
+            var colors = new Color32[32 * 16];
+            for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 32; x++)
+                colors[y * 32 + x] = y >= 6 && y <= 9 || x % 16 < 3
+                    ? new Color32(236, 184, 74, 255) : new Color32(41, 91, 121, 255);
+            ballTexture.SetPixels32(colors);
+            ballTexture.Apply(false, true);
+            ballMaterial.SetColor("_BaseColor", Color.white);
+            ballMaterial.SetTexture("_BaseMap", ballTexture);
+            sphere.GetComponent<Renderer>().sharedMaterial = ballMaterial;
+            ballTraction = new PhysicMaterial("Rolling ball traction")
+            {
+                staticFriction = .9f, dynamicFriction = .8f, frictionCombine = PhysicMaterialCombine.Maximum
+            };
+            sphere.GetComponent<SphereCollider>().sharedMaterial = ballTraction;
+            ball = sphere.AddComponent<Rigidbody>();
+            ball.interpolation = RigidbodyInterpolation.Interpolate;
+            ball.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+            ball.maxAngularVelocity = 24f;
+        }
+
+        private void FixedUpdate()
+        {
+            if (field == null || !controlsBall) return;
+            RollBall(ManualMotion());
+        }
+
+        private void RollBall(Vector2 desired)
+        {
+            Vector3 direction = new Vector3(desired.x, 0f, desired.y);
+            Vector3 position = ball.position;
+            Vector3 bottom = position - Vector3.up * BallRadius;
+            float sea = ocean.transform.position.y;
+            float submerged = Mathf.InverseLerp(0f, BallRadius * 2f, sea - bottom.y);
+            bool grounded = Physics.SphereCast(position, BallRadius - .07f, Vector3.down, out RaycastHit support,
+                .15f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore) &&
+                support.rigidbody != ball && support.normal.y > .48f;
+            if (grounded && Time.time <= ballJumpUntil && Time.time >= ballNextJump)
+            {
+                ballJumpUntil = -1f;
+                ballNextJump = Time.time + .15f;
+                ball.AddForce(Vector3.up * Mathf.Max(1f, Mathf.Lerp(6.7f, 5.6f, submerged) - ball.velocity.y),
+                    ForceMode.VelocityChange);
+                grounded = false;
+            }
+            Vector3 planarVelocity = Vector3.ProjectOnPlane(ball.velocity, Vector3.up);
+            Vector3 targetVelocity = direction * Mathf.Lerp(BallSpeed, 4.6f, submerged);
+            float traction = grounded ? 1f : .2f;
+            if (grounded || direction.sqrMagnitude > .001f)
+            {
+                Vector3 drive = Vector3.ClampMagnitude((targetVelocity - planarVelocity) * 10f, 31f) * traction;
+                ball.AddForce(grounded ? Vector3.ProjectOnPlane(drive, support.normal) : drive, ForceMode.Acceleration);
+            }
+            ball.drag = Mathf.Lerp(.12f, 1.1f, submerged);
+            ball.angularDrag = Mathf.Lerp(.18f, .8f, submerged);
+            if (submerged > 0f)
+                ball.AddForce(-Physics.gravity * (.75f * submerged), ForceMode.Acceleration);
+
+            Vector3 travel = position - ballTravelStart;
+            bool entersWater = ballTravelStart.y - BallRadius > sea && bottom.y <= sea;
+            ballTravelStart = position;
+            travel.y = 0f;
+            ballTravel += travel.magnitude;
+            if (entersWater || ballTravel >= .13f)
+            {
+                ballTravel = 0f;
+                Vector3 forward = travel.sqrMagnitude > .00001f ? travel.normalized : Vector3.forward;
+                float wake = Mathf.Lerp(.04f, .095f, Mathf.InverseLerp(.2f, BallSpeed, ball.velocity.magnitude));
+                StampGroundContact(bottom, forward, .56f, entersWater ? .15f : wake, BallRadius);
+            }
         }
 
         internal void ToggleCameraMode()
@@ -126,15 +301,37 @@ namespace Water
                 }
                 return;
             }
+            UpdateDetailFocus();
             field.Follow(new Vector2(detailFocus.position.x, detailFocus.position.z));
+            Vector3 body = ControlledBody.position;
+            field.SetBody(controlsBall ? body - Vector3.up * BallRadius : body, controlsBall ? BallRadius : .32f);
             field.Advance(Time.timeSinceLevelLoad, Time.deltaTime);
             Vector3 side = new Vector3(-offshore.y, 0f, offshore.x);
             Vector3 seaward = new Vector3(offshore.x, 0f, offshore.y);
-            Vector3 focus = actor.transform.position + Vector3.up * .72f + seaward * .60f;
+            Vector3 targetFocus = body + Vector3.up * (controlsBall ? .25f : .88f);
+            cameraFocus = Vector3.Lerp(cameraFocus, targetFocus, 1f - Mathf.Exp(-22f * Time.deltaTime));
+            cameraOrbit = Mathf.LerpAngle(cameraOrbit, targetCameraOrbit, 1f - Mathf.Exp(-28f * Time.deltaTime));
+            Vector3 focus = cameraFocus;
             Vector3 offset = Quaternion.Euler(0f, cameraOrbit, 0f) * (side * 4.15f + seaward * 1.55f);
             Vector3 eye = focus + offset + Vector3.up * 2.45f;
             eye.y = Mathf.Max(eye.y, GroundHeight(new Vector2(eye.x, eye.z)) + .45f);
+            Vector3 cameraRay = eye - focus;
+            float targetDistance = cameraRay.magnitude;
+            Vector3 cameraDirection = cameraRay / targetDistance;
+            if (Physics.SphereCast(focus, .15f, cameraDirection, out RaycastHit obstruction,
+                targetDistance, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore) &&
+                !obstruction.collider.transform.IsChildOf(ControlledBody))
+                targetDistance = Mathf.Max(.20f, obstruction.distance - .15f);
+            cameraDistance = targetDistance < cameraDistance ? targetDistance :
+                Mathf.Lerp(cameraDistance, targetDistance, 1f - Mathf.Exp(-12f * Time.deltaTime));
+            eye = focus + cameraDirection * cameraDistance;
             view.transform.SetPositionAndRotation(eye, Quaternion.LookRotation(focus - eye));
+        }
+
+        private void ResetCameraFollow()
+        {
+            cameraFocus = ControlledBody.position + Vector3.up * (controlsBall ? .25f : .88f);
+            cameraDistance = float.PositiveInfinity;
         }
 
         public bool BeginDemo()
@@ -163,16 +360,17 @@ namespace Water
             var clips = Resources.LoadAll<AnimationClip>("ShoreMannequin");
             var walkClip = Array.Find(clips, clip => ClipMatches(clip, "walk"));
             var idleClip = Array.Find(clips, clip => ClipMatches(clip, "idle"));
+            var runClip = Array.Find(clips, clip => ClipMatches(clip, "run"));
             var bones = visual.GetComponentsInChildren<Transform>(true);
             feet = new[] { FindFoot(bones, "foot.l"), FindFoot(bones, "foot.r") };
-            if (walkClip == null || idleClip == null || feet[0] == null || feet[1] == null)
+            if (walkClip == null || idleClip == null || runClip == null || feet[0] == null || feet[1] == null)
             {
-                Debug.LogWarning("The mannequin's walk, idle or foot bones are missing.", this);
+                Debug.LogWarning("The mannequin's idle, walk, run or foot bones are missing.", this);
                 EndDemo();
                 return false;
             }
 
-            SetupModel(visual, walkClip, idleClip);
+            SetupModel(visual, walkClip, idleClip, runClip);
             EndReefPreview();
             originalTerrainMaterial = terrain.materialTemplate;
             beachMaterial = originalTerrainMaterial != null ? new Material(originalTerrainMaterial) : new Material(beach);
@@ -186,6 +384,21 @@ namespace Water
             field = new ShoreInteractionField(simulation, hasRoute ? routeCenter : start);
             actor.transform.SetPositionAndRotation(new Vector3(start.x, GroundHeight(start) + .015f, start.y),
                 Quaternion.LookRotation(new Vector3(offshore.x, 0f, offshore.y)));
+            collision = new ShoreCollision(island, terrain, ocean.transform.position.y);
+            groundCollider = terrain.GetComponent<TerrainCollider>();
+            character = actor.AddComponent<CharacterController>();
+            character.height = 1.78f;
+            character.center = Vector3.up * .89f;
+            character.radius = .29f;
+            character.skinWidth = .035f;
+            character.stepOffset = .30f;
+            character.slopeLimit = 53f;
+            character.minMoveDistance = 0f;
+            verticalSpeed = 0f;
+            characterVelocity = Vector3.zero;
+            characterTravelSpeed = 0f;
+            characterJumpUntil = ballJumpUntil = -1f;
+            ballNextJump = 0f;
             detailFocus = new GameObject("Shore mesh detail focus").transform;
             detailFocus.SetParent(transform);
             detailFocus.position = actor.transform.position;
@@ -197,10 +410,12 @@ namespace Water
             flyWasEnabled = flyCamera != null && flyCamera.enabled;
             if (flyWasEnabled) flyCamera.enabled = false;
             autoWalk = false;
-            cameraOrbit = 0f;
+            cameraOrbit = targetCameraOrbit = 0f;
+            ResetCameraFollow();
             destination = LegTravel;
             cycle = 0f;
             movingWeight = 0f;
+            runWeight = 0f;
             return true;
         }
 
@@ -215,7 +430,7 @@ namespace Water
         private static Transform FindFoot(Transform[] bones, string name) =>
             Array.Find(bones, bone => bone.name.EndsWith(name, StringComparison.OrdinalIgnoreCase));
 
-        private void SetupModel(GameObject visual, AnimationClip walkClip, AnimationClip idleClip)
+        private void SetupModel(GameObject visual, AnimationClip walkClip, AnimationClip idleClip, AnimationClip runClip)
         {
             var renderers = visual.GetComponentsInChildren<SkinnedMeshRenderer>(true);
             mannequinMaterial = new Material(Shader.Find("Universal Render Pipeline/Lit"));
@@ -235,6 +450,33 @@ namespace Water
             visual.transform.localScale *= scale;
             visual.transform.localPosition -= Vector3.up * (bounds.min.y * scale);
 
+            FindContacts(visual, walkClip, walkContacts);
+            FindContacts(visual, runClip, runContacts);
+            var animator = visual.GetComponent<Animator>();
+            if (animator == null) animator = visual.AddComponent<Animator>();
+            animator.applyRootMotion = false;
+            animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            walkLength = Mathf.Max(.2f, walkClip.length);
+            runLength = Mathf.Max(.2f, runClip.length);
+            animationGraph = PlayableGraph.Create("Shore mannequin locomotion");
+            animationGraph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            mixer = AnimationMixerPlayable.Create(animationGraph, 3);
+            idle = AnimationClipPlayable.Create(animationGraph, idleClip);
+            walk = AnimationClipPlayable.Create(animationGraph, walkClip);
+            run = AnimationClipPlayable.Create(animationGraph, runClip);
+            idle.SetSpeed(0);
+            walk.SetSpeed(0);
+            run.SetSpeed(0);
+            animationGraph.Connect(idle, 0, mixer, 0);
+            animationGraph.Connect(walk, 0, mixer, 1);
+            animationGraph.Connect(run, 0, mixer, 2);
+            var output = AnimationPlayableOutput.Create(animationGraph, "Mannequin", animator);
+            output.SetSourcePlayable(mixer);
+            animationGraph.Play();
+        }
+
+        private void FindContacts(GameObject visual, AnimationClip clip, float[] contacts)
+        {
             // Detect each heel strike from the supplied walk by finding the
             // foremost sample in the low, planted part of the foot arc.
             const int sampleCount = 48;
@@ -242,7 +484,7 @@ namespace Water
             var minimum = new[] { float.MaxValue, float.MaxValue };
             for (int i = 0; i < sampleCount; i++)
             {
-                walkClip.SampleAnimation(visual, walkClip.length * i / sampleCount);
+                clip.SampleAnimation(visual, clip.length * i / sampleCount);
                 for (int foot = 0; foot < 2; foot++)
                 {
                     samples[i, foot] = feet[foot].position;
@@ -257,26 +499,9 @@ namespace Water
                     Vector3 sample = samples[i, foot];
                     if (sample.y > minimum[foot] + .035f || sample.z <= foremost) continue;
                     foremost = sample.z;
-                    contactPhase[foot] = i / (float)sampleCount;
+                    contacts[foot] = i / (float)sampleCount;
                 }
             }
-            var animator = visual.GetComponent<Animator>();
-            if (animator == null) animator = visual.AddComponent<Animator>();
-            animator.applyRootMotion = false;
-            animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
-            walkLength = Mathf.Max(.2f, walkClip.length);
-            animationGraph = PlayableGraph.Create("Shore mannequin locomotion");
-            animationGraph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
-            mixer = AnimationMixerPlayable.Create(animationGraph, 2);
-            idle = AnimationClipPlayable.Create(animationGraph, idleClip);
-            walk = AnimationClipPlayable.Create(animationGraph, walkClip);
-            idle.SetSpeed(0);
-            walk.SetSpeed(0);
-            animationGraph.Connect(idle, 0, mixer, 0);
-            animationGraph.Connect(walk, 0, mixer, 1);
-            var output = AnimationPlayableOutput.Create(animationGraph, "Mannequin", animator);
-            output.SetSourcePlayable(mixer);
-            animationGraph.Play();
         }
 
         private Vector2 AutomaticMotion(Vector2 position)
@@ -364,7 +589,7 @@ namespace Water
 
         private void UpdateDetailFocus()
         {
-            Vector3 position = actor.transform.position;
+            Vector3 position = ControlledBody.position;
             Vector3 reef = ClosestReef(position, out float nearest);
             float weight = .54f * (1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(5f, 7f, nearest)));
             Vector3 target = Vector3.Lerp(position, reef, weight);
@@ -487,7 +712,23 @@ namespace Water
                 if (flyCamera != null && flyWasEnabled) flyCamera.enabled = true;
             }
             if (animationGraph.IsValid()) animationGraph.Destroy();
-            if (actor != null) Destroy(actor);
+            if (actor != null)
+            {
+                actor.SetActive(false);
+                Destroy(actor);
+            }
+            if (ball != null)
+            {
+                ball.gameObject.SetActive(false);
+                Destroy(ball.gameObject);
+                ball = null;
+            }
+            controlsBall = false;
+            if (ballMaterial != null) Destroy(ballMaterial);
+            if (ballTexture != null) Destroy(ballTexture);
+            if (ballTraction != null) Destroy(ballTraction);
+            collision?.Dispose();
+            collision = null;
             if (detailFocus != null) Destroy(detailFocus.gameObject);
             if (beachMaterial != null) Destroy(beachMaterial);
             if (mannequinMaterial != null) Destroy(mannequinMaterial);

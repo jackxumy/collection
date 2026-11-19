@@ -20,6 +20,8 @@ float _DeltaSeconds;
 int _FieldSize;
 int _StepCount;
 float4 _Steps[8];   // position XZ and forward XZ
+float4 _Contacts[8]; // bottom Y, sand strength, water strength, ball radius (0 for a foot)
+float4 _Body;        // center XZ, bottom Y, radius (0 disables scattering)
 int _InjectSteps;
 float4 _ScrollOffset;
 
@@ -61,11 +63,20 @@ void UpdateBeach(uint3 id : SV_DispatchThreadID)
     float2 terrain = SampleTerrainBoundary(shore);
     float eta = IslandWaveHeight(shore, xz, 0.0);
     float wave = sea + eta;
-    float depth = ShoreVisibleLevel(wave, xz, shore, terrain.y) - max(terrain.x, terrain.y) - .025;
+    float surface = ShoreVisibleLevel(wave, xz, shore, terrain.y);
+    float depth = surface - max(terrain.x, terrain.y) - .025;
     float bare = clamp(depth, 0.0, 2.5);
     // The baked reef crest raises the local bottom. Surfacing geometry
     // closes the cell; submerged geometry reduces its face conductance.
     float effective = min(bare, max(0.0, wave - shore.rock - .025));
+    [branch] if (_Body.w > 0.0 && effective > 0.0)
+    {
+        float radius = _Body.w;
+        float submergedBody = smoothstep(.015, radius, surface - _Body.z);
+        float distanceToBody = length(xz - _Body.xy);
+        float blockage = (1.0 - smoothstep(radius * .55, radius, distanceToBody)) * submergedBody;
+        effective *= 1.0 - .9 * blockage;
+    }
     float submerged = smoothstep(-.012, .055, depth);
     float2 history = _Previous[id.xy].rg;
     float wetness = max(history.r * exp(-.13 * _DeltaSeconds), submerged);
@@ -73,14 +84,18 @@ void UpdateBeach(uint3 id : SV_DispatchThreadID)
     [loop] for (int i = 0; i < _StepCount; i++)
     {
         float4 step = _Steps[i];
+        float4 contact = _Contacts[i];
+        if (contact.y <= 0.0 || abs(contact.x - terrain.x) > .16) continue;
         float2 offset = xz - step.xy;
-        if (dot(offset, offset) > .05) continue;
+        if (dot(offset, offset) > max(.05, contact.w * contact.w)) continue;
         float2 forward = step.zw;
         float2 local = float2(dot(offset, float2(forward.y, -forward.x)), dot(offset, forward));
         float heel = length((local + float2(0, .060)) / float2(.061, .074));
         float toe = length((local - float2(0, .052)) / float2(.081, .096));
         float stamp = 1.0 - smoothstep(.57, 1.02, min(heel, toe));
-        print = max(print, stamp * (1.0 - submerged));
+        if (contact.w > 0.0)
+            stamp = 1.0 - smoothstep(.5, 1.0, length(local / (contact.w * float2(.52, .40))));
+        print = max(print, stamp * contact.y * (1.0 - submerged));
     }
 
     _Result[id.xy] = float4(wetness, print, effective, bare);
@@ -88,7 +103,7 @@ void UpdateBeach(uint3 id : SV_DispatchThreadID)
     // Couple the long-wave component within the linear disturbance budget.
     float incidentHeight = .10 * tanh(eta / .14);
     float2 incomingFlux = incident.direction * (incidentHeight * sqrt(9.81 * bare));
-    _IncomingResult[id.xy] = float4(incidentHeight, incomingFlux, 0.0);
+    _IncomingResult[id.xy] = float4(incidentHeight, incomingFlux, surface - sea);
 }
 
 // Linearized shallow water on a staggered grid: h_t = -div(q),
@@ -117,19 +132,24 @@ float FaceFlux(int2 from, int2 to, float oldFlux, float2 eta, int axis, float dt
         (1.0 + drag * _DeltaSeconds);
 }
 
-float FootImpulse(float2 xz)
+float ContactImpulse(float2 xz)
 {
     float perturbation = 0.0;
     [loop] for (int i = 0; i < _StepCount; i++)
     {
         float2 offset = xz - _Steps[i].xy;
-        float r2 = dot(offset, offset);
+        float4 contact = _Contacts[i];
+        if (contact.z <= 0.0) continue;
+        float width = lerp(1.0, 1.55, saturate(contact.w / .4));
+        float r2 = dot(offset, offset) / (width * width);
         if (r2 > .42) continue;
         int2 source = clamp(int2((_Steps[i].xy - _InteractionArea.xy) *
             (_FieldSize / _InteractionArea.zw)), 0, _FieldSize - 1);
-        float wet = smoothstep(.035, .15, _BeachState[source].b);
+        float4 shore = _BeachState[source];
+        float surface = _IslandShoreLevels.z + _Incoming[source].a;
+        float wet = smoothstep(.022, .12, shore.b) * smoothstep(-.025, .12, surface - contact.x);
         // A compact depression and displaced rim exchange volume at contact.
-        perturbation += .13 * wet * (.25 * exp(-9.45 * r2) - exp(-37.8 * r2));
+        perturbation += contact.z * wet * (.25 * exp(-13.0 * r2) - exp(-52.0 * r2));
     }
     return perturbation;
 }
@@ -160,7 +180,7 @@ void StepWater(uint3 id : SV_DispatchThreadID)
     float qWest = FaceFlux(left, p, west.g, float2(west.r, state.r), 1, dtOverDx);
     float qSouth = FaceFlux(down, p, south.b, float2(south.r, state.r), 2, dtOverDx);
     float eta = state.r - dtOverDx * (qEast - qWest + qNorth - qSouth);
-    if (_InjectSteps != 0) eta += FootImpulse(CellPosition(p));
+    if (_InjectSteps != 0) eta += ContactImpulse(CellPosition(p));
 
     float sponge = 1.0 - smoothstep(1.0, 32.0, edge);
     float absorb = exp(-9.0 * sponge * sponge * _DeltaSeconds);

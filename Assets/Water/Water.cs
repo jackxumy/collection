@@ -70,6 +70,8 @@ namespace Water
 
         private MeshFilter meshFilter;
         private MeshRenderer meshRenderer;
+        private Material surfaceMaterial;
+        private Material wireframeMaterial;
         private Mesh mesh;
         private MaterialPropertyBlock properties;
         private float meshHalfSize;
@@ -85,6 +87,8 @@ namespace Water
         public SeaState CurrentSeaState => seaState;
         public float DisplayGain => displayGain;
         public float SwellShare => swellShare;
+        internal bool IsWireframe => wireframeMaterial != null;
+        internal bool CanShowWireframe => SystemInfo.supportsGeometryShaders;
         internal bool HasVisibleSurface => isActiveAndEnabled && mesh != null && meshRenderer.enabled;
         public WindSeaSettings CopyWindSeaSettings() => windSea.Copy();
 
@@ -118,7 +122,7 @@ namespace Water
             var renderer = GetComponent<MeshRenderer>();
             var block = new MaterialPropertyBlock();
             renderer.GetPropertyBlock(block);
-            Material material = renderer.sharedMaterial;
+            Material material = surfaceMaterial != null ? surfaceMaterial : renderer.sharedMaterial;
             float Read(string name)
             {
                 int id = Shader.PropertyToID(name);
@@ -133,6 +137,32 @@ namespace Water
                 haze = Read("_HazeDensity"), horizonFade = Read("_HorizonFade") > 0.5f,
                 scatter = new Color(scatter.x, scatter.y, scatter.z, 1)
             };
+        }
+
+        internal void ToggleWireframe()
+        {
+            if (IsWireframe)
+            {
+                RestoreSurfaceMaterial();
+                return;
+            }
+            if (!CanShowWireframe || meshRenderer == null) return;
+            Shader shader = Resources.Load<Shader>("WaterWireframe");
+            if (shader == null || !shader.isSupported) return;
+            surfaceMaterial = meshRenderer.sharedMaterial;
+            wireframeMaterial = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+            wireframeMaterial.SetFloat("_SharpCrestStrength", GetSurfaceSettings().sharpCrests);
+            meshRenderer.sharedMaterial = wireframeMaterial;
+        }
+
+        private void RestoreSurfaceMaterial()
+        {
+            if (wireframeMaterial == null) return;
+            if (meshRenderer != null) meshRenderer.sharedMaterial = surfaceMaterial;
+            if (Application.IsPlaying(gameObject)) Destroy(wireframeMaterial);
+            else DestroyImmediate(wireframeMaterial);
+            wireframeMaterial = null;
+            surfaceMaterial = null;
         }
 
         public void SetSurfaceSettings(SurfaceSettings settings)
@@ -223,6 +253,7 @@ namespace Water
 
         private void OnDisable()
         {
+            RestoreSurfaceMaterial();
             Shader.SetGlobalVector(CoastSwellId, Vector4.zero);
             RenderPipelineManager.beginContextRendering -= SimulateFFT;
             fft?.Dispose();

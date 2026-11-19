@@ -12,6 +12,7 @@ namespace Water
         private static readonly int FieldId = Shader.PropertyToID("_ShoreInteractionField");
         private static readonly int WaterFieldId = Shader.PropertyToID("_ShoreWaterState");
         private readonly Vector4[] steps = new Vector4[8];
+        private readonly Vector4[] contacts = new Vector4[8];
         private readonly ComputeShader simulation;
         private readonly int beachKernel;
         private readonly int waterKernel;
@@ -84,10 +85,16 @@ namespace Water
             (current, back) = (back, current);
         }
 
-        public void Stamp(Vector3 ground, Vector3 forward)
+        public void Stamp(Vector3 contact, Vector3 forward, float sand, float water, float radius = 0f)
         {
-            if (stepCount < steps.Length)
-                steps[stepCount++] = new Vector4(ground.x, ground.z, forward.x, forward.z);
+            if (stepCount >= steps.Length) return;
+            steps[stepCount] = new Vector4(contact.x, contact.z, forward.x, forward.z);
+            contacts[stepCount++] = new Vector4(contact.y, sand, water, radius);
+        }
+
+        public void SetBody(Vector3 bottom, float radius)
+        {
+            simulation.SetVector("_Body", new Vector4(bottom.x, bottom.z, bottom.y, radius));
         }
 
         public void Advance(float time, float delta)
@@ -111,7 +118,11 @@ namespace Water
             simulation.SetTexture(beachKernel, "_Result", nextBeach);
             simulation.SetTexture(beachKernel, "_IncomingResult", incoming);
             simulation.SetInt("_StepCount", stepCount);
-            if (stepCount > 0) simulation.SetVectorArray("_Steps", steps);
+            if (stepCount > 0)
+            {
+                simulation.SetVectorArray("_Steps", steps);
+                simulation.SetVectorArray("_Contacts", contacts);
+            }
             simulation.Dispatch(beachKernel, Size / 8, Size / 8, 1);
             (beach, nextBeach) = (nextBeach, beach);
 
