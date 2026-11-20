@@ -10,6 +10,7 @@ namespace Water
         private readonly List<Collider> addedColliders = new List<Collider>();
         private readonly GameObject perimeter;
         private readonly Mesh boundary;
+        private bool disposed;
 
         public ShoreCollision(IslandShore island, Terrain terrain, float seaLevel)
         {
@@ -115,15 +116,23 @@ namespace Water
 
         public void Dispose()
         {
-            perimeter.SetActive(false);
-            UnityEngine.Object.Destroy(perimeter);
-            UnityEngine.Object.Destroy(boundary);
+            if (disposed) return;
+            disposed = true;
+
+            // The terrain can destroy its child perimeter before the demo is torn down.
+            if (perimeter != null)
+            {
+                perimeter.SetActive(false);
+                UnityEngine.Object.Destroy(perimeter);
+            }
+            if (boundary != null) UnityEngine.Object.Destroy(boundary);
             foreach (var collider in addedColliders)
             {
                 if (collider == null) continue;
                 collider.enabled = false;
                 UnityEngine.Object.Destroy(collider);
             }
+            addedColliders.Clear();
         }
     }
 }

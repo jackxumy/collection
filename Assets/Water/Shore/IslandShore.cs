@@ -25,6 +25,27 @@ namespace Water
         private bool terrainDirty;
         private static IslandShore active;
 
+        internal static bool TryGetWaterMeshArea(Water water, out Rect area)
+        {
+            area = default;
+            if (active == null || active.ocean != water || active.shoreField == null) return false;
+            Vector4 bounds = active.localBounds;
+            if (bounds.z <= 0f || bounds.w <= 0f) return false;
+            Vector2 min = new Vector2(float.PositiveInfinity, float.PositiveInfinity);
+            Vector2 max = new Vector2(float.NegativeInfinity, float.NegativeInfinity);
+            for (int i = 0; i < 4; i++)
+            {
+                Vector3 corner = active.transform.TransformPoint(new Vector3(
+                    bounds.x + ((i & 1) != 0 ? bounds.z : 0f), 0f,
+                    bounds.y + ((i & 2) != 0 ? bounds.w : 0f)));
+                Vector2 xz = new Vector2(corner.x, corner.z);
+                min = Vector2.Min(min, xz);
+                max = Vector2.Max(max, xz);
+            }
+            area = Rect.MinMaxRect(min.x, min.y, max.x, max.y);
+            return true;
+        }
+
         internal bool HasReefAt(Vector2 xz, float elevation)
         {
             if (shoreField == null || !shoreField.isReadable || localBounds.z <= 0f || localBounds.w <= 0f)

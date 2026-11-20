@@ -6,6 +6,7 @@ using UnityEngine.Rendering;
 namespace Water
 {
     [ExecuteAlways]
+    [DefaultExecutionOrder(150)]
     [DisallowMultipleComponent]
     [RequireComponent(typeof(MeshFilter), typeof(MeshRenderer))]
     [AddComponentMenu("Water/Water")]
@@ -79,6 +80,10 @@ namespace Water
         private int builtSegments;
         private bool builtDetail;
         private Transform detailTarget;
+        private AdaptiveWaterGrid adaptiveGrid;
+        private Rect islandArea;
+        private Vector2? builtDetailCenter;
+        private float meshVerticalMargin;
         private bool dirty;
         private Vector3 gridOrigin;
         private OceanFFT fft;
@@ -96,7 +101,7 @@ namespace Water
         {
             if (detailTarget == target) return;
             detailTarget = target;
-            dirty = true;
+            if (adaptiveGrid == null) dirty = true;
         }
 
         public void SetDebugSimulation(SeaState state, float gain, float share, WindSeaSettings wind)
@@ -237,6 +242,20 @@ namespace Water
 
         private void LateUpdate()
         {
+            bool hasIsland = IslandShore.TryGetWaterMeshArea(this, out Rect area);
+            if (hasIsland != (adaptiveGrid != null) || (hasIsland && area != islandArea))
+                Refresh();
+            if (hasIsland && adaptiveGrid != null)
+            {
+                Vector2? refinementCenter = IslandDetailCenter();
+                if (refinementCenter != builtDetailCenter)
+                {
+                    BuildIslandGrid(refinementCenter, meshHalfSize, meshHorizon);
+                    UpdateMeshBounds(meshHalfSize, meshHorizon, meshVerticalMargin);
+                }
+                return;
+            }
+
             Transform target = detailTarget != null ? detailTarget : followCamera;
             if (target == null || mesh == null || !Application.IsPlaying(gameObject))
                 return;
@@ -261,6 +280,7 @@ namespace Water
             fftCommands?.Release();
             fftCommands = null;
             ReleaseMesh();
+            adaptiveGrid = null;
         }
 
         private void Refresh()
@@ -307,11 +327,24 @@ namespace Water
                 waveDirection.x * wave.y, waveDirection.y * wave.y, waveDirection.x, waveDirection.y));
             fft?.Configure(windSea, heading + windSea.directionOffset);
             float halfSize = Mathf.Clamp(wavelength * 3f, 60f, 1200f);
+            bool hasIsland = IslandShore.TryGetWaterMeshArea(this, out Rect area);
+            if (hasIsland)
+                halfSize = Mathf.NextPowerOfTwo(Mathf.CeilToInt(Mathf.Max(halfSize,
+                    Mathf.Max(area.width, area.height) * .5f + 40f)));
             float horizon = horizonDistance;
             if (followCamera != null && followCamera.TryGetComponent(out Camera viewCamera))
                 horizon = Mathf.Min(horizon, viewCamera.farClipPlane * 0.95f);
             horizon = Mathf.Max(horizon, halfSize);
-            UpdateMesh(halfSize, horizon, verticalMargin);
+            if (hasIsland)
+                UpdateIslandMesh(area, halfSize, horizon);
+            else
+            {
+                if (adaptiveGrid != null) ReleaseMesh();
+                adaptiveGrid = null;
+                UpdateMesh(halfSize, horizon);
+            }
+            meshVerticalMargin = verticalMargin;
+            UpdateMeshBounds(halfSize, horizon, verticalMargin);
 
             meshRenderer.GetPropertyBlock(properties);
             properties.SetVectorArray(SwellWavesId, swellWaves);
@@ -424,7 +457,7 @@ namespace Water
             return new Vector2(Mathf.Sin(radians), Mathf.Cos(radians));
         }
 
-        private void UpdateMesh(float halfSize, float horizon, float verticalMargin)
+        private void UpdateMesh(float halfSize, float horizon)
         {
             bool detail = detailTarget != null;
             int segments = Mathf.Clamp(meshSegments, 32, 512);
@@ -522,6 +555,46 @@ namespace Water
                 builtDetail = detail;
             }
 
+        }
+
+        private void UpdateIslandMesh(Rect area, float halfSize, float horizon)
+        {
+            bool rebuild = adaptiveGrid == null || meshHalfSize != halfSize || meshHorizon != horizon || area != islandArea;
+            if (adaptiveGrid == null)
+            {
+                ReleaseMesh();
+                adaptiveGrid = new AdaptiveWaterGrid();
+                mesh = new Mesh { name = "Adaptive island water grid", hideFlags = HideFlags.HideAndDontSave,
+                    indexFormat = IndexFormat.UInt32 };
+                mesh.MarkDynamic();
+                meshFilter.sharedMesh = mesh;
+            }
+            islandArea = area;
+            transform.position = new Vector3(area.center.x, transform.position.y, area.center.y);
+            Vector2? center = IslandDetailCenter();
+            if (rebuild || center != builtDetailCenter)
+                BuildIslandGrid(center, halfSize, horizon);
+        }
+
+        private Vector2? IslandDetailCenter()
+        {
+            if (detailTarget == null || !Application.IsPlaying(gameObject)) return null;
+            Vector3 local = transform.InverseTransformPoint(detailTarget.position);
+            const float snap = 1.5f;
+            return new Vector2(Mathf.Round(local.x / snap) * snap, Mathf.Round(local.z / snap) * snap);
+        }
+
+        private void BuildIslandGrid(Vector2? center, float halfSize, float horizon)
+        {
+            Rect localArea = new Rect(islandArea.position - islandArea.center, islandArea.size);
+            adaptiveGrid.Build(mesh, halfSize, horizon, SkirtRings, localArea, center);
+            meshHalfSize = halfSize;
+            meshHorizon = horizon;
+            builtDetailCenter = center;
+        }
+
+        private void UpdateMeshBounds(float halfSize, float horizon, float verticalMargin)
+        {
             // Wave orbits can move vertices out of the undeformed grid bounds.
             float horizontalExtent = Mathf.Max(halfSize + verticalMargin * 1.25f + 1f, horizon);
             mesh.bounds = new Bounds(Vector3.zero,

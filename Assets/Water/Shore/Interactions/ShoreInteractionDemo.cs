@@ -40,7 +40,6 @@ namespace Water
         private Vector3 characterVelocity;
         private float characterTravelSpeed;
         private float characterJumpUntil = -1f;
-        private Transform detailFocus;
         private Bounds[] reefs;
         private Matrix4x4 reefTransform;
         private float reefSeaLevel;
@@ -198,7 +197,7 @@ namespace Water
             characterJumpUntil = ballJumpUntil = -1f;
             ballTravelStart = ball.position;
             ballTravel = 0f;
-            detailFocus.position = ControlledBody.position;
+            ocean.SetDetailTarget(ControlledBody);
             ResetCameraFollow();
         }
 
@@ -301,9 +300,8 @@ namespace Water
                 }
                 return;
             }
-            UpdateDetailFocus();
-            field.Follow(new Vector2(detailFocus.position.x, detailFocus.position.z));
             Vector3 body = ControlledBody.position;
+            field.Follow(new Vector2(body.x, body.z));
             field.SetBody(controlsBall ? body - Vector3.up * BallRadius : body, controlsBall ? BallRadius : .32f);
             field.Advance(Time.timeSinceLevelLoad, Time.deltaTime);
             Vector3 side = new Vector3(-offshore.y, 0f, offshore.x);
@@ -353,7 +351,6 @@ namespace Water
             }
             hasRoute = FindRoute();
             Vector2 start = hasRoute ? routeCenter - offshore * LegTravel : FindWalkableSpawn();
-            RefreshReefs();
 
             actor = new GameObject("Shore test mannequin");
             var visual = Instantiate(model, actor.transform);
@@ -399,11 +396,7 @@ namespace Water
             characterTravelSpeed = 0f;
             characterJumpUntil = ballJumpUntil = -1f;
             ballNextJump = 0f;
-            detailFocus = new GameObject("Shore mesh detail focus").transform;
-            detailFocus.SetParent(transform);
-            detailFocus.position = actor.transform.position;
-            UpdateDetailFocus();
-            ocean.SetDetailTarget(detailFocus);
+            ocean.SetDetailTarget(actor.transform);
             savedCameraPosition = view.transform.position;
             savedCameraRotation = view.transform.rotation;
             flyCamera = view.GetComponent<OceanFlyCamera>();
@@ -587,15 +580,6 @@ namespace Water
             reefSeaLevel = sea;
         }
 
-        private void UpdateDetailFocus()
-        {
-            Vector3 position = ControlledBody.position;
-            Vector3 reef = ClosestReef(position, out float nearest);
-            float weight = .54f * (1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(5f, 7f, nearest)));
-            Vector3 target = Vector3.Lerp(position, reef, weight);
-            detailFocus.position = Vector3.Lerp(detailFocus.position, target, 1f - Mathf.Exp(-Time.deltaTime * 10f));
-        }
-
         private Vector3 ClosestReef(Vector3 position, out float distance)
         {
             Vector3 reef = position;
@@ -729,7 +713,6 @@ namespace Water
             if (ballTraction != null) Destroy(ballTraction);
             collision?.Dispose();
             collision = null;
-            if (detailFocus != null) Destroy(detailFocus.gameObject);
             if (beachMaterial != null) Destroy(beachMaterial);
             if (mannequinMaterial != null) Destroy(mannequinMaterial);
         }

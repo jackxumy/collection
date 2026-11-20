@@ -72,10 +72,10 @@ void UpdateBeach(uint3 id : SV_DispatchThreadID)
     [branch] if (_Body.w > 0.0 && effective > 0.0)
     {
         float radius = _Body.w;
-        float submergedBody = smoothstep(.015, radius, surface - _Body.z);
+        float submergedBody = smoothstep(.005, .11, surface - _Body.z);
         float distanceToBody = length(xz - _Body.xy);
         float blockage = (1.0 - smoothstep(radius * .55, radius, distanceToBody)) * submergedBody;
-        effective *= 1.0 - .9 * blockage;
+        effective *= 1.0 - blockage;
     }
     float submerged = smoothstep(-.012, .055, depth);
     float2 history = _Previous[id.xy].rg;
@@ -101,7 +101,9 @@ void UpdateBeach(uint3 id : SV_DispatchThreadID)
     _Result[id.xy] = float4(wetness, print, effective, bare);
     ShorePropagation incident = EvaluateShorePropagation(shore, xz);
     // Couple the long-wave component within the linear disturbance budget.
-    float incidentHeight = .10 * tanh(eta / .14);
+    float2 crossWind = float2(-incident.direction.y, incident.direction.x);
+    float chop = sin(dot(xz, 3.2 * incident.direction + 1.8 * crossWind) - 5.8 * _Time.y);
+    float incidentHeight = .10 * tanh(eta / .14) + .022 * saturate(_CoastSwell.z * 2.5) * chop;
     float2 incomingFlux = incident.direction * (incidentHeight * sqrt(9.81 * bare));
     _IncomingResult[id.xy] = float4(incidentHeight, incomingFlux, surface - sea);
 }

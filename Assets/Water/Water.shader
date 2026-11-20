@@ -83,7 +83,8 @@ Shader "Water"
                 float3 shoreFoamColor = ShadeIslandFoam(color, input.positionWS, foamDx, foamDy, -eye, _VoxelDaylight, shore);
                 // Keep the normal-driven ripples readable through the broad
                 // breaker foam around the actor, with a smooth spatial return.
-                float clearWater = interacts ? .72 * (1.0 - smoothstep(2.8, 5.6, length(input.skirtXZ))) : 0.0;
+                float2 interactionOffset = (interactionUV - .5) / max(_ShoreInteractionBounds.zw, 1e-6);
+                float clearWater = interacts ? .72 * (1.0 - smoothstep(2.8, 5.6, length(interactionOffset))) : 0.0;
                 float3 glintDirection = SafeNormalize(light - eye * .45);
                 float opticalContrast = clamp(dot(rippleSlope, glintDirection.xz) * 2.8, -.30, .34);
                 color = lerp(shoreFoamColor, color * (1.0 + opticalContrast), clearWater);
