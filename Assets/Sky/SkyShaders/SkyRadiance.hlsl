@@ -13,6 +13,17 @@ float PlanetLocalSkyWeight(float altitude)
     return _PlanetAtmosphere.z>0 ? 1-smoothstep(scale,3*scale,max(0,altitude)) : 0;
 }
 
+float SkyDiscCoverage(float3 view, float3 center, out float radiusSquared)
+{
+    const float radius = 2.0 * sin(0.5 * SkyDiscAngularRadius);
+    float3 offset = view - center;
+    float distanceToCenter = length(offset);
+    float3 radial = offset / max(distanceToCenter, 1e-6);
+    float2 footprint = float2(dot(radial, ddx(view)), dot(radial, ddy(view)));
+    radiusSquared = saturate(dot(offset, offset) / (radius * radius));
+    return saturate(0.5 + (radius - distanceToCenter) / max(1e-6, length(footprint)));
+}
+
 float3 SkyRadiance(float3 d, float altitude, float discWeight)
 {
     float3 transmission;
@@ -21,17 +32,8 @@ float3 SkyRadiance(float3 d, float altitude, float discWeight)
     sky=SkyTwilightTint(sky,d,_VoxelSunDirection);
     // Sky_Overworld_FS: celestial bodies are attenuated by the same atmosphere;
     // cloud transmittance is applied later when composing the cloud volume.
-    float mu=dot(d,_VoxelSunDirection);
-    // Chord distance preserves a circular contour and precision close to the
-    // sun. Project the pixel footprint onto the radial direction at the rim.
-    const float sunRadius = 2.0 * sin(0.5 * SkySunDiscAngularRadius);
-    float3 sunOffset = d - apparentSun;
-    float sunDistance = length(sunOffset);
-    float3 radial = sunOffset / max(sunDistance, 1e-6);
-    float2 radialFootprint = float2(dot(radial, ddx(d)), dot(radial, ddy(d)));
-    float pixelWidth = max(1e-6, length(radialFootprint));
-    float sunCoverage = saturate(0.5 + (sunRadius - sunDistance) / pixelWidth);
-    float sunRadius2 = saturate((sunDistance * sunDistance) / (sunRadius * sunRadius));
+    float sunRadius2, moonRadius2;
+    float sunCoverage = SkyDiscCoverage(d, apparentSun, sunRadius2);
     float photosphere = lerp(.65, 1, sqrt(1 - sunRadius2));
     float solarRadiance = photosphere * (160 * max(1, _OceanSunStrength));
     // Keep the partially covered rim below the HDR core so tone mapping does
@@ -40,7 +42,7 @@ float3 SkyRadiance(float3 d, float altitude, float discWeight)
     float rimRadiance = min(solarRadiance, 2.0 / max(SkyLuminance(transmission), 1e-4));
     float sun = rimRadiance * sunCoverage
         + (solarRadiance - rimRadiance) * smoothstep(0.75, 1.0, sunCoverage);
-    float moon=saturate((-mu-(1-4.5e-4))*(1e5/9)); moon=moon*moon*(3-2*moon); moon*=moon;
+    float moon = SkyDiscCoverage(d, -_VoxelSunDirection, moonRadius2);
     float3 celestial=float3(1.1114,.9756,.9133)*sun;
     celestial+=float3(.8886,1.0019,1.3095)*moon*AtmosphereMoonStrength*36;
     celestial*=discWeight;

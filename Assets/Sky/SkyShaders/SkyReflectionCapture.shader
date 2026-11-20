@@ -8,6 +8,7 @@ Shader "Hidden/Sky/ReflectionCapture"
             Name "OceanReflection"
             HLSLPROGRAM
             #pragma target 3.5
+            #pragma editor_sync_compilation
             #pragma vertex ReflectionVert
             #pragma fragment ReflectionFrag
             #include "../Fog/FogVolume.hlsl"
@@ -52,6 +53,7 @@ Shader "Hidden/Sky/ReflectionCapture"
             Name "FogCloudShadow"
             HLSLPROGRAM
             #pragma target 3.5
+            #pragma editor_sync_compilation
             #pragma vertex ShadowVert
             #pragma fragment ShadowFrag
             #include "../Fog/FogCloudShadow.hlsl"

@@ -7,11 +7,15 @@ namespace Water
     {
         private const int Size = 512;
         private const float Width = 14000f;
+        private const float Interval = .25f;
         private RenderTexture texture;
-        private double captureTime = double.NegativeInfinity;
+        private RenderTexture nextTexture;
+        private float captureTime = float.NegativeInfinity;
+        private float nextTime;
         private Vector2 captureCenter;
+        private Vector4 region;
 
-        public void Invalidate() => captureTime = double.NegativeInfinity;
+        public void Invalidate() => captureTime = float.NegativeInfinity;
 
         public void Disable()
         {
@@ -24,11 +28,14 @@ namespace Water
             Disable();
             if (texture != null)
                 texture.Release();
+            if (nextTexture != null)
+                nextTexture.Release();
             CoreUtils.Destroy(texture);
-            texture = null;
+            CoreUtils.Destroy(nextTexture);
+            texture = nextTexture = null;
         }
 
-        public void Capture(ScriptableRenderContext context, Material material, Vector2 center, bool animated, double now)
+        public void Capture(ScriptableRenderContext context, Material material, Vector2 center, bool animated, float now)
         {
             int pass = material.FindPass("FogCloudShadow");
             if (pass < 0 || !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.RHalf))
@@ -37,16 +44,54 @@ namespace Water
                 return;
             }
 
-            double elapsed = now - captureTime;
-            if (texture != null && texture.IsCreated() &&
-                (center - captureCenter).sqrMagnitude < 500f * 500f && (!animated || elapsed < 0.25) &&
-                !double.IsNegativeInfinity(captureTime))
-                return;
-
-            if (texture == null)
+            bool reset = float.IsNegativeInfinity(captureTime) || (center - captureCenter).sqrMagnitude >= 500f * 500f ||
+                now < captureTime || texture == null || !texture.IsCreated() ||
+                (animated && (nextTexture == null || !nextTexture.IsCreated() || nextTime <= captureTime ||
+                    now - nextTime >= Interval));
+            if (reset)
             {
-                texture = new RenderTexture(Size, Size, 0,
-                    RenderTextureFormat.RHalf, RenderTextureReadWrite.Linear)
+                if (!EnsureTexture(ref texture) || (animated && !EnsureTexture(ref nextTexture)))
+                {
+                    Disable();
+                    return;
+                }
+                // Keep adjacent captures on the same world-space texel lattice.
+                const float metresPerTexel = Width / Size;
+                center.x = Mathf.Round(center.x / metresPerTexel) * metresPerTexel;
+                center.y = Mathf.Round(center.y / metresPerTexel) * metresPerTexel;
+                captureCenter = center;
+                Vector2 corner = center - Vector2.one * (Width * .5f);
+                region = new Vector4(corner.x, corner.y, 1f / Width, 1f / metresPerTexel);
+                captureTime = now;
+                nextTime = animated ? now + Interval : now;
+            }
+
+            bool advance = animated && !reset && now >= nextTime;
+            if (reset || advance)
+            {
+                var commands = CommandBufferPool.Get("Capture fog cloud transmission");
+                commands.SetGlobalVector("_FogCloudShadowRegion", region);
+                if (reset) Draw(commands, material, pass, texture, captureTime);
+                if (advance)
+                {
+                    (texture, nextTexture) = (nextTexture, texture);
+                    captureTime = nextTime;
+                    nextTime += Interval;
+                }
+                if (animated) Draw(commands, material, pass, nextTexture, nextTime);
+                commands.SetGlobalFloat("_VoxelTime", now);
+                commands.SetGlobalTexture("_FogCloudShadowTexture", texture);
+                commands.SetGlobalTexture("_FogCloudShadowNextTexture", animated ? nextTexture : texture);
+                context.ExecuteCommandBuffer(commands);
+                CommandBufferPool.Release(commands);
+            }
+            Shader.SetGlobalFloat("_FogCloudShadowBlend", animated ? Mathf.Clamp01((now - captureTime) / Interval) : 0f);
+        }
+
+        private static bool EnsureTexture(ref RenderTexture target)
+        {
+            if (target == null)
+                target = new RenderTexture(Size, Size, 0, RenderTextureFormat.RHalf, RenderTextureReadWrite.Linear)
                 {
                     name = "Fog cloud transmission",
                     hideFlags = HideFlags.HideAndDontSave,
@@ -55,30 +100,16 @@ namespace Water
                     filterMode = FilterMode.Trilinear,
                     wrapMode = TextureWrapMode.Clamp
                 };
-            }
-            if (!texture.IsCreated() && !texture.Create())
-            {
-                Disable();
-                return;
-            }
+            return target.IsCreated() || target.Create();
+        }
 
-            // Align adjacent captures to the same world-space texel lattice.
-            const float metresPerTexel = Width / Size;
-            center.x = Mathf.Round(center.x / metresPerTexel) * metresPerTexel;
-            center.y = Mathf.Round(center.y / metresPerTexel) * metresPerTexel;
-            Vector2 corner = center - Vector2.one * (Width * 0.5f);
-            var commands = CommandBufferPool.Get("Capture fog cloud transmission");
-            commands.SetGlobalVector("_FogCloudShadowRegion", new Vector4(corner.x, corner.y,
-                1f / Width, 1f / metresPerTexel));
-            commands.SetRenderTarget(texture);
+        private static void Draw(CommandBuffer commands, Material material, int pass, RenderTexture target, float time)
+        {
+            commands.SetGlobalFloat("_VoxelTime", time);
+            commands.SetRenderTarget(target);
             commands.SetViewport(new Rect(0, 0, Size, Size));
             CoreUtils.DrawFullScreen(commands, material, shaderPassId: pass);
-            commands.GenerateMips(texture);
-            commands.SetGlobalTexture("_FogCloudShadowTexture", texture);
-            context.ExecuteCommandBuffer(commands);
-            CommandBufferPool.Release(commands);
-            captureTime = now;
-            captureCenter = center;
+            commands.GenerateMips(target);
         }
     }
 }

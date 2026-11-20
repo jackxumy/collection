@@ -4,7 +4,9 @@
 #include "../Clouds/CloudVolume.hlsl"
 
 TEXTURE2D(_FogCloudShadowTexture);
+TEXTURE2D(_FogCloudShadowNextTexture);
 SAMPLER(sampler_FogCloudShadowTexture);
+float _FogCloudShadowBlend;
 // XZ corner, inverse width in metres, texels per metre.
 float4 _FogCloudShadowRegion;
 
@@ -52,6 +54,9 @@ float FogCloudSunVisibility(float3 position, float shadowFootprint)
         return TraceFogCloudSunVisibility(position, shadowFootprint);
     float mip = log2(max(1.0, width * _FogCloudShadowRegion.w));
     float filtered = SAMPLE_TEXTURE2D_LOD(_FogCloudShadowTexture, sampler_FogCloudShadowTexture, uv, mip).r;
+    [branch] if (_FogCloudShadowBlend > 0)
+        filtered = lerp(filtered, SAMPLE_TEXTURE2D_LOD(_FogCloudShadowNextTexture,
+            sampler_FogCloudShadowTexture, uv, mip).r, _FogCloudShadowBlend);
     if (useMap >= 0.999)
         return filtered;
     return lerp(TraceFogCloudSunVisibility(position, shadowFootprint), filtered, useMap);

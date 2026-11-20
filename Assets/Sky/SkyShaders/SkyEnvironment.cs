@@ -260,7 +260,7 @@ namespace Water
                 return;
 
             double now = Time.realtimeSinceStartupAsDouble;
-            CaptureFogCloudShadow(context, camera, now);
+            CaptureFogCloudShadow(context, camera);
             // The incident sky belongs to the water surface. Probing from the
             // eye inside a cloud projects nearby droplets into the ocean's lighting.
             Vector3 origin = viewCamera.transform.position;
@@ -312,7 +312,7 @@ namespace Water
             captureOrigin = origin;
         }
 
-        private void CaptureFogCloudShadow(ScriptableRenderContext context, Camera camera, double now)
+        private void CaptureFogCloudShadow(ScriptableRenderContext context, Camera camera)
         {
             if (!fogEnabled || fogDensity <= 0f || !cloudsEnabled || cloudCoverage <= 0f ||
                 sunDirection.y <= 0.002f)
@@ -325,7 +325,7 @@ namespace Water
             float altitude = Mathf.Clamp(eye.y, SeaLevel + fogBase, SeaLevel + fogBase + fogHeight);
             float travel = Mathf.Clamp((cloudBase - altitude) / sunDirection.y, 0f, cloudDrawDistance);
             Vector2 center = new Vector2(eye.x + travel * sunDirection.x, eye.z + travel * sunDirection.z);
-            fogCloudShadow.Capture(context, captureMaterial, center, cloudSpeed != 0f, now);
+            fogCloudShadow.Capture(context, captureMaterial, center, cloudSpeed != 0f, Time.time);
         }
 
         private void OnDisable()

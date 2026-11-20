@@ -3,6 +3,34 @@
 
 #include "FogCloudShadow.hlsl"
 
+#if defined(FOG_SCENE_SHADOWS)
+    #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/CommonMaterial.hlsl"
+    #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
+    int _FogSceneShadowCascades;
+#endif
+
+float FogSceneSunVisibility(float3 position)
+{
+    #if defined(FOG_SCENE_SHADOWS)
+        [branch] if (_FogSceneShadowCascades == 0 || _MainLightShadowParams.x <= 0.0) return 1.0;
+        float fade = GetMainLightShadowFade(position);
+        [branch] if (fade >= 1.0) return 1.0;
+        int cascade = _FogSceneShadowCascades > 1 ? (int)ComputeCascadeIndex(position) : 0;
+        [branch] if (cascade >= _FogSceneShadowCascades) return 1.0;
+        float4 coord = float4(mul(_MainLightWorldToShadow[cascade], float4(position, 1.0)).xyz, 0.0);
+        [branch] if (BEYOND_SHADOW_FAR(coord)) return 1.0;
+        ShadowSamplingData filter = GetMainLightShadowSamplingData();
+        float2 texel = filter.shadowmapSize.xy;
+        filter.shadowOffset0 = float4(-texel.x, -texel.y, texel.x, -texel.y);
+        filter.shadowOffset1 = float4(-texel.x, texel.y, texel.x, texel.y);
+        float visibility = SampleShadowmapFilteredLowQuality(
+            TEXTURE2D_ARGS(_MainLightShadowmapTexture, sampler_LinearClampCompare), coord, filter);
+        return lerp(1.0, visibility, (1.0 - fade) * _MainLightShadowParams.x);
+    #else
+        return 1.0;
+    #endif
+}
+
 float3 FogSource(float3 position, float footprint, float3 ambient, float solarPhase, bool cloudShadows)
 {
     float elevation = _VoxelSunDirection.y;
@@ -10,6 +38,7 @@ float3 FogSource(float3 position, float footprint, float3 ambient, float solarPh
         return ambient;
     float sunlight = exp(-min(20.0, FogSunOpticalDepth(position.y, elevation)));
     float visibility = cloudShadows && sunlight > 1e-4 ? FogCloudSunVisibility(position, footprint) : 1.0;
+    visibility *= FogSceneSunVisibility(position);
     return ambient + _WorldFogSun * ((0.25 / PI) * (1.0 - sunlight) * saturate(elevation * 8.0) +
         solarPhase * sunlight * visibility);
 }
@@ -48,7 +77,13 @@ void AccumulateFog(float start, float end, float limit, float cloudDistance, flo
 
 float FogStep(float distance, float enter, float quality, float pixelSpread)
 {
-    return max((192.0 + 2.5 * (distance - enter)) / quality, pixelSpread * distance * 0.5);
+    float travel = distance - enter;
+    float stepSize = 192.0 + 2.5 * travel;
+    #if defined(FOG_SCENE_SHADOWS)
+        // Resolve nearby tree and rock shadows before transitioning to the broad cloud march.
+        stepSize = lerp(24.0 + 1.6 * travel, stepSize, smoothstep(35.0, 120.0, travel));
+    #endif
+    return max(stepSize / quality, pixelSpread * distance * 0.5);
 }
 
 // Share one near-to-far sampling grid for fog on both sides of the cloud.
@@ -64,7 +99,7 @@ float4 MarchFog(float3 origin, float3 ray, float enter, float layerExit, float l
     float pixelProjection = pixelSpread / max(0.06, elevation);
     bool cloudShadows = _VoxelCloudsEnabled > 0.5 && _VoxelCloudCoverage > 0.0;
     float cosine = clamp(dot(ray, _VoxelSunDirection), -1.0, 1.0);
-    float solarPhase = (CloudPhase(cosine, 0.65) * 0.7 + 0.02) * _WorldFogBeamStrength +
+    float solarPhase = (CloudPhase(cosine, 0.65) * 0.85 + 0.24) * _WorldFogBeamStrength +
         0.12 + 0.18 * saturate(elevation);
 
     // Use the same approach as the cloud march: fine near steps, then scale

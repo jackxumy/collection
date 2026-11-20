@@ -47,6 +47,7 @@ namespace Water
 
         private sealed class CloudPass : ScriptableRenderPass
         {
+            private static readonly int ShadowCascadeCount = Shader.PropertyToID("_FogSceneShadowCascades");
             private readonly Material material;
             public RTHandle ColorTarget { get; set; }
 
@@ -65,6 +66,19 @@ namespace Water
             public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData)
             {
                 var commands = CommandBufferPool.Get("World volumetric clouds and fog");
+                int lightIndex = renderingData.lightData.mainLightIndex;
+                int cascades = 0;
+                if (Shader.GetGlobalVector("_WorldFogLayer").z > 0f &&
+                    renderingData.shadowData.supportsMainLightShadows && lightIndex >= 0 &&
+                    renderingData.cameraData.maxShadowDistance > 0f &&
+                    !CoreUtils.IsSceneLightingDisabled(renderingData.cameraData.camera))
+                {
+                    Light light = renderingData.lightData.visibleLights[lightIndex].light;
+                    if (light != null && light.type == LightType.Directional && light.shadows != LightShadows.None &&
+                        renderingData.cullResults.GetShadowCasterBounds(lightIndex, out _))
+                        cascades = renderingData.shadowData.mainLightShadowCascadesCount;
+                }
+                commands.SetGlobalInt(ShadowCascadeCount, cascades);
                 CoreUtils.DrawFullScreen(commands, material);
                 context.ExecuteCommandBuffer(commands);
                 CommandBufferPool.Release(commands);

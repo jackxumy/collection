@@ -31,15 +31,18 @@ float CloudHeight(float altitude)
 float CloudSmoothCurve(float x) { x=saturate(x); return x*x*(3-2*x); }
 float CloudTopCurve(float x) { x=saturate(x)-1; return 1-x*x; }
 float RemapCloudDensity(float v,float a,float b) { return saturate((v-a)/max(b-a,1e-5)); }
-float2 CloudDensities(float3 p,bool detail,float baseMip,float detailMip,float weatherMip)
+float CloudBaseDensity(float3 p, float baseMip, float weatherMip,
+    out float localHeight, out float3 cloudPos, out float3 wind)
 {
     // NUBIS SetCloudPos / SampleDensity, adapted to the world's cloud altitude.
     // The original continuous Perlin-Worley field replaces the cell/ellipsoid mask.
     float height=(p.y-_VoxelCloudLayer.x)/max(_VoxelCloudLayer.y-_VoxelCloudLayer.x,1);
+    localHeight = 0;
+    cloudPos = wind = 0;
     if(height<=0 || height>=1 || _VoxelCloudsEnabled<.5) return 0;
     float scale=4.5*_VoxelCloudLayer.z;
-    float3 cloudPos=p*scale+float3(30*height,0,-12*height);
-    float3 wind=float3(1,_VoxelRain*.1-.05,-.4)*(_VoxelTime*.0005*_VoxelCloudLayer.w);
+    cloudPos=p*scale+float3(30*height,0,-12*height);
+    wind=float3(1,_VoxelRain*.1-.05,-.4)*(_VoxelTime*.0005*_VoxelCloudLayer.w);
     // A weather column controls both occupancy and vertical development.
     float2 weatherUV = p.xz * (scale * 8.5e-5 * _CloudDensityControls.y) + wind.xz + 0.68;
     float4 weather = SAMPLE_TEXTURE3D_LOD(_CloudShapeNoise, sampler_CloudShapeNoise,
@@ -54,7 +57,7 @@ float2 CloudDensities(float3 p,bool detail,float baseMip,float detailMip,float w
     top = lerp(top, 0.40, saturate(-profile));
     top = lerp(top, 1.0, saturate(profile));
     float baseLift = 0.11 * weather.b;
-    float localHeight = (height - baseLift) / (top - baseLift);
+    localHeight = (height - baseLift) / (top - baseLift);
     if (localHeight <= 0.0 || localHeight >= 1.0) return 0;
     float floorFilter = 1.45 * (1.0 - smoothstep(0.035, 0.34, localHeight));
     float4 baseNoise=SAMPLE_TEXTURE3D_LOD(_CloudShapeNoise,sampler_CloudShapeNoise,
@@ -73,15 +76,28 @@ float2 CloudDensities(float3 p,bool detail,float baseMip,float detailMip,float w
     float lowerBody = lerp(CloudTopCurve(localHeight * 1.8), 1.0, saturate(profile) * 0.8);
     baseDensity = saturate(baseDensity * lowerBody);
     baseDensity*=smoothstep(0, _CloudShapeControls.y, localHeight);
-    if(baseDensity<=1e-5 || !detail || _CloudShapeControls.z <= 0.0) return baseDensity.xx;
+    return baseDensity;
+}
+
+float ErodeCloudDensity(float baseDensity, float localHeight, float3 cloudPos, float3 wind, float detailMip)
+{
+    if (baseDensity <= 1e-5 || _CloudShapeControls.z <= 0.0) return baseDensity;
     float3 detailPosition = cloudPos * (0.007 * _CloudShapeControls.w);
-    detailPosition.y *= lerp(1.65, 0.75, saturate(0.5 + profile * 0.5));
+    detailPosition.y *= lerp(1.65, 0.75, saturate(0.5 + _CloudShapeControls.x * 0.5));
     float3 erosion = SAMPLE_TEXTURE3D_LOD(_CloudErosionNoise, sampler_CloudErosionNoise,
         detailPosition + wind*140, detailMip).rgb;
     float erosionHeight = lerp(0.38, 1.0, smoothstep(0.08, 0.55, localHeight));
     float edge = (1-dot(erosion,float3(.625,.25,.125))) * (.21-_VoxelRain*.11) *
         _CloudShapeControls.z * erosionHeight;
-    return float2(baseDensity,RemapCloudDensity(baseDensity,edge,1));
+    return RemapCloudDensity(baseDensity, edge, 1);
+}
+
+float2 CloudDensities(float3 p, bool detail, float baseMip, float detailMip, float weatherMip)
+{
+    float localHeight;
+    float3 cloudPos, wind;
+    float baseDensity = CloudBaseDensity(p, baseMip, weatherMip, localHeight, cloudPos, wind);
+    return float2(baseDensity, detail ? ErodeCloudDensity(baseDensity, localHeight, cloudPos, wind, detailMip) : baseDensity);
 }
 float3 CloudFilterMips(float footprint)
 {
@@ -204,8 +220,9 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
 {
     visibleDistance = maximumDistance;
     float enter, exit;
+    float drawDistance = CloudDrawDistance();
     if (_VoxelCloudsEnabled < 0.5 || _VoxelCloudCoverage <= 0 ||
-        !CloudRayInterval(origin, direction, min(CloudDrawDistance(), maximumDistance), enter, exit))
+        !CloudRayInterval(origin, direction, drawDistance, enter, exit) || maximumDistance <= enter)
         return float4(0, 0, 0, 1);
 
     // The original field has lower densities than the demo actor. Calibrate
@@ -238,6 +255,7 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
     if (_VoxelReflectionPass > 0.5)
         steps = min(steps, 64);
     float segmentStep = (exit - enter) / steps;
+    exit = min(exit, maximumDistance);
     float nearStep = min(segmentStep, max(0.5, (_VoxelCloudLayer.y - _VoxelCloudLayer.x) / steps));
     float distance = enter;
     float transmission = 1.0;
@@ -253,7 +271,9 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
         float3 mips = CloudFilterMips(max(0.72 * footprint, width * 0.28));
         float3 p = origin + direction * center;
         // The uneroded field bounds the detailed density.
-        float probe = CloudDensities(p, false, mips.x, mips.y, mips.z).x;
+        float localHeight;
+        float3 cloudPos, wind;
+        float probe = CloudBaseDensity(p, mips.x, mips.z, localHeight, cloudPos, wind);
         if (probe <= 0.0001)
         {
             distance += min(1.75 * width, exit - distance);
@@ -263,7 +283,7 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
         distance += width;
         float offset = width * 0.3872983346;
         float front = CloudDensities(p - direction * offset, true, mips.x, mips.y, mips.z).y;
-        float middle = CloudDensities(p, true, mips.x, mips.y, mips.z).y;
+        float middle = ErodeCloudDensity(probe, localHeight, cloudPos, wind, mips.y);
         float rear = CloudDensities(p + direction * offset, true, mips.x, mips.y, mips.z).y;
         float density = (front + rear) * (5.0 / 18.0) + middle * (8.0 / 18.0);
         if (density <= 0.0001)
@@ -271,6 +291,8 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
 
         center += offset * (rear - front) * (5.0 / 18.0) / density;
         p = origin + direction * center;
+        density *= 1.0 - smoothstep(drawDistance * .94, drawDistance, center);
+        if (density <= 0.0001) continue;
         float3 directLight = 0.0;
         if (moonWeight < 0.5)
         {

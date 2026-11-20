@@ -10,8 +10,10 @@ Shader "Hidden/Sky/WorldCloudComposite"
 
             HLSLPROGRAM
             #pragma target 3.5
+            #pragma editor_sync_compilation
             #pragma vertex Vert
             #pragma fragment Frag
+            #define FOG_SCENE_SHADOWS
             #include "../Fog/FogVolume.hlsl"
             #include "../../Water/Shore/IslandShore.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
@@ -25,24 +27,24 @@ Shader "Hidden/Sky/WorldCloudComposite"
             {
                 float2 uv = GetNormalizedScreenSpaceUV(positionCS);
                 float rawDepth = SampleSceneDepth(uv);
+                bool hasSurface = rawDepth != UNITY_RAW_FAR_CLIP_VALUE;
                 #if UNITY_REVERSED_Z
-                    bool hasSurface = rawDepth > 0;
                     float surfaceDepth = rawDepth;
-                    const float middleDepth = 0.5;
                 #else
-                    bool hasSurface = rawDepth < 1;
                     float surfaceDepth = lerp(UNITY_NEAR_CLIP_VALUE, 1, rawDepth);
-                    const float middleDepth = (UNITY_NEAR_CLIP_VALUE + 1) * 0.5;
                 #endif
 
                 float3 origin = GetCameraPositionWS();
-                float3 middle = ComputeWorldSpacePosition(uv, middleDepth, UNITY_MATRIX_I_VP);
-                float3 ray = SafeNormalize(middle - origin);
+                // Unproject in view space so the ray does not lose precision
+                // when the near plane is small or the camera is far from world zero.
+                float4 viewNear = mul(UNITY_MATRIX_I_P, ComputeClipSpacePosition(uv, UNITY_NEAR_CLIP_VALUE));
+                float3 viewDirection = viewNear.xyz;
                 if (!IsPerspectiveProjection())
                 {
-                    origin = ComputeWorldSpacePosition(uv, UNITY_NEAR_CLIP_VALUE, UNITY_MATRIX_I_VP);
-                    ray = SafeNormalize(middle - origin);
+                    origin = mul(UNITY_MATRIX_I_V, float4(viewNear.xyz / viewNear.w, 1)).xyz;
+                    viewDirection = float3(0, 0, -1);
                 }
+                float3 ray = normalize(mul((float3x3)UNITY_MATRIX_I_V, viewDirection));
                 float footprint = max(length(ddx(ray)), length(ddy(ray)));
                 float distanceLimit = max(CloudDrawDistance(), WorldFogDistance);
                 float3 surface = hasSurface ? ComputeWorldSpacePosition(uv, surfaceDepth, UNITY_MATRIX_I_VP) : origin;
@@ -53,7 +55,10 @@ Shader "Hidden/Sky/WorldCloudComposite"
                 }
                 if (hasSurface)
                 {
-                    distanceLimit = min(distanceLimit, max(0, dot(surface - origin, ray)));
+                    float distance = IsPerspectiveProjection()
+                        ? LinearEyeDepth(rawDepth, _ZBufferParams) / max(1e-4, -normalize(viewDirection).z)
+                        : dot(surface - origin, ray);
+                    distanceLimit = min(distanceLimit, max(0, distance));
                 }
                 else if (OceanHorizonRay(ray, origin.y))
                 {
