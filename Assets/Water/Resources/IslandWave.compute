@@ -1,0 +1,56 @@
+#pragma kernel Advance
+#include "../TrainWave.hlsl"
+Texture2D<float4> _Bed;
+Texture2D<float2> _State;
+RWTexture2D<float2> _Next;
+float4 _Bounds, _Levels, _Guide, _Wave;
+float4x4 _LocalToWorld;
+float2 _Cell;
+float _Dt, _Clock;
+int _Initialize;
+
+float Depth(int2 cell)
+{
+    uint width, height;
+    _Bed.GetDimensions(width, height);
+    int2 uv = (clamp(cell, 0, 255) + .5) * float2(width,height) / 256;
+    float2 bed = _Bed[uv].rg;
+    return clamp(_Levels.z - (_Levels.x + max(bed.x, bed.y) * _Levels.y), 0, 14);
+}
+
+// Conservative face flux for eta_tt = g div(H grad eta).
+float Flux(int2 p, int2 offset, float h, float eta)
+{
+    int2 q = clamp(p + offset, 0, 255);
+    float other = Depth(q);
+    float face = 2 * h * other / max(.0001, h + other);
+    return face * (_State[q].x - eta);
+}
+
+[numthreads(8,8,1)]
+void Advance(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = id.xy;
+    float h = Depth(p);
+    if (h < .01) { _Next[p] = 0; return; }
+    float2 local = _Bounds.xy + (p + .5) / 256 * _Bounds.zw;
+    float2 xz = mul(_LocalToWorld, float4(local.x,0,local.y,1)).xz;
+    float phase = dot(xz,_Guide.xy) - _Wave.x * _Clock + _Wave.y;
+    float envelope = .5 + .5 * sin(dot(xz, .65 * float2(-_Guide.y,_Guide.x) + .1 * _Guide.xy) + _Wave.y*2.37 - _Wave.x*_Clock*.05);
+    float amp = min(.39*h, max(0,_Wave.z-.001) * (.55 + .79*envelope*envelope) + _Wave.w);
+    float2 target = amp * float2(sin(phase), -_Wave.x*cos(phase));
+    float4 train = SampleWaveTrain(xz, _Clock, 0);
+    target += float2(train.x, -_WaveTrain.z * train.y);
+    target *= min(1, .39*h / max(.001, amp + 1.2*_WaveTrain.w));
+    if (_Initialize) { _Next[p] = target; return; }
+    float2 state = _State[p];
+    float ax = Flux(p,int2(1,0),h,state.x) + Flux(p,int2(-1,0),h,state.x);
+    float az = Flux(p,int2(0,1),h,state.x) + Flux(p,int2(0,-1),h,state.x);
+    state.y += _Dt * 9.81 * dot(float2(ax,az), rcp(_Cell*_Cell));
+    state.y /= 1 + _Dt*(.025 + .12/max(.1,h));
+    state.x += _Dt*state.y;
+    float edge = min(min(p.x,p.y),min(255-p.x,255-p.y));
+    state = lerp(state,target,1-exp(-_Dt*3*(1-smoothstep(0,16,edge))));
+    state.x = clamp(state.x,-.39*h,.39*h);
+    _Next[p] = state;
+}

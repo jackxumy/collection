@@ -22,6 +22,9 @@ int _StepCount;
 float4 _Steps[8];   // position XZ and forward XZ
 float4 _Contacts[8]; // bottom Y, sand strength, water strength, ball radius (0 for a foot)
 float4 _Body;        // center XZ, bottom Y, radius (0 disables scattering)
+float4 _WakeStart;
+float _WakeFraction;
+float _FrameSeconds;
 int _InjectSteps;
 float4 _ScrollOffset;
 
@@ -184,6 +187,18 @@ void StepWater(uint3 id : SV_DispatchThreadID)
     float eta = state.r - dtOverDx * (qEast - qWest + qNorth - qSouth);
     if (_InjectSteps != 0) eta += ContactImpulse(CellPosition(p));
 
+    // Moving pressure dipole: displace water ahead and draw it back astern.
+    float2 travel = _Body.xy - _WakeStart.xy;
+    float distanceMoved = length(travel);
+    if (_Body.w > 0 && distanceMoved > .0001)
+    {
+        float2 center = lerp(_WakeStart.xy,_Body.xy,_WakeFraction);
+        float2 offset = (CellPosition(p)-center) / _Body.w;
+        float along = dot(offset,travel/distanceMoved);
+        float wet = smoothstep(.01,.22,_IslandShoreLevels.z + _Incoming[p].a - _Body.z);
+        eta += wet * min(8,distanceMoved/max(.001,_FrameSeconds)) * _DeltaSeconds *
+            .95 * along * exp(-.9*dot(offset,offset));
+    }
     float sponge = 1.0 - smoothstep(1.0, 32.0, edge);
     float absorb = exp(-9.0 * sponge * sponge * _DeltaSeconds);
     eta = clamp(eta, -min(.12, d * .8), .12);

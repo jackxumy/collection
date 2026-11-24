@@ -92,8 +92,15 @@ namespace Water
             contacts[stepCount++] = new Vector4(contact.y, sand, water, radius);
         }
 
+        private Vector3? previousBottom;
+        private float previousRadius;
         public void SetBody(Vector3 bottom, float radius)
         {
+            Vector3 start = previousBottom ?? bottom;
+            if (radius != previousRadius || (bottom-start).sqrMagnitude > 4f) start = bottom;
+            simulation.SetVector("_WakeStart",new Vector4(start.x,start.z,0,0));
+            previousBottom = bottom;
+            previousRadius = radius;
             simulation.SetVector("_Body", new Vector4(bottom.x, bottom.z, bottom.y, radius));
         }
 
@@ -114,6 +121,9 @@ namespace Water
             simulation.SetVector("_CoastSwellVector", Shader.GetGlobalVector("_CoastSwellVector"));
             simulation.SetTexture(beachKernel, "_IslandShoreField", shore);
             simulation.SetTexture(beachKernel, "_IslandTerrainField", terrain);
+            Texture solution = Shader.GetGlobalTexture("_IslandSolution");
+            simulation.SetTexture(beachKernel, "_IslandSolution", solution != null ? solution : Texture2D.blackTexture);
+            simulation.SetFloat("_IslandSolutionReady", Shader.GetGlobalFloat("_IslandSolutionReady"));
             simulation.SetTexture(beachKernel, "_Previous", beach);
             simulation.SetTexture(beachKernel, "_Result", nextBeach);
             simulation.SetTexture(beachKernel, "_IncomingResult", incoming);
@@ -133,6 +143,8 @@ namespace Water
             simulation.SetTexture(waterKernel, "_Incoming", incoming);
             for (int i = 0; i < substeps; i++)
             {
+                simulation.SetFloat("_WakeFraction", (i + .5f) / substeps);
+                simulation.SetFloat("_FrameSeconds", delta);
                 simulation.SetInt("_InjectSteps", i == 0 && stepCount > 0 ? 1 : 0);
                 simulation.SetTexture(waterKernel, "_WaterState", water);
                 simulation.SetTexture(waterKernel, "_Result", nextWater);

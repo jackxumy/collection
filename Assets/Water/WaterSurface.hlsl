@@ -6,6 +6,8 @@
 #include "../Sky/Fog/AerosolFog.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/CommonLighting.hlsl"
 
+#include "TrainWave.hlsl"
+
 #define WATER_SWELL_COUNT 32
 #define OCEAN_FFT_SIZE 256.0
 TEXTURECUBE(_OceanSkyReflection);
@@ -305,6 +307,7 @@ void displaceSea(inout float3 position, float gridSpacing)
     position += crestDisplacement(crestHeight, gridSpacing, crestDerivative);
     float2 sharpGradient;
     float sharpHeightDerivative, sharpVariance;
+    position.y += SampleWaveTrain(rest, _Time.y, gridSpacing).x;
     position.y += sharpCrestDisplacement(rest, crestHeight, gridSpacing,
         sharpGradient, sharpHeightDerivative, sharpVariance);
 }
@@ -474,6 +477,13 @@ SeaSample evaluateSeaPixel(float2 rest, float3 viewRay, float pixelWidth)
     longerTangentX += crestTangentX;
     longerTangentZ += crestTangentZ;
 
+    float4 train = SampleWaveTrain(rest, _Time.y, pixelWidth);
+    height += train.x;
+    float2 trainSlope = train.zw;
+    tangentX.y += trainSlope.x;
+    tangentZ.y += trainSlope.y;
+    longerTangentX.y += trainSlope.x;
+    longerTangentZ.y += trainSlope.y;
     SeaSample sea;
     sea.normal = SafeNormalize(cross(tangentZ, tangentX));
     // Capillary detail still shapes the solar glints. The broad sky reflection

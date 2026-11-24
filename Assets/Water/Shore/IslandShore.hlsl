@@ -3,6 +3,8 @@
 
 TEXTURE2D(_IslandShoreField);
 SAMPLER(sampler_IslandShoreField);
+TEXTURE2D(_IslandSolution);
+float _IslandSolutionReady;
 TEXTURE2D(_IslandCaustics);
 SAMPLER(sampler_IslandCaustics);
 TEXTURE2D(_IslandTerrainField);
@@ -132,6 +134,16 @@ float IslandSwashHeight(IslandShoreSample shore, ShorePropagation wave)
 {
     // Wet and dry points on a shore-normal transect share one signed
     // driving level, so the bank drops with the water below it.
+    if (_IslandSolutionReady > .5)
+    {
+        // Extend the last wet wave up the bank for the sub-grid swash strip.
+        float2 inward = ShoreInwardNormal(shore.uv);
+        float2 offset = inward * min(0.0, shore.distanceToLand - 2.0);
+        float2 localOffset = mul((float3x3)_WorldToIslandShore,float3(offset.x,0,offset.y)).xz;
+        return clamp(SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_IslandShoreField,
+            shore.uv + localOffset / _IslandShoreBounds.zw,0).r,-.45,.45)
+            * smoothstep(-3.0,-.25,shore.distanceToLand);
+    }
     float amplitude = min(.45, .18 * ShoreIncomingHeight(wave.shoreline));
     return amplitude * sin(wave.swashPhase) * smoothstep(-3.0, -.25, shore.distanceToLand);
 }
@@ -176,11 +188,16 @@ float IslandShoalWeight(IslandShoreSample shore)
 
 float IslandWaveHeight(IslandShoreSample shore, float2 xz, float footprint)
 {
-    ShoreBreaker wave = EvaluateShoreBreaker(shore, xz);
     float depth = _IslandShoreLevels.z - shore.bed;
+    if (_IslandSolutionReady > .5 && depth >= .20)
+        return SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_IslandShoreField,shore.uv,0).r;
+    ShoreBreaker wave = EvaluateShoreBreaker(shore, xz);
     float resolved = ShoreWaveResolution(wave.waveNumber, footprint);
     // The rising bed itself limits runup. A steep bank naturally wets
     // over a much shorter distance than a gently sloping beach.
+    if (_IslandSolutionReady > .5 && depth > .0)
+        return lerp(wave.swash,SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_IslandShoreField,shore.uv,0).r,
+            smoothstep(0,.20,depth));
     return lerp(wave.swash, wave.amplitude * sin(wave.phase), smoothstep(.15, .85, depth)) * resolved;
 }
 
@@ -298,6 +315,8 @@ float3 ShadeIslandFoam(float3 color, float3 position, float2 dx, float2 dy, floa
     float footprint = max(length(dx), length(dy));
     float crestWeight = ShoreWaveResolution(wave.waveNumber * 2.0, footprint);
     float crest = pow(saturate(.5 + .5 * sin(wave.phase + .27)), 3.0);
+    if (_IslandSolutionReady > .5 && depth > .15)
+        crest = smoothstep(0, max(.025,wave.amplitude*.85), SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_IslandShoreField,shore.uv,0).r);
     crest = lerp(.3125, crest, crestWeight);
     float noise = SAMPLE_TEXTURE2D_GRAD(_IslandCaustics, sampler_IslandCaustics,
         position.xz * .30 + float2(_Time.y * .11, -_Time.y * .066), dx * .30, dy * .30).r;

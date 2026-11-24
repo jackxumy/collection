@@ -40,6 +40,5 @@
 .DS_Store
 Thumbs.db
 Desktop.ini
-自动化建模技术路线.md
 
 # Keep Assets, Packages, ProjectSettings, and Unity .meta files in Git.

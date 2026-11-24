@@ -67,7 +67,60 @@ namespace Water
             Bind();
         }
 
-        private void LateUpdate() => Bind();
+        private ComputeShader waveSolver;
+        private RenderTexture state, next;
+        private static readonly int Solution = Shader.PropertyToID("_IslandSolution");
+        private void LateUpdate()
+        {
+            Bind();
+            if (active != this || !Application.isPlaying || shoreField == null || ocean == null ||
+                !ocean.isActiveAndEnabled || !SystemInfo.supportsComputeShaders ||
+                !SystemInfo.SupportsRandomWriteOnRenderTextureFormat(RenderTextureFormat.RGFloat)) return;
+            bool initialize = state == null;
+            if (initialize)
+            {
+                waveSolver = Resources.Load<ComputeShader>("IslandWave");
+                state = WaveTexture();
+                next = WaveTexture();
+            }
+            Vector3 scale = transform.lossyScale;
+            float dx = Mathf.Max(.001f, Mathf.Abs(scale.x) * localBounds.z / 256f);
+            float dz = Mathf.Max(.001f, Mathf.Abs(scale.z) * localBounds.w / 256f);
+            float elapsed = Mathf.Min(Time.deltaTime, .1f);
+            float stable = .65f * Mathf.Min(dx, dz) / Mathf.Sqrt(9.81f * 14f);
+            int steps = Mathf.Max(1, Mathf.CeilToInt(elapsed / stable));
+            float dt = elapsed / steps;
+            waveSolver.SetVector("_Cell", new Vector4(dx, dz, 0, 0));
+            waveSolver.SetVector("_Bounds", localBounds);
+            waveSolver.SetMatrix("_LocalToWorld", transform.localToWorldMatrix);
+            waveSolver.SetVector("_Levels", Shader.GetGlobalVector(LevelsId));
+            waveSolver.SetVector("_Guide", Shader.GetGlobalVector("_CoastSwellVector"));
+            waveSolver.SetVector("_Wave", Shader.GetGlobalVector("_CoastSwell"));
+            waveSolver.SetVector("_WaveTrain", Shader.GetGlobalVector("_WaveTrain"));
+            waveSolver.SetTexture(0, "_Bed", shoreField);
+            waveSolver.SetFloat("_Dt", dt);
+            for (int i = 0; i < steps; i++)
+            {
+                waveSolver.SetInt("_Initialize", initialize && i == 0 ? 1 : 0);
+                waveSolver.SetFloat("_Clock", Time.timeSinceLevelLoad - (steps - 1 - i) * dt);
+                waveSolver.SetTexture(0, "_State", state);
+                waveSolver.SetTexture(0, "_Next", next);
+                waveSolver.Dispatch(0, 32, 32, 1);
+                (state, next) = (next, state);
+            }
+            Shader.SetGlobalTexture(Solution, state);
+            Shader.SetGlobalFloat("_IslandSolutionReady", 1);
+        }
+
+        private static RenderTexture WaveTexture()
+        {
+            var texture = new RenderTexture(256, 256, 0, RenderTextureFormat.RGFloat)
+            {
+                enableRandomWrite = true, wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear
+            };
+            texture.Create();
+            return texture;
+        }
 
         private void Bind()
         {
@@ -95,10 +148,22 @@ namespace Water
         {
             TerrainCallbacks.heightmapChanged -= OnHeightmapChanged;
             ReleaseTerrainField();
+            ReleaseWaveTexture(ref state);
+            ReleaseWaveTexture(ref next);
             if (active != this) return;
             active = null;
+            Shader.SetGlobalFloat("_IslandSolutionReady",0);
             Shader.SetGlobalVector(BoundsId, Vector4.zero);
             Shader.SetGlobalVector(TerrainBoundsId, Vector4.zero);
+        }
+
+        private static void ReleaseWaveTexture(ref RenderTexture texture)
+        {
+            if (texture == null) return;
+            texture.Release();
+            if (Application.isPlaying) Destroy(texture);
+            else DestroyImmediate(texture);
+            texture = null;
         }
 
         private void OnHeightmapChanged(Terrain changed, RectInt region, bool synched)

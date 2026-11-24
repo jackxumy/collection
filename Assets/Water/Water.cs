@@ -15,6 +15,7 @@ namespace Water
         private const int SwellCount = 32;
         private const float Gravity = 9.81f;
         private const float Tau = 2f * Mathf.PI;
+        private const float CrossingSwellAngle = 63f;
         private const float SwellSteepness = 0.28f;
         private const int SkirtRings = 32;
         private const float CenterSpacing = 0.32f;
@@ -89,6 +90,7 @@ namespace Water
         private OceanFFT fft;
         private CommandBuffer fftCommands;
 
+        public bool waveTrains = true;
         public SeaState CurrentSeaState => seaState;
         public float DisplayGain => displayGain;
         public float SwellShare => swellShare;
@@ -242,6 +244,7 @@ namespace Water
 
         private void LateUpdate()
         {
+            if (publishedTrains != waveTrains) Refresh();
             bool hasIsland = IslandShore.TryGetWaterMeshArea(this, out Rect area);
             if (hasIsland != (adaptiveGrid != null) || (hasIsland && area != islandArea))
                 Refresh();
@@ -274,6 +277,7 @@ namespace Water
         {
             RestoreSurfaceMaterial();
             Shader.SetGlobalVector(CoastSwellId, Vector4.zero);
+            Shader.SetGlobalVector("_WaveTrain", Vector4.zero);
             RenderPipelineManager.beginContextRendering -= SimulateFFT;
             fft?.Dispose();
             fft = null;
@@ -282,6 +286,8 @@ namespace Water
             ReleaseMesh();
             adaptiveGrid = null;
         }
+
+        private bool publishedTrains;
 
         private void Refresh()
         {
@@ -322,7 +328,17 @@ namespace Water
                 guide = i;
             }
             Vector4 wave = swellWaves[guide], waveDirection = swellDirections[guide];
-            Shader.SetGlobalVector(CoastSwellId, new Vector4(wave.z, wave.w, heightScale, 0f));
+            publishedTrains = waveTrains;
+            // Align the rows with the secondary swell already present in the spectrum.
+            Vector2 trainDirection = Bearing(heading - CrossingSwellAngle);
+            float trainLength = Mathf.Clamp(.14f * wavelength, 6f, 14f);
+            float trainK = Tau / trainLength;
+            float trainAmplitude = waveTrains ? Mathf.Min(.26f * hs * gain, .22f / trainK) : 0f;
+            Shader.SetGlobalVector("_WaveTrain", new Vector4(trainDirection.x * trainK, trainDirection.y * trainK,
+                Mathf.Sqrt(Gravity * trainK) + trainK * Vector2.Dot(trainDirection, current), trainAmplitude));
+            verticalMargin += 1.2f * trainAmplitude;
+            Shader.SetGlobalVector(CoastSwellId, new Vector4(wave.z, wave.w, heightScale,
+                0f));
             Shader.SetGlobalVector(CoastSwellVectorId, new Vector4(
                 waveDirection.x * wave.y, waveDirection.y * wave.y, waveDirection.x, waveDirection.y));
             fft?.Configure(windSea, heading + windSea.directionOffset);
@@ -439,7 +455,7 @@ namespace Water
                 // the period distribution and total variance supplied by the wave spectrum.
                 bool crossing = i % 4 == 1;
                 float spread = crossing ? 36f : 50f;
-                float bearing = heading + (crossing ? -63f : 0f);
+                float bearing = heading + (crossing ? -CrossingSwellAngle : 0f);
                 Vector2 direction = Bearing(bearing + (random.Next() + random.Next() - 1f) * spread);
                 float omega = angularFrequency + k * Vector2.Dot(direction, current);
                 float orbit = Mathf.Min(amplitude * 0.6f, SwellSteepness / (1.91f * SwellCount * k));
