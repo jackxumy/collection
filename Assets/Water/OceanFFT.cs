@@ -125,19 +125,27 @@ namespace Water
 
         public void Configure(WindSeaSettings settings, float windAngleDegrees)
         {
-            choppiness = settings.choppiness;
-            // Unity world: +X east, +Z north; bearings measured clockwise from north.
+            // Unity bearings are clockwise from +Z.
             float radians = windAngleDegrees * Mathf.Deg2Rad;
             var direction = new Vector2(Mathf.Sin(radians), Mathf.Cos(radians));
+            float speed = Mathf.Max(.5f, settings.windSpeed);
+            float fetchMeters = Mathf.Max(1f, settings.fetchKm) * 1000f;
+            float gamma = Mathf.Max(1f, settings.peakEnhancement);
+            float gain = settings.enabled ? settings.amplitude : 0f;
+            spectrumDirty |= seed != settings.seed || windSpeed != speed || fetch != fetchMeters ||
+                windDirection != direction || peakEnhancement != gamma || amplitude != gain;
             seed = settings.seed;
-            windSpeed = Mathf.Max(0.5f, settings.windSpeed);
-            fetch = Mathf.Max(1f, settings.fetchKm) * 1000f;
+            windSpeed = speed;
+            fetch = fetchMeters;
             windDirection = direction;
-            peakEnhancement = Mathf.Max(1f, settings.peakEnhancement);
-            amplitude = settings.enabled ? settings.amplitude : 0f;
+            peakEnhancement = gamma;
+            amplitude = gain;
+            // Limit horizontal compression as the characteristic steepness k_p H_s grows.
+            float peak = Mathf.Max(.877f * 9.81f / speed, 22f * Mathf.Pow(9.81f * 9.81f / (speed * fetchMeters), 1f/3f));
+            float steepness = peak * peak * settings.SignificantHeight() / 9.81f;
+            choppiness = settings.choppiness / (1f + settings.choppiness * steepness);
             Shader.SetGlobalVector(InvLengthsId, new Vector4(1f / Lengths[0], 1f / Lengths[1], 1f / Lengths[2],
                 settings.enabled ? 1f : 0f));
-            spectrumDirty = true;
         }
 
         public void Simulate(CommandBuffer commands, float time)

@@ -18,9 +18,7 @@
 #include "../TrainWave.hlsl"
 #define PI 3.14159265359
 float _Clock;
-#define _Time float4(0,_Clock,0,0)
-float4 _WaveSettings;
-#include "../OceanIncident.hlsl"
+float _SharpCrestStrength;
 
 Texture2D<float4> _Bed, _Coast, _State, _Forcing;
 RWTexture2D<float4> _Next;
@@ -30,8 +28,7 @@ float4 _TerrainBounds, _IslandTerrainLevels;
 #include "../Shore/IslandTerrainHeight.hlsl"
 globallycoherent RWStructuredBuffer<uint> _Parents;
 SamplerState sampler_Wind0, sampler_Exposure;
-float4 _SwellWaves[32], _SwellDirections[32];
-float4 _Bounds, _Levels, _Wave, _InvLengths, _LocalDirections;
+float4 _Bounds, _Levels, _InvLengths, _LocalDirections;
 float4x4 _LocalToWorld;
 float2 _Cell;
 
@@ -185,34 +182,9 @@ void Incident(uint3 id:SV_DispatchThreadID)
     float2 local=_Bounds.xy+(p+.5)*_Bounds.zw/256;
     float2 xz=mul(_LocalToWorld,float4(local.x,0,local.y,1)).xz;
     float2 vis=_Exposure.SampleLevel(sampler_Exposure,((p+.5)/256+1.5)*.25,0).xy;
-    float swell=0;
-    if(_Wave.w>.5)
-    {
-        float4 w=SampleWaveTrain(xz,_Clock,0);
-        swell=w.x;
-    }
-    else
-    {
-        [loop] for(int j=0;j<32;j++)
-        {
-            float4 w=_SwellWaves[j];
-            float2 direction=_SwellDirections[j].xy;
-            float phase=w.y*dot(xz,direction)-w.z*_Clock+w.w;
-            float sine,cosine;
-            sincos(phase,sine,cosine);
-            float2 gradient;
-            float resolved;
-            float env=swellEnvelope(xz,w,direction,0,gradient,resolved);
-            float shape=sine+dot(swellCrestHarmonics(sine),SwellCrestHarmonics);
-            swell+=w.x*env*shape;
-        }
-    }
-    float2 dx,dz,grad;
-    float variance;
-    float2 uv=windSeaCoordinates(xz,0,dx,dz);
+    float swell=SampleWaveTrain(xz,_Clock,0,_SharpCrestStrength).x;
     float mip=max(0,log2(max(5.5,max(_Cell.x,_Cell.y))*256*_InvLengths.x+1e-6));
-    float wind=_Wind0.SampleLevel(sampler_Wind0,uv*_InvLengths.x,mip).y;
-    wind*=lerp(.68,windEnvelope(xz,0,grad,variance),.6+.4*vis.y)*_InvLengths.w;
+    float wind=_Wind0.SampleLevel(sampler_Wind0,xz*_InvLengths.x,mip).y*_InvLengths.w;
     float2 inlet = float2(Inlet(p,_LocalDirections.xy),Inlet(p,_LocalDirections.zw));
     float sponge = 1-smoothstep(0,14,edge);
     float2 amplitude = float2(swell,wind)*vis;
@@ -221,7 +193,7 @@ void Incident(uint3 id:SV_DispatchThreadID)
     // Match the local finite-depth phase speed at the boundary; the interior
     // evolves its full spectrum independently.
     float h = max(.001,-_Coast[p].z);
-    float2 frequency = max(.01, float2(abs(_Wave.x),sqrt(9.81*_WindPeakK)));
+    float2 frequency = max(.01, float2(abs(_WaveTrain.z),sqrt(9.81*_WindPeakK)));
     float2 deepKh = frequency*frequency*h/9.81;
     float2 kh = sqrt(deepKh*(1+deepKh));
     [unroll] for(int iter=0;iter<3;iter++)
@@ -248,7 +220,10 @@ void ResolveSurface(uint3 id:SV_DispatchThreadID)
     {
         float4 east=CellState(p+int2(1,0)), north=CellState(p+int2(0,1));
         float4 wet=step(.003,float4(west.y,east.y,south.y,north.y));
-        s.x=dot(wet,float4(west.x,east.x,south.x,north.x))/max(1,dot(wet,1));
+        float extended=dot(wet,float4(west.x,east.x,south.x,north.x))/max(1,dot(wet,1));
+        // Interpolation into an empty depression must not lift its surface
+        // above the local bed when the adjacent wet cell is on higher ground.
+        s.x=min(extended,s.x);
     }
     float2 eastNorth = FaceVelocity(p,s.zw);
     float2 westSouth = float2(FaceVelocity(max(0,p-X),west.zw).x,

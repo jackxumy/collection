@@ -13,7 +13,8 @@ Shader "Water"
 
     SubShader
     {
-        Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="Opaque" "Queue"="Geometry" }
+        // Draw the shallow sheet after the sand and opaque shoreline props.
+        Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="Opaque" "Queue"="Geometry+499" }
         Cull Off
         ZWrite On
 
@@ -24,6 +25,7 @@ Shader "Water"
         Pass
         {
             Tags { "LightMode"="UniversalForwardOnly" }
+            Blend SrcAlpha OneMinusSrcAlpha, One OneMinusSrcAlpha
             HLSLPROGRAM
             #pragma target 3.5
             #pragma vertex Vert
@@ -40,7 +42,7 @@ Shader "Water"
                 float2 foamDx = ddx(input.positionWS.xz);
                 float2 foamDy = ddy(input.positionWS.xz);
                 IslandShoreSample shore = SampleIslandShore(input.positionWS);
-                ClipIslandWater(input.positionWS, shore);
+                float shoreOpacity = ClipIslandWater(input.positionWS, shore);
 
                 bool joinSky = OceanHorizonRay(eye, cameraPosition.y);
                 float fade = 0.0;
@@ -62,7 +64,9 @@ Shader "Water"
                 [branch] if (shoaling > 0.0)
                 {
                     float3 shapedNormal = IslandWaveNormal(rest, max(input.shoreSpacing, pixelWidth));
-                    sea.height = lerp(sea.height, IslandWaveHeight(shore), shoaling);
+                    float fine = ShoreWindWeight(shore);
+                    shapedNormal = SafeNormalize(shapedNormal - shapedNormal.y * fine * float3(sea.fineWindSlope.x,0,sea.fineWindSlope.y));
+                    sea.height = lerp(sea.height, IslandWaveHeight(shore) + fine * sea.fineWindHeight, shoaling);
                     sea.normal = SafeNormalize(lerp(sea.normal, shapedNormal, shoaling));
                     sea.reflectionNormal = SafeNormalize(lerp(sea.reflectionNormal, shapedNormal, shoaling));
                 }
@@ -99,7 +103,7 @@ Shader "Water"
                     color = lerp(color, horizon, 0.35 * _HorizonFade *
                         smoothstep(_WaveSettings.w * 0.8, _WaveSettings.w, length(toPixel.xz)));
 
-                return half4(color, 1.0);
+                return half4(color, shoreOpacity);
             }
             ENDHLSL
         }
@@ -142,7 +146,13 @@ Shader "Water"
                 normal *= normal.y < 0.0 ? -1.0 : 1.0;
                 float shoaling = IslandShoalWeight(shore);
                 [branch] if (shoaling > 0.0)
-                    normal = SafeNormalize(lerp(normal, IslandWaveNormal(input.restXZ, max(input.shoreSpacing, pixelWidth)), shoaling));
+                {
+                    float3 solved = IslandWaveNormal(input.restXZ,max(input.shoreSpacing,pixelWidth));
+                    float3 eye = SafeNormalize(input.positionWS - GetCameraPositionWS());
+                    float2 wind = evaluateSeaPixel(input.restXZ,eye,pixelWidth).fineWindSlope * ShoreWindWeight(shore);
+                    solved = SafeNormalize(solved - solved.y * float3(wind.x,0,wind.y));
+                    normal = SafeNormalize(lerp(normal,solved,shoaling));
+                }
                 #if defined(_GBUFFER_NORMALS_OCT)
                     float2 octNormal = PackNormalOctQuadEncode(normal);
                     return half4(PackFloat2To888(saturate(octNormal * 0.5 + 0.5)), 0.0);

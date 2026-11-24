@@ -56,7 +56,7 @@ float2 Gaussian(uint2 index)
 
 float2 WaveVector(int2 index) { return (float2(index) - SIZE / 2) * (TAU / _Length); }
 float Omega(float k) { return sqrt(G * k + SURFACE_TENSION * k * k * k); }
-float PeakOmega() { return 22.0 * pow(max(G * G / (_WindSpeed * _Fetch), 1e-12), 1.0 / 3.0); }
+float PeakOmega() { return max(.877*G/_WindSpeed, 22.0 * pow(max(G * G / (_WindSpeed * _Fetch), 1e-12), 1.0 / 3.0)); }
 
 // Fetch-limited JONSWAP frequency spectrum S(omega), m^2 s.
 float Jonswap(float omega)
@@ -84,7 +84,10 @@ float Spreading(float omega, float cosTheta)
     s = clamp(s, 0.3, 40.0);
     // cos^2s(theta/2) = ((1 + cos theta) / 2)^s; Gamma ratio approximated by (s + 1/4)^-1/2.
     float d = pow(saturate(0.5 + 0.5 * cosTheta), s) * sqrt(s + 0.25) / (2.0 * sqrt(PI_F));
-    return lerp(d, 1.0 / TAU, 0.25);
+    // Fold the opposing lobe downwind. Independent mirrored coefficients
+    // then form a travelling wind sea even at short wavelengths.
+    float opposing = pow(saturate(0.5 - 0.5*cosTheta),s)*sqrt(s+.25)/(2*sqrt(PI_F));
+    return cosTheta > 0 ? d+opposing : (cosTheta == 0 ? d : 0);
 }
 
 float2 InitialAmplitude(int2 index)

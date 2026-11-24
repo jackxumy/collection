@@ -106,7 +106,10 @@ void BulkStep(uint3 id:SV_DispatchThreadID)
               *(_Dt/max(h,_Dt*incoming));
     float eta=_Bulk[p].x;
     float2 sill=_Coast[p].yw;
-    float2 pressure=max(0,eta-sill)-max(0,float2(_Bulk[Grid(p+X)].x,_Bulk[Grid(p+Z)].x)-sill);
+    float2 neighbourEta=float2(_Bulk[Grid(p+X)].x,_Bulk[Grid(p+Z)].x);
+    // Once the upstream surface clears the sill, gravity acts along the
+    // entire free-surface slope, including a thin sheet draining downhill.
+    float2 pressure=(eta-neighbourEta)*step(sill+.00001,max(eta,neighbourEta));
     float2 limit=_Cell/(4*_Dt);
     float2 un=clamp(u+du+_Dt*9.81*pressure/_Cell,-limit,limit);
     float2 donorEta=float2(un.x>=0 ? eta : _Bulk[Grid(p+X)].x,

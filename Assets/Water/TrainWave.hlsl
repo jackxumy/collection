@@ -6,7 +6,7 @@ float4 _WaveTrain;
 // Nearby wavelengths form travelling groups. Keep their angular spread
 // narrow enough to read as rows; each phase advances at its own frequency.
 float4 TrainComponent(float2 xz, float clock, float footprint, float2 k,
-    float omega, float phaseOffset, float amplitude)
+    float omega, float phaseOffset, float amplitude, float crestStrength)
 {
     float2 crossK = float2(-k.y,k.x);
     // A passing packet has finite extent along and across its crest.
@@ -19,14 +19,14 @@ float4 TrainComponent(float2 xz, float clock, float footprint, float2 k,
     sincos(phase,sine,cosine);
     float width = length(k)*footprint;
     float2 gain = amplitude * (1-smoothstep(.65,2.6,width*float2(1,2)));
-    float height = gain.x*cosine + .065*gain.y*(2*cosine*cosine-1);
-    float derivative = -gain.x*sine - .26*gain.y*sine*cosine;
+    float height = gain.x*cosine + .065*crestStrength*gain.y*(2*cosine*cosine-1);
+    float derivative = -gain.x*sine - .26*crestStrength*gain.y*sine*cosine;
     return float4(window*height,(window*derivative + .085*height*windowSlope)*omega,
         window*derivative*k + height*windowSlope*packetK);
 }
 
 // y is the negative time derivative divided by the carrier frequency.
-float4 SampleWaveTrain(float2 xz, float clock, float footprint)
+float4 SampleWaveTrain(float2 xz, float clock, float footprint, float crestStrength)
 {
     if (_WaveTrain.w <= 0) return 0;
     float2 k = _WaveTrain.xy;
@@ -49,7 +49,7 @@ float4 SampleWaveTrain(float2 xz, float clock, float footprint)
         float4 b=bins[i];
         float2 carrier=b.x*(cos(b.y)*k+sin(b.y)*across);
         group+=TrainComponent(xz,clock,footprint,carrier,
-            intrinsic*sqrt(b.x)+drift*b.x*cos(b.y),b.z,b.w);
+            intrinsic*sqrt(b.x)+drift*b.x*cos(b.y),b.z,b.w,crestStrength);
     }
     group *= _WaveTrain.w;
     group.y /= abs(omega)>.001 ? omega : .001;

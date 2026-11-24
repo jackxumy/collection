@@ -117,8 +117,6 @@ namespace Water
             simulation.SetVector("_IslandTerrainBounds", Shader.GetGlobalVector("_IslandTerrainBounds"));
             simulation.SetVector("_IslandTerrainLevels", Shader.GetGlobalVector("_IslandTerrainLevels"));
             simulation.SetMatrix("_WorldToIslandShore", Shader.GetGlobalMatrix("_WorldToIslandShore"));
-            simulation.SetVector("_CoastSwell", Shader.GetGlobalVector("_CoastSwell"));
-            simulation.SetVector("_CoastSwellVector", Shader.GetGlobalVector("_CoastSwellVector"));
             simulation.SetTexture(beachKernel, "_IslandShoreField", shore);
             simulation.SetTexture(beachKernel, "_IslandTerrainField", terrain);
             Texture solution = Shader.GetGlobalTexture("_IslandSolution");

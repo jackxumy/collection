@@ -13,8 +13,6 @@ float4 _IslandTerrainLevels; // terrain world Y, height scale, last heightmap sa
 float4 _IslandShoreBounds;
 float4 _IslandShoreLevels; // island base, island Y scale, sea level, atlas width
 float4x4 _WorldToIslandShore;
-float4 _CoastSwell; // angular frequency, seed phase, sea height scale, train mode
-float4 _CoastSwellVector; // wave vector and unit travel direction
 
 TEXTURE2D(_IslandExposure);
 float2 OceanTransmission(float2 world)
@@ -74,6 +72,11 @@ float4 ShoreState(IslandShoreSample shore)
     return SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,shore.uv,0);
 }
 
+float ShoreWindWeight(IslandShoreSample shore)
+{
+    return smoothstep(.15,1.5,ShoreState(shore).y);
+}
+
 float2 ShoreWorldVelocity(float4 state)
 {
     float2 x = normalize(_WorldToIslandShore[0].xz);
@@ -123,9 +126,9 @@ float SampleTerrainBed(IslandShoreSample shore)
     return TerrainTriangleHeight(uv);
 }
 
-void ClipIslandWater(float3 positionWS, IslandShoreSample shore)
+float ClipIslandWater(float3 positionWS, IslandShoreSample shore)
 {
-    if (shore.coverage <= 0.0) return;
+    if (shore.coverage <= 0.0) return 1.0;
     float bed = max(SampleTerrainBed(shore), shore.rock);
     float visibleLevel = positionWS.y;
     float weight = IslandShoalWeight(shore);
@@ -138,7 +141,9 @@ void ClipIslandWater(float3 positionWS, IslandShoreSample shore)
         float localLevel = _IslandShoreLevels.z + state.x;
         visibleLevel = lerp(visibleLevel, min(visibleLevel,localLevel), weight);
     }
-    clip(visibleLevel - bed - .002);
+    float depth = visibleLevel - bed;
+    clip(depth - .002);
+    return lerp(1.0, smoothstep(.002, .08, depth), shore.coverage);
 }
 
 float IslandCausticPattern(float3 p, float3 light)

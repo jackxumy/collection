@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -12,11 +11,8 @@ namespace Water
     [AddComponentMenu("Water/Water")]
     public sealed class Water : MonoBehaviour
     {
-        private const int SwellCount = 32;
         private const float Gravity = 9.81f;
         private const float Tau = 2f * Mathf.PI;
-        private const float CrossingSwellAngle = 63f;
-        private const float SwellSteepness = 0.28f;
         private const int SkirtRings = 32;
         private const float CenterSpacing = 0.32f;
         private const float DetailRadius = 4.2f;
@@ -50,7 +46,7 @@ namespace Water
             currentToDegrees = 90f
         };
         [SerializeField, Range(0.1f, 16f)] private float displayGain = 1.65f;
-        [Tooltip("Fraction of the displayed height carried by the long-crested Gerstner swell. " +
+        [Tooltip("Fraction of the displayed height carried by the swell wave train. " +
                  "The short-crested wind sea comes from the FFT simulation.")]
         [SerializeField, Range(0f, 1f)] private float swellShare = 0.55f;
         [SerializeField] private WindSeaSettings windSea = new WindSeaSettings();
@@ -59,16 +55,10 @@ namespace Water
         [Tooltip("Flat, per-pixel shaded sea beyond the displaced grid, out to this distance (m).")]
         [SerializeField, Min(0f)] private float horizonDistance = 18000f;
 
-        private static readonly int SwellWavesId = Shader.PropertyToID("_SwellWaves");
-        private static readonly int SwellDirectionsId = Shader.PropertyToID("_SwellDirections");
-        private static readonly int GridSpacingId = Shader.PropertyToID("_GridSpacing");
         private static readonly int WaveSettingsId = Shader.PropertyToID("_WaveSettings");
         private static readonly int WaveHeightScaleId = Shader.PropertyToID("_WaveHeightScale");
-        private static readonly int CoastSwellId = Shader.PropertyToID("_CoastSwell");
         private static readonly int CoastSwellVectorId = Shader.PropertyToID("_CoastSwellVector");
 
-        private readonly Vector4[] swellWaves = new Vector4[SwellCount];
-        private readonly Vector4[] swellDirections = new Vector4[SwellCount];
 
         private MeshFilter meshFilter;
         private MeshRenderer meshRenderer;
@@ -92,7 +82,6 @@ namespace Water
         private OceanFFT fft;
         private CommandBuffer fftCommands;
 
-        public bool waveTrains = true;
         public SeaState CurrentSeaState => seaState;
         public float DisplayGain => displayGain;
         internal float WindSpeed => windSea.windSpeed;
@@ -175,12 +164,15 @@ namespace Water
             surfaceMaterial = null;
         }
 
+        private float coastalCrestStrength;
+
         public void SetSurfaceSettings(SurfaceSettings settings)
         {
             if (meshRenderer == null || properties == null)
                 return;
             meshRenderer.GetPropertyBlock(properties);
-            properties.SetFloat("_SharpCrestStrength", Mathf.Clamp(settings.sharpCrests, 0f, 2f));
+            coastalCrestStrength = Mathf.Clamp(settings.sharpCrests, 0f, 2f);
+            properties.SetFloat("_SharpCrestStrength", coastalCrestStrength);
             properties.SetFloat("_Roughness", Mathf.Clamp(settings.roughness, 0.08f, 0.65f));
             properties.SetFloat("_CapillaryStrength", Mathf.Clamp01(settings.capillary));
             properties.SetFloat("_SubsurfaceStrength", Mathf.Clamp(settings.subsurface, 0f, 12f));
@@ -203,6 +195,7 @@ namespace Water
             meshFilter = GetComponent<MeshFilter>();
             meshRenderer = GetComponent<MeshRenderer>();
             properties = new MaterialPropertyBlock();
+            coastalCrestStrength = meshRenderer.sharedMaterial != null ? GetSurfaceSettings().sharpCrests : 1f;
             CreateFFT();
             Refresh();
         }
@@ -213,25 +206,30 @@ namespace Water
             if (compute == null || !OceanFFT.Supported)
             {
                 Shader.SetGlobalVector("_OceanFFTInvLengths", Vector4.zero);
-                Debug.LogWarning("Ocean FFT unavailable; rendering Gerstner swell only.", this);
+                Debug.LogWarning("Ocean FFT unavailable; rendering swell wave trains only.", this);
                 return;
             }
 
             fft = new OceanFFT(compute);
             fftCommands = new CommandBuffer { name = "Ocean FFT" };
-            RenderPipelineManager.beginContextRendering += SimulateFFT;
+#if UNITY_EDITOR
+            UnityEditor.EditorApplication.update += RequestOceanPreview;
+#endif
         }
 
-        private void SimulateFFT(ScriptableRenderContext context, List<Camera> cameras)
+#if UNITY_EDITOR
+        private double nextPreview;
+        private void RequestOceanPreview()
         {
-            if (fft == null)
-                return;
-            float time = Application.isPlaying ? Time.timeSinceLevelLoad : Time.realtimeSinceStartup;
-            fftCommands.Clear();
-            fft.Simulate(fftCommands, time);
-            context.ExecuteCommandBuffer(fftCommands);
-            fftCommands.Clear();
+            if (Application.isPlaying || UnityEditor.EditorApplication.isPlayingOrWillChangePlaymode ||
+                UnityEditor.EditorApplication.isCompiling || UnityEditor.EditorApplication.isUpdating) return;
+            double now = UnityEditor.EditorApplication.timeSinceStartup;
+            if (now < nextPreview) return;
+            nextPreview = now + 1.0 / 30.0;
+            UnityEditor.EditorApplication.QueuePlayerLoopUpdate();
+            UnityEditor.SceneView.RepaintAll();
         }
+#endif
 
         private void OnValidate()
         {
@@ -243,11 +241,16 @@ namespace Water
         {
             if (dirty)
                 Refresh();
+            float clock = Application.isPlaying ? Time.timeSinceLevelLoad : Time.realtimeSinceStartup;
+            Shader.SetGlobalFloat("_OceanWaveTime", clock);
+            if (fft == null) return;
+            fftCommands.Clear();
+            fft.Simulate(fftCommands, clock);
+            Graphics.ExecuteCommandBuffer(fftCommands);
         }
 
         private void LateUpdate()
         {
-            if (publishedTrains != waveTrains) Refresh();
             bool hasIsland = IslandShore.TryGetWaterMeshArea(this, out Rect area);
             if (hasIsland != (adaptiveGrid != null) || (hasIsland && area != islandArea))
                 Refresh();
@@ -280,9 +283,10 @@ namespace Water
         private void OnDisable()
         {
             RestoreSurfaceMaterial();
-            Shader.SetGlobalVector(CoastSwellId, Vector4.zero);
             Shader.SetGlobalVector("_WaveTrain", Vector4.zero);
-            RenderPipelineManager.beginContextRendering -= SimulateFFT;
+#if UNITY_EDITOR
+            UnityEditor.EditorApplication.update -= RequestOceanPreview;
+#endif
             fft?.Dispose();
             fft = null;
             fftCommands?.Release();
@@ -291,18 +295,15 @@ namespace Water
             adaptiveGrid = null;
         }
 
-        private bool publishedTrains;
 
         private void Refresh()
         {
             dirty = false;
             float hs = seaState.significantWaveHeight;
             float tp = seaState.peakPeriod;
-            List<Bin> bins = ReadSpectrum(seaState.spectrum, ref hs, ref tp);
+            ReadSpectrum(seaState.spectrum, ref hs, ref tp);
             hs = hs > 0f ? hs : 1f;
             tp = tp > 0f ? tp : 6f;
-            if (bins.Count == 0)
-                BuildFallbackSpectrum(bins, tp);
 
             float wavelength = Mathf.Clamp(Gravity * tp * tp / Tau, 8f, 400f);
             float gain = Mathf.Clamp(displayGain, 0.1f, 16f);
@@ -310,46 +311,17 @@ namespace Water
             Vector2 direction = Bearing(heading);
             Vector2 current = Bearing(seaState.currentToDegrees) * Mathf.Max(0f, seaState.currentSpeed);
             float swellHeight = hs * gain * Mathf.Clamp01(swellShare);
-            float verticalMargin = BuildSwell(bins, swellHeight, tp, heading, current);
             float windSeaHeight = windSea.SignificantHeight();
-            // Include the transverse swell envelope, bound harmonics and crest lift.
-            verticalMargin = (verticalMargin * 1.91f * 1.115f + windSeaHeight * 2.05f) * 1.95f;
-            // Two standard deviations of the combined (independent) sea heights.
             float heightScale = 0.5f * Mathf.Sqrt(swellHeight * swellHeight + windSeaHeight * windSeaHeight) + 1e-3f;
-            // Two bounded ridge octaves (1 + 0.34), at material strength up to 2.
-            verticalMargin += heightScale * 2.68f;
-            int guide = 0;
-            float best = float.MaxValue;
             float peakFrequency = Tau / tp;
-            for (int i = 0; i < swellWaves.Length; i++)
-            {
-                float frequency = Mathf.Sqrt(swellWaves[i].y * Gravity);
-                Vector4 travel = swellDirections[i];
-                float score = Mathf.Abs(frequency / peakFrequency - 1f) +
-                    1f - Vector2.Dot(new Vector2(travel.x, travel.y), direction);
-                if (score >= best) continue;
-                best = score;
-                guide = i;
-            }
-            Vector4 wave = swellWaves[guide], waveDirection = swellDirections[guide];
-            publishedTrains = waveTrains;
-            float trainLength = Mathf.Clamp(.14f * wavelength, 6f, 14f);
-            float trainK = Tau / trainLength;
-            float trainAmplitude = Mathf.Min(.42f * swellHeight, .22f / trainK);
+            float trainK = peakFrequency * peakFrequency / Gravity;
+            float trainAmplitude = .85f * swellHeight;
             float trainOmega = Mathf.Sqrt(Gravity * trainK) + trainK * Vector2.Dot(direction, current);
             Vector4 train = new Vector4(direction.x * trainK, direction.y * trainK, trainOmega, trainAmplitude);
-            Shader.SetGlobalVector("_WaveTrain", waveTrains ? train : Vector4.zero);
-
-            // The coast uses the incident wave of the selected swell mode.
-            Vector4 coastVector = waveTrains
-                ? new Vector4(train.x, train.y, direction.x, direction.y)
-                : new Vector4(waveDirection.x * wave.y, waveDirection.y * wave.y, waveDirection.x, waveDirection.y);
-            Vector4 coastWave = waveTrains
-                ? new Vector4(trainOmega, .5f * Mathf.PI, trainAmplitude + .001f, 1f)
-                : new Vector4(wave.z, wave.w, heightScale, 0f);
-            Shader.SetGlobalVector(CoastSwellId, coastWave);
-            Shader.SetGlobalVector(CoastSwellVectorId, coastVector);
-            if (waveTrains) verticalMargin = Mathf.Max(verticalMargin, 1.2f * trainAmplitude);
+            Shader.SetGlobalVector("_WaveTrain", train);
+            Shader.SetGlobalVector(CoastSwellVectorId, new Vector4(train.x, train.y, direction.x, direction.y));
+            // Bound coincident train crests, their second harmonic and the FFT wind sea.
+            float verticalMargin = 2.1f * trainAmplitude + 4f * windSeaHeight;
             Vector2 windDirection = Bearing(heading + windSea.directionOffset);
             Shader.SetGlobalVector("_OceanWindDirection", new Vector4(windDirection.x, windDirection.y, 0, 0));
             fft?.Configure(windSea, heading + windSea.directionOffset);
@@ -374,28 +346,21 @@ namespace Water
             UpdateMeshBounds(halfSize, horizon, verticalMargin);
 
             meshRenderer.GetPropertyBlock(properties);
-            properties.SetVectorArray(SwellWavesId, swellWaves);
-            properties.SetVectorArray(SwellDirectionsId, swellDirections);
             properties.SetVector(WaveSettingsId, new Vector4(direction.x, direction.y, halfSize, horizon));
             properties.SetFloat(WaveHeightScaleId, heightScale);
-            properties.SetFloat(GridSpacingId, 2f * halfSize / Mathf.Clamp(meshSegments, 32, 512));
             meshRenderer.SetPropertyBlock(properties);
         }
 
         internal void BindCoastalSpectrum(ComputeShader shader)
         {
-            shader.SetVectorArray("_SwellWaves", swellWaves);
-            shader.SetVectorArray("_SwellDirections", swellDirections);
-            Vector2 heading = Bearing(seaState.waveFromDegrees + 180f);
-            shader.SetVector("_WaveSettings", new Vector4(heading.x, heading.y, 0, 0));
+            shader.SetFloat("_SharpCrestStrength", coastalCrestStrength);
         }
 
-        private static List<Bin> ReadSpectrum(Spectrum spectrum, ref float hs, ref float tp)
+        private static void ReadSpectrum(Spectrum spectrum, ref float hs, ref float tp)
         {
-            var bins = new List<Bin>();
             if (spectrum == null || !(spectrum.frequencyResolution > 0f) ||
                 spectrum.frequencies == null || spectrum.density == null)
-                return bins;
+                return;
 
             float energy = 0f;
             float peakDensity = 0f;
@@ -412,7 +377,6 @@ namespace Water
                 if (!(binEnergy > 0f) || float.IsInfinity(binEnergy))
                     continue;
 
-                bins.Add(new Bin(frequency, spectrum.frequencyResolution, binEnergy));
                 energy += binEnergy;
                 if (density > peakDensity)
                 {
@@ -421,71 +385,12 @@ namespace Water
                 }
             }
 
-            if (bins.Count > 0)
-            {
-                bins.Sort((a, b) => a.Frequency.CompareTo(b.Frequency));
-                if (!(hs > 0f))
-                    hs = 4f * Mathf.Sqrt(energy);
-                if (!(tp > 0f))
-                    tp = 1f / peakFrequency;
-            }
-
-            return bins;
+            if (!(hs > 0f) && energy > 0f)
+                hs = 4f * Mathf.Sqrt(energy);
+            if (!(tp > 0f) && peakFrequency > 0f)
+                tp = 1f / peakFrequency;
         }
 
-        private static void BuildFallbackSpectrum(List<Bin> bins, float tp)
-        {
-            float peak = 1f / tp;
-            float step = peak / 8f;
-            for (int i = 0; i < 24; i++)
-            {
-                // Pierson–Moskowitz in frequency/peak units. Synthesis only needs relative energy.
-                float ratio = 0.6f + i / 8f;
-                float weight = Mathf.Pow(ratio, -5f) * Mathf.Exp(-1.25f * Mathf.Pow(ratio, -4f));
-                bins.Add(new Bin(peak * ratio, step, weight));
-            }
-        }
-
-        private float BuildSwell(List<Bin> bins, float hs, float tp, float heading, Vector2 current)
-        {
-            double totalEnergy = 0;
-            foreach (Bin bin in bins)
-                totalEnergy += bin.Energy;
-
-            float amplitude = hs * Mathf.Sqrt(2f / SwellCount) / 4f;
-            var random = new WaveRandom(Mathf.Max(1, Mathf.RoundToInt(hs * 1000f + tp * 10f)));
-            int binIndex = 0;
-            double consumed = 0;
-            for (int i = 0; i < SwellCount; i++)
-            {
-                double target = (i + random.Next()) * totalEnergy / SwellCount;
-                while (binIndex < bins.Count - 1 && target > consumed + bins[binIndex].Energy)
-                {
-                    consumed += bins[binIndex].Energy;
-                    binIndex++;
-                }
-
-                Bin bin = bins[binIndex];
-                float frequency = Mathf.Max(0.02f, bin.Frequency +
-                    ((float)((target - consumed) / bin.Energy) - 0.5f) * bin.Width);
-                float angularFrequency = Tau * frequency;
-                float k = angularFrequency * angularFrequency / Gravity;
-                // Give one quarter of the swell energy to a crossing system while preserving
-                // the period distribution and total variance supplied by the wave spectrum.
-                bool crossing = i % 4 == 1;
-                float spread = crossing ? 36f : 50f;
-                float bearing = heading + (crossing ? -CrossingSwellAngle : 0f);
-                Vector2 direction = Bearing(bearing + (random.Next() + random.Next() - 1f) * spread);
-                float omega = angularFrequency + k * Vector2.Dot(direction, current);
-                float orbit = Mathf.Min(amplitude * 0.6f, SwellSteepness / (1.91f * SwellCount * k));
-                swellWaves[i] = new Vector4(amplitude, k, omega, random.Next() * Tau);
-                swellDirections[i] = new Vector4(direction.x, direction.y, orbit, 0f);
-            }
-
-            return amplitude * SwellCount;
-        }
-
-        // Unity world convention for this ocean: +X is east and +Z is north.
         private static Vector2 Bearing(float degrees)
         {
             float radians = degrees * Mathf.Deg2Rad;
@@ -669,36 +574,6 @@ namespace Water
             else
                 DestroyImmediate(mesh);
             mesh = null;
-        }
-
-        private readonly struct Bin
-        {
-            public readonly float Frequency;
-            public readonly float Width;
-            public readonly float Energy;
-
-            public Bin(float frequency, float width, float energy)
-            {
-                Frequency = frequency;
-                Width = width;
-                Energy = energy;
-            }
-        }
-
-        private struct WaveRandom
-        {
-            private long seed;
-
-            public WaveRandom(int seed)
-            {
-                this.seed = 1L + (seed - 1L) % 2147483646L;
-            }
-
-            public float Next()
-            {
-                seed = seed * 16807L % 2147483647L;
-                return (float)(seed / 2147483647.0);
-            }
         }
     }
 }

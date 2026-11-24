@@ -130,7 +130,6 @@ namespace Water
             waveSolver.SetVector("_Bounds", localBounds);
             waveSolver.SetMatrix("_LocalToWorld", transform.localToWorldMatrix);
             waveSolver.SetVector("_Levels", Shader.GetGlobalVector(LevelsId));
-            waveSolver.SetVector("_Wave", Shader.GetGlobalVector("_CoastSwell"));
             waveSolver.SetVector("_WaveTrain", Shader.GetGlobalVector("_WaveTrain"));
             Vector4 guide = Shader.GetGlobalVector("_CoastSwellVector");
             Vector4 wind = Shader.GetGlobalVector("_OceanWindDirection");

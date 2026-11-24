@@ -242,7 +242,6 @@ MonoBehaviour:
   meshSegments: 384
   followCamera: {fileID: 330585546}
   horizonDistance: 18000
-  waveTrains: 1
 --- !u!1 &330585543
 GameObject:
   m_ObjectHideFlags: 0
@@ -645,7 +644,7 @@ PrefabInstance:
     - target: {fileID: 5703364776733753794, guid: 890419c784511cc46ba00b807533161d,
         type: 3}
       propertyPath: m_LocalPosition.y
-      value: -1
+      value: 0
       objectReference: {fileID: 0}
     - target: {fileID: 5703364776733753794, guid: 890419c784511cc46ba00b807533161d,
         type: 3}

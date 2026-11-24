@@ -275,7 +275,6 @@ namespace Water
                 water.ToggleWireframe();
             GUI.enabled = controlsEnabled;
             GUI.changed = false;
-            Toggle("涌浪排成波列", ref water.waveTrains);
             Foldout("涌浪", ref swellOpen);
             if (swellOpen)
             {
@@ -308,7 +307,7 @@ namespace Water
             Foldout("尖峰与材质", ref surfaceOpen);
             if (surfaceOpen)
             {
-                Slider("局部尖峰强度", ref surface.sharpCrests, 0f, 2f);
+                Slider("涌浪波峰锐度", ref surface.sharpCrests, 0f, 2f);
                 Slider("反射粗糙度", ref surface.roughness, 0.08f, 0.65f);
                 Slider("细小波纹", ref surface.capillary, 0f, 1f);
                 Slider("浪尖透光", ref surface.subsurface, 0f, 12f);
