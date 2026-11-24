@@ -1,56 +1,250 @@
 #pragma kernel Advance
+#pragma kernel Flow
+#pragma kernel ResolveSurface
+#pragma kernel BuildCoast
+#pragma kernel Incident
+#pragma kernel BuildExposure
 #include "../TrainWave.hlsl"
-Texture2D<float4> _Bed;
-Texture2D<float2> _State;
-RWTexture2D<float2> _Next;
-float4 _Bounds, _Levels, _Guide, _Wave;
+#define PI 3.14159265359
+float _Clock;
+#define _Time float4(0,_Clock,0,0)
+float4 _WaveSettings;
+#include "../OceanIncident.hlsl"
+
+Texture2D<float4> _Bed, _Coast, _State, _Forcing;
+RWTexture2D<float4> _Next;
+Texture2D<float4> _Wind0, _Exposure;
+Texture2D<float> _Terrain;
+SamplerState sampler_Terrain;
+float4 _TerrainBounds, _TerrainLevels;
+SamplerState sampler_Wind0, sampler_Exposure;
+float4 _SwellWaves[32], _SwellDirections[32];
+float4 _Bounds, _Levels, _Wave, _InvLengths, _LocalDirections;
 float4x4 _LocalToWorld;
 float2 _Cell;
-float _Dt, _Clock;
+float _CarrierK;
+float _Dt;
 int _Initialize;
 
-float Depth(int2 cell)
+float Depth(int2 p)
 {
-    uint width, height;
-    _Bed.GetDimensions(width, height);
-    int2 uv = (clamp(cell, 0, 255) + .5) * float2(width,height) / 256;
-    float2 bed = _Bed[uv].rg;
-    return clamp(_Levels.z - (_Levels.x + max(bed.x, bed.y) * _Levels.y), 0, 14);
+    uint w,h;
+    _Bed.GetDimensions(w,h);
+    int2 ij = (clamp(p,0,255)+.5)*float2(w,h)/256;
+    float2 bed = _Bed[ij].rg;
+    return _Levels.z - (_Levels.x + max(bed.x,bed.y)*_Levels.y);
 }
 
-// Conservative face flux for eta_tt = g div(H grad eta).
-float Flux(int2 p, int2 offset, float h, float eta)
+// The exposure atlas covers four terrain widths. Clip each fetch ray to the
+// bathymetry before marching, including for samples beyond the solver grid.
+float FetchTransmission(float2 p, float2 direction, float recovery)
 {
-    int2 q = clamp(p + offset, 0, 255);
-    float other = Depth(q);
-    float face = 2 * h * other / max(.0001, h + other);
-    return face * (_State[q].x - eta);
+    float2 ray = direction / _Cell;
+    float2 safe = float2(ray.x<0?-1:1,ray.y<0?-1:1)*max(abs(ray),1e-7);
+    float2 a = p/safe, b = (p-256)/safe;
+    float entry = max(0,max(min(a.x,b.x),min(a.y,b.y)));
+    float exitDist = min(max(a.x,b.x),max(a.y,b.y));
+    float stepLength = 1.25/max(length(ray),1e-5);
+    [loop] for(float t=entry+.01; t<exitDist; t+=stepLength)
+    {
+        if(Depth(int2(p-t*ray))<.01)
+            return 1-exp(-t/recovery);
+    }
+    return 1;
+}
+
+float DirectionalExposure(float2 p, float2 direction, float spread, float recovery)
+{
+    float2 side = float2(-direction.y,direction.x);
+    float energy=0;
+    [loop] for(int i=-4;i<=4;i++)
+    {
+        float angle = i*spread*.25;
+        float weight = 5-abs(i);
+        float2 heading = cos(angle)*direction+sin(angle)*side;
+        energy += weight*FetchTransmission(p,heading,recovery);
+    }
+    return sqrt(saturate(energy/25));
 }
 
 [numthreads(8,8,1)]
-void Advance(uint3 id : SV_DispatchThreadID)
+void BuildExposure(uint3 id:SV_DispatchThreadID)
 {
-    int2 p = id.xy;
-    float h = Depth(p);
-    if (h < .01) { _Next[p] = 0; return; }
-    float2 local = _Bounds.xy + (p + .5) / 256 * _Bounds.zw;
-    float2 xz = mul(_LocalToWorld, float4(local.x,0,local.y,1)).xz;
-    float phase = dot(xz,_Guide.xy) - _Wave.x * _Clock + _Wave.y;
-    float envelope = .5 + .5 * sin(dot(xz, .65 * float2(-_Guide.y,_Guide.x) + .1 * _Guide.xy) + _Wave.y*2.37 - _Wave.x*_Clock*.05);
-    float amp = min(.39*h, max(0,_Wave.z-.001) * (.55 + .79*envelope*envelope) + _Wave.w);
-    float2 target = amp * float2(sin(phase), -_Wave.x*cos(phase));
-    float4 train = SampleWaveTrain(xz, _Clock, 0);
-    target += float2(train.x, -_WaveTrain.z * train.y);
-    target *= min(1, .39*h / max(.001, amp + 1.2*_WaveTrain.w));
-    if (_Initialize) { _Next[p] = target; return; }
-    float2 state = _State[p];
-    float ax = Flux(p,int2(1,0),h,state.x) + Flux(p,int2(-1,0),h,state.x);
-    float az = Flux(p,int2(0,1),h,state.x) + Flux(p,int2(0,-1),h,state.x);
-    state.y += _Dt * 9.81 * dot(float2(ax,az), rcp(_Cell*_Cell));
-    state.y /= 1 + _Dt*(.025 + .12/max(.1,h));
-    state.x += _Dt*state.y;
-    float edge = min(min(p.x,p.y),min(255-p.x,255-p.y));
-    state = lerp(state,target,1-exp(-_Dt*3*(1-smoothstep(0,16,edge))));
-    state.x = clamp(state.x,-.39*h,.39*h);
-    _Next[p] = state;
+    float2 p = ((float2(id.xy)+.5)/256*4-1.5)*256;
+    float span = max(_Cell.x,_Cell.y)*256;
+    float swell = DirectionalExposure(p,_LocalDirections.xy,.56,span*.72);
+    float wind = DirectionalExposure(p,_LocalDirections.zw,.82,span*.22);
+    _Next[id.xy] = float4(lerp(swell,wind,.20),lerp(wind,swell,.30),0,0);
+}
+
+[numthreads(8,8,1)]
+void BuildCoast(uint3 id:SV_DispatchThreadID)
+{
+    int2 p=id.xy;
+    float stillDepth = Depth(p);
+    float2 local = _Bounds.xy + (p+.5)*_Bounds.zw/256;
+    float2 uv = (local-_TerrainBounds.xy)/max(.001,_TerrainBounds.zw);
+    if (_TerrainBounds.z>0 && all(uv>=0) && all(uv<=1))
+    {
+        float2 sampleUV = (uv*_TerrainLevels.z+.5)/(_TerrainLevels.z+1);
+        float terrain = _TerrainLevels.x+_TerrainLevels.y*_Terrain.SampleLevel(sampler_Terrain,sampleUV,0);
+        uint width,height;
+        _Bed.GetDimensions(width,height);
+        float reef = _Levels.x+_Levels.y*_Bed[int2((p+.5)*float2(width,height)/256)].g;
+        stillDepth = _Levels.z-max(terrain,reef);
+    }
+    float h = max(0, stillDepth);
+    // Carrier mobility c^2/g from omega^2=g*k*tanh(k*h). It approaches
+    // the physical water depth on the beach and 1/kDeep in the open sea.
+    float kDeep = _CarrierK;
+    float kh = sqrt(kDeep*h + kDeep*kDeep*h*h);
+    [unroll] for(int i=0;i<4;i++)
+    {
+        float t=tanh(kh);
+        kh -= (kh*t-kDeep*h)/max(.00001,t+kh*(1-t*t));
+    }
+    float t = tanh(kh);
+    float2 exposure = _Exposure.SampleLevel(sampler_Exposure,((float2(p)+.5)/256+1.5)*.25,0).xy;
+    _Next[p]=float4(exposure,-stillDepth,t*t/kDeep);
+}
+
+float Inlet(int2 p,float2 direction)
+{
+    float2 low=1-smoothstep(0,14,float2(p));
+    float2 high=1-smoothstep(0,14,255-float2(p));
+    return saturate(dot(low,max(direction,0))+dot(high,max(-direction,0)));
+}
+
+[numthreads(8,8,1)]
+void Incident(uint3 id:SV_DispatchThreadID)
+{
+    int2 p=id.xy;
+    float edge=min(min(p.x,p.y),min(255-p.x,255-p.y));
+    if(!_Initialize && edge>=14){_Next[p]=0;return;}
+    float2 local=_Bounds.xy+(p+.5)*_Bounds.zw/256;
+    float2 xz=mul(_LocalToWorld,float4(local.x,0,local.y,1)).xz;
+    float2 vis=_Coast[p].xy;
+    float swell=0;
+    if(_Wave.w>.5)
+    {
+        float4 w=SampleWaveTrain(xz,_Clock,0);
+        swell=w.x;
+    }
+    else
+    {
+        [loop] for(int j=0;j<32;j++)
+        {
+            float4 w=_SwellWaves[j];
+            float2 direction=_SwellDirections[j].xy;
+            float phase=w.y*dot(xz,direction)-w.z*_Clock+w.w;
+            float sine,cosine;
+            sincos(phase,sine,cosine);
+            float2 gradient;
+            float resolved;
+            float env=swellEnvelope(xz,w,direction,0,gradient,resolved);
+            float shape=sine+dot(swellCrestHarmonics(sine),SwellCrestHarmonics);
+            swell+=w.x*env*shape;
+        }
+    }
+    float2 dx,dz,grad;
+    float variance;
+    float2 uv=windSeaCoordinates(xz,0,dx,dz);
+    float mip=max(0,log2(max(5.5,max(_Cell.x,_Cell.y))*256*_InvLengths.x+1e-6));
+    float wind=_Wind0.SampleLevel(sampler_Wind0,uv*_InvLengths.x,mip).y;
+    wind*=lerp(.68,windEnvelope(xz,0,grad,variance),.6+.4*vis.y)*_InvLengths.w;
+    float2 inlet = float2(Inlet(p,_LocalDirections.xy),Inlet(p,_LocalDirections.zw));
+    float sponge = 1-smoothstep(0,14,edge);
+    float2 amplitude = float2(swell,wind)*vis;
+    amplitude *= _Initialize ? smoothstep(.25,2,-_Coast[p].z) : inlet/max(sponge,.0001);
+    float c = sqrt(9.81/max(.10,_Coast[p].w));
+    _Next[p]=float4(amplitude.x+amplitude.y,sponge,
+        c*(amplitude.x*_LocalDirections.xy+amplitude.y*_LocalDirections.zw));
+}
+
+// State: relative surface elevation, water column, positive-X/Z face velocities.
+// Each face has one oriented discharge shared by its two adjacent cells.
+Texture2D<float4> _Faces;
+float4 CellState(int2 p) { return _State[clamp(p,0,255)]; }
+
+float2 FaceDischarge(int2 p, int axis, float4 s, float advectedSpeed)
+{
+    int2 q=p+(axis==0 ? int2(1,0) : int2(0,1));
+    if(q[axis]>255) return 0;
+    float4 other=_State[q];
+    float sill=max(_Coast[p].z,_Coast[q].z);
+    float left=max(0,s.x-sill), right=max(0,other.x-sill);
+    float speed=advectedSpeed+9.81*_Dt*(left-right)/_Cell[axis];
+    speed/=1+_Dt*.018/max(.02,max(left,right));
+    float4 target=_Forcing[p];
+    speed=lerp(speed,target[axis+2],1-exp(-4*_Dt*target.y));
+    float limit=.24*_Cell[axis]/max(.00001,_Dt);
+    speed=clamp(speed,-limit,limit);
+    bool forward=speed>=0;
+    float head=forward ? left : right;
+    float4 donor=forward ? _Coast[p] : _Coast[q];
+    float eta=forward ? s.x : other.x;
+    // At a step only the water above the higher bed can cross. A dry
+    // receiver opens as soon as the donor overtops its bed.
+    float mobile=min(head,max(0,donor.w+eta-max(0,donor.z)));
+    speed = mobile>0 ? speed : 0;
+    return float2(mobile*speed,speed);
+}
+
+[numthreads(8,8,1)]
+void Flow(uint3 id:SV_DispatchThreadID)
+{
+    int2 p=id.xy;
+    float4 s=_State[p];
+    float2 v=s.zw;
+    float2 west=CellState(p-int2(1,0)).zw, east=CellState(p+int2(1,0)).zw;
+    float2 south=CellState(p-int2(0,1)).zw, north=CellState(p+int2(0,1)).zw;
+    // Upwind transport of each staggered velocity by the flow at that face.
+    float2 ux=float2(v.x,.25*(v.x+west.x+north.x+CellState(p+int2(-1,1)).z));
+    float2 uz=float2(.25*(v.y+south.y+east.y+CellState(p+int2(1,-1)).w),v.y);
+    v-=_Dt*((max(ux,0)*(v-west)+min(ux,0)*(east-v))/_Cell.x
+           +(max(uz,0)*(v-south)+min(uz,0)*(north-v))/_Cell.y);
+    float2 eastFace = FaceDischarge(p,0,s,v.x);
+    float2 northFace = FaceDischarge(p,1,s,v.y);
+    _Next[p]=float4(eastFace.x,northFace.x,eastFace.y,northFace.y);
+}
+
+[numthreads(8,8,1)]
+void Advance(uint3 id:SV_DispatchThreadID)
+{
+    int2 p=id.xy;
+    float bed=_Coast[p].z;
+    float4 target=_Forcing[p];
+    if(_Initialize)
+    {
+        float h=max(0,target.x-bed);
+        _Next[p]=float4(bed+h,h,h>.001 ? target.zw : float2(0,0));
+        return;
+    }
+    float4 faces=_Faces[p];
+    float west=p.x>0 ? _Faces[max(p-int2(1,0),0)].x : 0;
+    float south=p.y>0 ? _Faces[max(p-int2(0,1),0)].y : 0;
+    float h=max(0,_State[p].y-_Dt*dot(faces.xy-float2(west,south),rcp(_Cell)));
+    // Open-boundary relaxation supplies incident water and absorbs outgoing waves.
+    if(target.y>0 && bed<0)
+        h=lerp(h,max(0,target.x-bed),1-exp(-4*_Dt*target.y));
+    _Next[p]=float4(bed+h,h,faces.zw);
+}
+
+// Extend surface elevation one cell across the wet edge for rasterization.
+// Dry cliff tops otherwise pull the last wet triangles vertically up a reef.
+// The unmodified water column controls clipping and all subsequent time steps.
+[numthreads(8,8,1)]
+void ResolveSurface(uint3 id:SV_DispatchThreadID)
+{
+    int2 p=id.xy;
+    float4 s=_State[p];
+    float4 west=CellState(p-int2(1,0)), south=CellState(p-int2(0,1));
+    if(s.y<=.003)
+    {
+        float4 east=CellState(p+int2(1,0)), north=CellState(p+int2(0,1));
+        float4 wet=step(.003,float4(west.y,east.y,south.y,north.y));
+        s.x=dot(wet,float4(west.x,east.x,south.x,north.x))/max(1,dot(wet,1));
+    }
+    s.zw=.5*(s.zw+float2(west.z,south.w));
+    _Next[p]=s;
 }

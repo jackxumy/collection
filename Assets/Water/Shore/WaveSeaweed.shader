@@ -35,15 +35,13 @@ Shader "Water/Wave Seaweed"
             IslandShoreSample shore = SampleIslandShore(at);
             if (shore.coverage <= 0.0 || blade <= 0.0) return positionOS;
 
-            float depth = _IslandShoreLevels.z - at.y;
-            float submerged = smoothstep(-.08, .20, depth);
-            ShorePropagation wave = EvaluateShorePropagation(shore, at.xz);
-            float phase = wave.phase;
-            float2 travel = wave.direction;
-            float2 across = float2(-travel.y, travel.x);
-            float strength = submerged * shore.coverage * exp2(-max(depth, 0.0) / 7.5)
-                * saturate(_CoastSwell.z * 1.7);
-            float2 flow = travel * cos(phase) + across * (.24 * sin(phase + .75));
+            if (_IslandSolutionReady < .5) return positionOS;
+            float4 state = ShoreState(shore);
+            float depth = _IslandShoreLevels.z + state.x - at.y;
+            float strength = smoothstep(0,.2,depth) * smoothstep(.003,.05,state.y)
+                * shore.coverage * exp2(-max(depth,0.0)/7.5);
+            float2 velocity = ShoreWorldVelocity(state);
+            float2 flow = velocity / (1+length(velocity));
             float2 sway = flow * (strength * _SeaweedBend * blade * blade);
             return positionOS + TransformWorldToObjectDir(float3(sway.x, 0, sway.y), false);
         }

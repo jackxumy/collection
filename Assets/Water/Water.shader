@@ -62,8 +62,9 @@ Shader "Water"
                 [branch] if (shoaling > 0.0)
                 {
                     float3 shapedNormal = IslandWaveNormal(rest, max(input.shoreSpacing, pixelWidth));
-                    sea.normal = SafeNormalize(lerp(sea.normal, shapedNormal, shoaling * .85));
-                    sea.reflectionNormal = SafeNormalize(lerp(sea.reflectionNormal, shapedNormal, shoaling * .65));
+                    sea.height = lerp(sea.height, IslandWaveHeight(shore), shoaling);
+                    sea.normal = SafeNormalize(lerp(sea.normal, shapedNormal, shoaling));
+                    sea.reflectionNormal = SafeNormalize(lerp(sea.reflectionNormal, shapedNormal, shoaling));
                 }
                 float interactionFoam = SampleShoreWater(input.positionWS.xz).y;
                 float2 rippleSlope = 0.0;

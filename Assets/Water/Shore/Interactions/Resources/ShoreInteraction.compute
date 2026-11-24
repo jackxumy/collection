@@ -63,15 +63,13 @@ void UpdateBeach(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    float2 terrain = SampleTerrainBoundary(shore);
-    float eta = IslandWaveHeight(shore, xz, 0.0);
-    float wave = sea + eta;
-    float surface = ShoreVisibleLevel(wave, xz, shore, terrain.y);
-    float depth = surface - max(terrain.x, terrain.y) - .025;
+    float terrain = SampleTerrainBed(shore);
+    float4 state = _IslandSolutionReady > .5 ? ShoreState(shore) : float4(0,max(0,sea-shore.bed),0,0);
+    float eta = state.x;
+    float surface = sea + eta;
+    float depth = min(state.y, surface - max(terrain,shore.rock)) - .003;
     float bare = clamp(depth, 0.0, 2.5);
-    // The baked reef crest raises the local bottom. Surfacing geometry
-    // closes the cell; submerged geometry reduces its face conductance.
-    float effective = min(bare, max(0.0, wave - shore.rock - .025));
+    float effective = bare;
     [branch] if (_Body.w > 0.0 && effective > 0.0)
     {
         float radius = _Body.w;
@@ -80,7 +78,7 @@ void UpdateBeach(uint3 id : SV_DispatchThreadID)
         float blockage = (1.0 - smoothstep(radius * .55, radius, distanceToBody)) * submergedBody;
         effective *= 1.0 - blockage;
     }
-    float submerged = smoothstep(-.012, .055, depth);
+    float submerged = smoothstep(0, .055, depth);
     float2 history = _Previous[id.xy].rg;
     float wetness = max(history.r * exp(-.13 * _DeltaSeconds), submerged);
     float print = history.g * exp(-(.055 + submerged * 4.8) * _DeltaSeconds);
@@ -88,7 +86,7 @@ void UpdateBeach(uint3 id : SV_DispatchThreadID)
     {
         float4 step = _Steps[i];
         float4 contact = _Contacts[i];
-        if (contact.y <= 0.0 || abs(contact.x - terrain.x) > .16) continue;
+        if (contact.y <= 0.0 || abs(contact.x - terrain) > .16) continue;
         float2 offset = xz - step.xy;
         if (dot(offset, offset) > max(.05, contact.w * contact.w)) continue;
         float2 forward = step.zw;
@@ -102,12 +100,8 @@ void UpdateBeach(uint3 id : SV_DispatchThreadID)
     }
 
     _Result[id.xy] = float4(wetness, print, effective, bare);
-    ShorePropagation incident = EvaluateShorePropagation(shore, xz);
-    // Couple the long-wave component within the linear disturbance budget.
-    float2 crossWind = float2(-incident.direction.y, incident.direction.x);
-    float chop = sin(dot(xz, 3.2 * incident.direction + 1.8 * crossWind) - 5.8 * _Time.y);
-    float incidentHeight = .10 * tanh(eta / .14) + .022 * saturate(_CoastSwell.z * 2.5) * chop;
-    float2 incomingFlux = incident.direction * (incidentHeight * sqrt(9.81 * bare));
+    float incidentHeight = .10 * tanh(eta / .14);
+    float2 incomingFlux = bare * ShoreWorldVelocity(state);
     _IncomingResult[id.xy] = float4(incidentHeight, incomingFlux, surface - sea);
 }
 

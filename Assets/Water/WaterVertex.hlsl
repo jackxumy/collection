@@ -32,7 +32,7 @@ Varyings Vert(float3 positionOS : POSITION, float2 gridSample : TEXCOORD0)
         displaceSea(displaced, max(gridSample.x, 0.01));
         position = lerp(rest, displaced, weight);
     }
-    ShapeIslandWave(rest, SampleIslandShore(rest), shoreSpacing, position);
+    ShapeIslandWave(rest, SampleIslandShore(rest), position);
     position.y += SampleShoreWater(position.xz).x * (1.0 - smoothstep(.15, .42, shoreSpacing));
     output.positionWS = position;
     output.restXZ = rest.xz;

@@ -93,6 +93,7 @@ namespace Water
         public bool waveTrains = true;
         public SeaState CurrentSeaState => seaState;
         public float DisplayGain => displayGain;
+        internal float WindSpeed => windSea.windSpeed;
         public float SwellShare => swellShare;
         internal bool IsWireframe => wireframeMaterial != null;
         internal bool CanShowWireframe => SystemInfo.supportsGeometryShaders;
@@ -329,18 +330,25 @@ namespace Water
             }
             Vector4 wave = swellWaves[guide], waveDirection = swellDirections[guide];
             publishedTrains = waveTrains;
-            // Align the rows with the secondary swell already present in the spectrum.
-            Vector2 trainDirection = Bearing(heading - CrossingSwellAngle);
             float trainLength = Mathf.Clamp(.14f * wavelength, 6f, 14f);
             float trainK = Tau / trainLength;
-            float trainAmplitude = waveTrains ? Mathf.Min(.26f * hs * gain, .22f / trainK) : 0f;
-            Shader.SetGlobalVector("_WaveTrain", new Vector4(trainDirection.x * trainK, trainDirection.y * trainK,
-                Mathf.Sqrt(Gravity * trainK) + trainK * Vector2.Dot(trainDirection, current), trainAmplitude));
-            verticalMargin += 1.2f * trainAmplitude;
-            Shader.SetGlobalVector(CoastSwellId, new Vector4(wave.z, wave.w, heightScale,
-                0f));
-            Shader.SetGlobalVector(CoastSwellVectorId, new Vector4(
-                waveDirection.x * wave.y, waveDirection.y * wave.y, waveDirection.x, waveDirection.y));
+            float trainAmplitude = Mathf.Min(.42f * swellHeight, .22f / trainK);
+            float trainOmega = Mathf.Sqrt(Gravity * trainK) + trainK * Vector2.Dot(direction, current);
+            Vector4 train = new Vector4(direction.x * trainK, direction.y * trainK, trainOmega, trainAmplitude);
+            Shader.SetGlobalVector("_WaveTrain", waveTrains ? train : Vector4.zero);
+
+            // The coast uses the incident wave of the selected swell mode.
+            Vector4 coastVector = waveTrains
+                ? new Vector4(train.x, train.y, direction.x, direction.y)
+                : new Vector4(waveDirection.x * wave.y, waveDirection.y * wave.y, waveDirection.x, waveDirection.y);
+            Vector4 coastWave = waveTrains
+                ? new Vector4(trainOmega, .5f * Mathf.PI, trainAmplitude + .001f, 1f)
+                : new Vector4(wave.z, wave.w, heightScale, 0f);
+            Shader.SetGlobalVector(CoastSwellId, coastWave);
+            Shader.SetGlobalVector(CoastSwellVectorId, coastVector);
+            if (waveTrains) verticalMargin = Mathf.Max(verticalMargin, 1.2f * trainAmplitude);
+            Vector2 windDirection = Bearing(heading + windSea.directionOffset);
+            Shader.SetGlobalVector("_OceanWindDirection", new Vector4(windDirection.x, windDirection.y, 0, 0));
             fft?.Configure(windSea, heading + windSea.directionOffset);
             float halfSize = Mathf.Clamp(wavelength * 3f, 60f, 1200f);
             bool hasIsland = IslandShore.TryGetWaterMeshArea(this, out Rect area);
@@ -369,6 +377,14 @@ namespace Water
             properties.SetFloat(WaveHeightScaleId, heightScale);
             properties.SetFloat(GridSpacingId, 2f * halfSize / Mathf.Clamp(meshSegments, 32, 512));
             meshRenderer.SetPropertyBlock(properties);
+        }
+
+        internal void BindCoastalSpectrum(ComputeShader shader)
+        {
+            shader.SetVectorArray("_SwellWaves", swellWaves);
+            shader.SetVectorArray("_SwellDirections", swellDirections);
+            Vector2 heading = Bearing(seaState.waveFromDegrees + 180f);
+            shader.SetVector("_WaveSettings", new Vector4(heading.x, heading.y, 0, 0));
         }
 
         private static List<Bin> ReadSpectrum(Spectrum spectrum, ref float hs, ref float tp)

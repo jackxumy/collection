@@ -43,26 +43,7 @@ CBUFFER_START(UnityPerMaterial)
     float _SharpCrestStrength;
 CBUFFER_END
 
-// Sine-free hash adapted from Dave Hoskins.
-float rippleHash(float2 p)
-{
-    float3 q = frac(p.xyx * 0.1031);
-    q += dot(q, q.yzx + 33.33);
-    return frac((q.x + q.y) * q.z);
-}
-
-float valueNoise(float2 p, out float2 gradient)
-{
-    float2 cell = floor(p);
-    float2 f = frac(p);
-    float2 u = f * f * (3.0 - 2.0 * f);
-    float a = rippleHash(cell);
-    float b = rippleHash(cell + float2(1, 0));
-    float c = rippleHash(cell + float2(0, 1));
-    float d = rippleHash(cell + 1.0);
-    gradient = 6.0 * f * (1.0 - f) * float2(lerp(b - a, d - c, u.y), lerp(c - a, d - b, u.x));
-    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
-}
+#include "OceanIncident.hlsl"
 
 struct SeaSample
 {
@@ -71,31 +52,6 @@ struct SeaSample
     float height;
     float lostVariance; // slope variance of waves too small for the pixel footprint
 };
-
-// Stokes-like bound harmonics sharpen crests and broaden troughs.
-static const float2 SwellCrestHarmonics = float2(-0.078, 0.037);
-
-float2 swellCrestHarmonics(float sine)
-{
-    float second = 1.0 - 2.0 * sine * sine;
-    return float2(second, 2.0 * second * second - 1.0);
-}
-
-// Each swell phase has a separate slowly travelling transverse envelope. The
-// squared window brings each segment to zero with zero slope at its ends.
-float swellEnvelope(float2 rest, float4 wave, float2 direction, float pixelWidth,
-    out float2 gradient, out float resolved)
-{
-    float2 across = float2(-direction.y, direction.x);
-    float2 packetVector = wave.y * (across * 0.65 + direction * 0.10);
-    float sine, cosine;
-    sincos(dot(packetVector, rest) + wave.w * 2.37 - wave.z * _Time.y * 0.05, sine, cosine);
-    float phaseWidth = length(packetVector) * pixelWidth;
-    resolved = 1.0 - smoothstep(PI / 3.0, PI, phaseWidth);
-    float overtone = 1.0 - smoothstep(PI / 3.0, PI, 2.0 * phaseWidth);
-    gradient = 1.91 * 0.5 * cosine * (resolved + sine * overtone) * packetVector;
-    return 1.91 * (0.375 + 0.5 * sine * resolved - 0.125 * (1.0 - 2.0 * sine * sine) * overtone);
-}
 
 void addGerstner(float2 rest, float4 wave, float3 directionAndOrbit, inout float3 position)
 {
@@ -110,63 +66,26 @@ void addGerstner(float2 rest, float4 wave, float3 directionAndOrbit, inout float
     position += float3(horizontal.x, wave.x * height, horizontal.y) * envelope;
 }
 
-// Wind crests decorrelate more quickly across the wind than along it.
-float windEnvelope(float2 rest, float pixelWidth, out float2 gradient, out float meanSquare)
-{
-    float2 down = _WaveSettings.xy;
-    float2 across = float2(-down.y, down.x);
-    float2 p = float2(dot(rest, across) / 7.0, (dot(rest, down) - _Time.y * 0.65) / 23.0);
-    float2 coarseSlope, fineSlope;
-    float coarse = valueNoise(p, coarseSlope);
-    float fine = valueNoise(p * 2.1 + float2(13.7, 4.4), fineSlope);
-    // The envelope modulates both resolved slopes and subpixel roughness.
-    // Filter each octave before applying the nonlinear wind window.
-    float2 resolved = 1.0 - smoothstep(0.35, 1.6, pixelWidth / 7.0 * float2(1.0, 2.1));
-    coarse = lerp(0.5, coarse, resolved.x);
-    fine = lerp(0.5, fine, resolved.y);
-    float patch = 0.72 * coarse + 0.28 * fine;
-    float2 patchSlope = 0.72 * coarseSlope * resolved.x + 0.588 * fineSlope * resolved.y;
-    float window = saturate((patch - 0.22) / 0.52);
-    float derivative = 1.30 * 6.0 * window * (1.0 - window) / 0.52;
-    gradient = derivative * (patchSlope.x * across / 7.0 + patchSlope.y * down / 23.0);
-    float amplitude = 0.06 + 1.30 * window * window * (3.0 - 2.0 * window);
-    // Preserve the average wave energy as the modulation stops being resolved.
-    meanSquare = lerp(0.775, amplitude * amplitude, dot(resolved, float2(0.72, 0.28)));
-    return amplitude;
-}
-// Slowly varying phase offsets curve the tile over the world. Keep the Jacobian
-// for filtering the vertex displacement and differentiating the same field in the fragment.
-float2 windSeaCoordinates(float2 rest, float pixelWidth, out float2 dRestX, out float2 dRestZ)
-{
-    const float2 k0 = float2(0.041, 0.024);
-    const float2 k1 = float2(-0.018, 0.061);
-    const float2 k2 = float2(0.057, -0.033);
-    float3 resolved = 1.0 - smoothstep(PI / 3.0, PI, pixelWidth * float3(length(k0), length(k1), length(k2)));
-    float2 offset0 = float2(3.6, -2.1) * resolved.x;
-    float2 offset1 = float2(4.5, 1.4) * resolved.y;
-    float2 offset2 = float2(-1.5, 2.8) * resolved.z;
-    float s0, s1, s2, c0, c1, c2;
-    sincos(dot(rest, k0), s0, c0);
-    sincos(dot(rest, k1) + 1.7, s1, c1);
-    sincos(dot(rest, k2) - 0.8, s2, c2);
-    dRestX = float2(1, 0) + offset0 * (k0.x * c0) + offset1 * (k1.x * c1) + offset2 * (k2.x * c2);
-    dRestZ = float2(0, 1) + offset0 * (k0.y * c0) + offset1 * (k1.y * c1) + offset2 * (k2.y * c2);
-    return rest + offset0 * s0 + offset1 * s1 + offset2 * s2;
-}
-
 // Choppy FFT displacement, prefiltered to the vertex spacing so the grid does not alias.
-float3 fftDisplacement(float2 rest, float spacing, out float capillaryHeight)
+float3 fftDisplacement(float2 rest, float spacing, float transmission, out float capillaryHeight)
 {
     float3 uvScale = _OceanFFTInvLengths.xyz;
     float3 mips = max(0.0, log2(max(spacing * uvScale * OCEAN_FFT_SIZE, 1e-6)));
     float3 displacement =
         SAMPLE_TEXTURE2D_LOD(_OceanFFTDisplacement0, sampler_OceanFFTDisplacement0, rest * uvScale.x, mips.x).xyz;
-    displacement +=
+    float3 shortWind =
         SAMPLE_TEXTURE2D_LOD(_OceanFFTDisplacement1, sampler_OceanFFTDisplacement0, rest * uvScale.y, mips.y).xyz;
     float3 capillary = SAMPLE_TEXTURE2D_LOD(_OceanFFTDisplacement2, sampler_OceanFFTDisplacement0,
         rest * uvScale.z, mips.z).xyz * _CapillaryStrength;
-    capillaryHeight = capillary.y * _OceanFFTInvLengths.w;
-    return (displacement + capillary) * _OceanFFTInvLengths.w;
+    // Keep locally driven metre-scale chop on both sides of the island.
+    // The coast grid receives the complementary low-pass band.
+    float coarseMip = max(mips.x, log2(max(1.0,5.5 * uvScale.x * OCEAN_FFT_SIZE)));
+    float3 coarse = SAMPLE_TEXTURE2D_LOD(_OceanFFTDisplacement0,sampler_OceanFFTDisplacement0,
+        rest * uvScale.x,coarseMip).xyz;
+    float localWind = lerp(.72,1,transmission);
+    float3 fine = (displacement - coarse + shortWind + capillary) * localWind;
+    capillaryHeight = capillary.y * localWind * _OceanFFTInvLengths.w;
+    return (coarse * transmission + fine) * _OceanFFTInvLengths.w;
 }
 
 // Raise only the upper part of a combined swell and wind crest. The profile
@@ -291,23 +210,30 @@ void displaceSea(inout float3 position, float gridSpacing)
 {
     float2 rest = position.xz;
     float baseHeight = position.y;
-    [loop]
-    for (int i = 0; i < WATER_SWELL_COUNT; i++)
-        addGerstner(rest, _SwellWaves[i], _SwellDirections[i].xyz, position);
+    float2 shelter = OceanTransmission(rest);
+    float3 origin = position;
+    [branch] if (_CoastSwell.w < .5)
+    {
+        [loop]
+        for (int i = 0; i < WATER_SWELL_COUNT; i++)
+            addGerstner(rest, _SwellWaves[i], _SwellDirections[i].xyz, position);
+    }
+    position = lerp(origin, position, shelter.x);
     float2 dRestX, dRestZ;
     float2 windRest = windSeaCoordinates(rest, 0, dRestX, dRestZ);
     float spacing = gridSpacing * max(length(dRestX), length(dRestZ));
     float2 envelopeGradient;
     float meanSquare;
     float envelope = windEnvelope(rest, 0, envelopeGradient, meanSquare);
+    envelope = lerp(.68, envelope, .6 + .4*shelter.y);
     float capillaryHeight;
-    position += fftDisplacement(windRest, spacing, capillaryHeight) * envelope;
+    position += fftDisplacement(windRest, spacing, shelter.y, capillaryHeight) * envelope;
     float3 crestDerivative;
     float crestHeight = position.y - baseHeight - capillaryHeight * envelope;
     position += crestDisplacement(crestHeight, gridSpacing, crestDerivative);
     float2 sharpGradient;
     float sharpHeightDerivative, sharpVariance;
-    position.y += SampleWaveTrain(rest, _Time.y, gridSpacing).x;
+    position.y += SampleWaveTrain(rest, _Time.y, gridSpacing).x * shelter.x;
     position.y += sharpCrestDisplacement(rest, crestHeight, gridSpacing,
         sharpGradient, sharpHeightDerivative, sharpVariance);
 }
@@ -440,25 +366,49 @@ SeaSample evaluateSeaPixel(float2 rest, float3 viewRay, float pixelWidth)
     float2 pixelDy = ddy(rest);
     float angularWidth = max(length(ddx(viewRay)), length(ddy(viewRay)));
     float angularScale = 0.002 / max(angularWidth, 1e-5);
-    [loop]
-    for (int i = 0; i < WATER_SWELL_COUNT; i++)
-        accumulateWave(rest, _SwellWaves[i], _SwellDirections[i].xyz, pixelWidth, pixelDx, pixelDy,
-                       tangentX, tangentZ, height, lostVariance, distantSwellSlope);
+    [branch] if (_CoastSwell.w < .5)
+    {
+        [loop]
+        for (int i = 0; i < WATER_SWELL_COUNT; i++)
+            accumulateWave(rest, _SwellWaves[i], _SwellDirections[i].xyz, pixelWidth, pixelDx, pixelDy,
+                           tangentX, tangentZ, height, lostVariance, distantSwellSlope);
+    }
 
-    float enabled = _OceanFFTInvLengths.w;
+    float2 shelter = OceanTransmission(rest);
+    tangentX = lerp(float3(1,0,0), tangentX, shelter.x);
+    tangentZ = lerp(float3(0,0,1), tangentZ, shelter.x);
+    height *= shelter.x;
+    distantSwellSlope *= shelter.x;
+    lostVariance *= shelter.x * shelter.x;
+    float enabled = _OceanFFTInvLengths.w * shelter.y;
     float3 uvScale = _OceanFFTInvLengths.xyz;
     float2 dRestX, dRestZ;
     float2 windRest = windSeaCoordinates(rest, pixelWidth, dRestX, dRestZ);
     float2 envelopeGradient;
     float envelopeMeanSquare;
     float envelope = windEnvelope(rest, pixelWidth, envelopeGradient, envelopeMeanSquare);
-    OCEAN_FFT_CASCADE(0, windRest * uvScale.x, enabled, 1.0)
-    OCEAN_FFT_CASCADE(1, windRest * uvScale.y, enabled, 1.0)
+    float packetContrast = .6 + .4*shelter.y;
+    envelope = lerp(.68, envelope, packetContrast);
+    envelopeGradient *= packetContrast;
+    envelopeMeanSquare = lerp(.68*.68, envelopeMeanSquare, packetContrast);
+    float localWind = _OceanFFTInvLengths.w * lerp(.72,1,shelter.y);
+    OCEAN_FFT_CASCADE(0, windRest * uvScale.x, localWind, 1.0)
+    float coarseMip = log2(max(1.0,max(pixelWidth,5.5) * uvScale.x * OCEAN_FFT_SIZE));
+    float2 coarseSlope = SAMPLE_TEXTURE2D_LOD(_OceanFFTSlopes0,sampler_OceanFFTDisplacement0,
+        windRest*uvScale.x,coarseMip).xy;
+    float coarseHeight = SAMPLE_TEXTURE2D_LOD(_OceanFFTDisplacement0,sampler_OceanFFTDisplacement0,
+        windRest*uvScale.x,coarseMip).y;
+    float2 coarseGradient = envelope*float2(dot(coarseSlope,dRestX),dot(coarseSlope,dRestZ))
+        + coarseHeight*envelopeGradient;
+    tangentX.y += (enabled-localWind)*coarseGradient.x;
+    tangentZ.y += (enabled-localWind)*coarseGradient.y;
+    height += (enabled-localWind)*coarseHeight*envelope;
+    OCEAN_FFT_CASCADE(1, windRest * uvScale.y, localWind, 1.0)
     float3 longerTangentX = tangentX;
     float3 longerTangentZ = tangentZ;
     float crestHeight = height;
     // Give the shortest waves a wider footprint so their normals do not alias into glints.
-    OCEAN_FFT_CASCADE(2, windRest * uvScale.z, enabled * _CapillaryStrength, 1.6)
+    OCEAN_FFT_CASCADE(2, windRest * uvScale.z, localWind * _CapillaryStrength, 1.6)
 
     float3 crestDerivative;
     height += crestDisplacement(crestHeight, max(_GridSpacing, pixelWidth), crestDerivative).y;
@@ -477,7 +427,7 @@ SeaSample evaluateSeaPixel(float2 rest, float3 viewRay, float pixelWidth)
     longerTangentX += crestTangentX;
     longerTangentZ += crestTangentZ;
 
-    float4 train = SampleWaveTrain(rest, _Time.y, pixelWidth);
+    float4 train = SampleWaveTrain(rest, _Time.y, pixelWidth) * shelter.x;
     height += train.x;
     float2 trainSlope = train.zw;
     tangentX.y += trainSlope.x;

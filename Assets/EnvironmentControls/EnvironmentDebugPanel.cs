@@ -275,7 +275,7 @@ namespace Water
                 water.ToggleWireframe();
             GUI.enabled = controlsEnabled;
             GUI.changed = false;
-            Toggle("排浪", ref water.waveTrains);
+            Toggle("涌浪排成波列", ref water.waveTrains);
             Foldout("涌浪", ref swellOpen);
             if (swellOpen)
             {
