@@ -19,27 +19,39 @@ float FogSceneSunVisibility(float3 position)
         [branch] if (cascade >= _FogSceneShadowCascades) return 1.0;
         float4 coord = float4(mul(_MainLightWorldToShadow[cascade], float4(position, 1.0)).xyz, 0.0);
         [branch] if (BEYOND_SHADOW_FAR(coord)) return 1.0;
-        ShadowSamplingData filter = GetMainLightShadowSamplingData();
-        float2 texel = filter.shadowmapSize.xy;
-        filter.shadowOffset0 = float4(-texel.x, -texel.y, texel.x, -texel.y);
-        filter.shadowOffset1 = float4(-texel.x, texel.y, texel.x, texel.y);
-        float visibility = SampleShadowmapFilteredLowQuality(
-            TEXTURE2D_ARGS(_MainLightShadowmapTexture, sampler_LinearClampCompare), coord, filter);
+        float visibility = SAMPLE_TEXTURE2D_SHADOW(_MainLightShadowmapTexture, sampler_LinearClampCompare, coord.xyz);
         return lerp(1.0, visibility, (1.0 - fade) * _MainLightShadowParams.x);
     #else
         return 1.0;
     #endif
 }
 
-float3 FogSource(float3 position, float footprint, float3 ambient, float solarPhase, bool cloudShadows)
+// Filter comparison results over the length actually occupied by fog, so
+// a palm silhouette crossing a march interval contributes fractional light.
+float SceneIntervalVisibility(float3 origin, float3 ray, float start, float end)
+{
+    #if defined(FOG_SCENE_SHADOWS)
+        [branch] if (_FogSceneShadowCascades == 0 || _VoxelSunDirection.y <= 0 ||
+            _MainLightShadowParams.x <= 0 || GetMainLightShadowFade(origin + ray * start) >= 1) return 1;
+        float lengthWS = end - start;
+        int count = (int)clamp(ceil(lengthWS / .32), 2.0, 12.0);
+        float visibility = 0;
+        [loop] for (int i = 0; i < count; i++)
+            visibility += FogSceneSunVisibility(origin + ray * (start + (i + .5) * lengthWS / count));
+        return visibility / count;
+    #else
+        return 1;
+    #endif
+}
+
+// x is diffuse sunlight, y is direct sunlight modulated by cloud transmission.
+float2 FogSource(float3 position, float footprint, float solarPhase, bool cloudShadows)
 {
     float elevation = _VoxelSunDirection.y;
-    if (elevation <= 0.0)
-        return ambient;
+    if (elevation <= 0.0) return 0;
     float sunlight = exp(-min(20.0, FogSunOpticalDepth(position.y, elevation)));
     float visibility = cloudShadows && sunlight > 1e-4 ? FogCloudSunVisibility(position, footprint) : 1.0;
-    visibility *= FogSceneSunVisibility(position);
-    return ambient + _WorldFogSun * ((0.25 / PI) * (1.0 - sunlight) * saturate(elevation * 8.0) +
+    return float2((0.25 / PI) * (1.0 - sunlight) * saturate(elevation * 8.0),
         solarPhase * sunlight * visibility);
 }
 
@@ -54,23 +66,27 @@ float4 IntegrateFog(float4 fog, float3 sourceStart, float3 sourceEnd, float opti
 }
 
 void AccumulateFog(float start, float end, float limit, float cloudDistance, float density,
-    float3 sourceStart, float3 sourceEnd, inout float4 fog, inout float4 front)
+    float2 lightStart, float2 lightEnd, float3 origin, float3 ray, float3 ambient, inout float4 fog, inout float4 front)
 {
     float clippedEnd = min(end, limit);
     if (start >= clippedEnd)
         return;
 
-    // Clip the integral through the reconstructed source. Neither intersection
-    // moves the lighting samples or changes their filter width.
+    float2 clippedLight = lerp(lightStart, lightEnd, (clippedEnd - start) / (end - start));
     if (cloudDistance > start && cloudDistance < clippedEnd)
     {
-        float fraction = (cloudDistance - start) / (end - start);
-        front = IntegrateFog(fog, sourceStart, lerp(sourceStart, sourceEnd, fraction),
-            density * (cloudDistance - start));
+        float2 cloudLight = lerp(lightStart, lightEnd, (cloudDistance - start) / (end - start));
+        float nearVis = SceneIntervalVisibility(origin, ray, start, cloudDistance);
+        front = IntegrateFog(fog, ambient + _WorldFogSun * dot(lightStart, float2(1,nearVis)),
+            ambient + _WorldFogSun * dot(cloudLight, float2(1,nearVis)), density * (cloudDistance - start));
+        fog = front;
+        start = cloudDistance;
+        lightStart = cloudLight;
     }
-    float fraction = (clippedEnd - start) / (end - start);
-    fog = IntegrateFog(fog, sourceStart, lerp(sourceStart, sourceEnd, fraction),
-        density * (clippedEnd - start));
+    float visibility = SceneIntervalVisibility(origin, ray, start, clippedEnd);
+    float2 weights = float2(1, visibility);
+    fog = IntegrateFog(fog, ambient + _WorldFogSun * dot(lightStart, weights),
+        ambient + _WorldFogSun * dot(clippedLight, weights), density * (clippedEnd - start));
     if (cloudDistance >= clippedEnd)
         front = fog;
 }
@@ -106,22 +122,22 @@ float4 MarchFog(float3 origin, float3 ray, float enter, float layerExit, float l
     // the sampling and filtering with distance and the projected pixel size.
     float distance = enter;
     float stepSize = FogStep(distance, enter, quality, pixelSpread);
-    float3 startSource = FogSource(origin + ray * distance,
-        max(stepSize * shadowSweep * 0.5, pixelProjection * distance), ambient, solarPhase, cloudShadows);
+    float2 startSource = FogSource(origin + ray * distance,
+        max(stepSize * shadowSweep * 0.5, pixelProjection * distance), solarPhase, cloudShadows);
     [loop] for (int i = 0; i < 128 && distance < limit && fog.a > 0.003; i++)
     {
         float end = min(layerExit, distance + stepSize);
         float center = (distance + end) * 0.5;
         float nextStep = FogStep(end, enter, quality, pixelSpread);
-        float3 centerSource = FogSource(origin + ray * center,
+        float2 centerSource = FogSource(origin + ray * center,
             max((stepSize + nextStep) * shadowSweep * 0.25, pixelProjection * center),
-            ambient, solarPhase, cloudShadows);
-        float3 endSource = FogSource(origin + ray * end,
-            max(nextStep * shadowSweep * 0.5, pixelProjection * end), ambient, solarPhase, cloudShadows);
+            solarPhase, cloudShadows);
+        float2 endSource = FogSource(origin + ray * end,
+            max(nextStep * shadowSweep * 0.5, pixelProjection * end), solarPhase, cloudShadows);
         float nearDensity = FogDensity(origin.y + ray.y * ((distance + center) * 0.5));
         float farDensity = FogDensity(origin.y + ray.y * ((center + end) * 0.5));
-        AccumulateFog(distance, center, limit, cloudDistance, nearDensity, startSource, centerSource, fog, front);
-        AccumulateFog(center, end, limit, cloudDistance, farDensity, centerSource, endSource, fog, front);
+        AccumulateFog(distance, center, limit, cloudDistance, nearDensity, startSource, centerSource, origin, ray, ambient, fog, front);
+        AccumulateFog(center, end, limit, cloudDistance, farDensity, centerSource, endSource, origin, ray, ambient, fog, front);
         distance = end;
         stepSize = nextStep;
         startSource = endSource;

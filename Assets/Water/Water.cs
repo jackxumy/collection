@@ -84,6 +84,8 @@ namespace Water
         private AdaptiveWaterGrid adaptiveGrid;
         private Rect islandArea;
         private Vector2? builtDetailCenter;
+        private Rect builtIslandArea;
+        private int builtBedRevision;
         private float meshVerticalMargin;
         private bool dirty;
         private Vector3 gridOrigin;
@@ -251,8 +253,9 @@ namespace Water
                 Refresh();
             if (hasIsland && adaptiveGrid != null)
             {
+                adaptiveGrid.ApplyReady(mesh);
                 Vector2? refinementCenter = IslandDetailCenter();
-                if (refinementCenter != builtDetailCenter)
+                if (refinementCenter != builtDetailCenter || builtBedRevision != IslandShore.MeshBedRevision)
                 {
                     BuildIslandGrid(refinementCenter, meshHalfSize, meshHorizon);
                     UpdateMeshBounds(meshHalfSize, meshHorizon, meshVerticalMargin);
@@ -619,10 +622,17 @@ namespace Water
         private void BuildIslandGrid(Vector2? center, float halfSize, float horizon)
         {
             Rect localArea = new Rect(islandArea.position - islandArea.center, islandArea.size);
-            adaptiveGrid.Build(mesh, halfSize, horizon, SkirtRings, localArea, center);
+            if (meshHalfSize != halfSize || meshHorizon != horizon || builtBedRevision != IslandShore.MeshBedRevision ||
+                builtIslandArea != islandArea || mesh.vertexCount == 0)
+            {
+                adaptiveGrid.Build(mesh, halfSize, horizon, SkirtRings, localArea, islandArea.center, center);
+                builtIslandArea = islandArea;
+            }
+            else adaptiveGrid.RequestDetail(center);
             meshHalfSize = halfSize;
             meshHorizon = horizon;
             builtDetailCenter = center;
+            builtBedRevision = IslandShore.MeshBedRevision;
         }
 
         private void UpdateMeshBounds(float halfSize, float horizon, float verticalMargin)

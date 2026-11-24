@@ -21,6 +21,11 @@ namespace Water
         private Water ocean;
         private Terrain terrain;
         private Texture2D terrainField;
+        private float[] terrainSamples;
+        private Matrix4x4 worldToTerrainUV;
+        private int terrainWidth;
+        private Vector2 terrainElevation;
+        internal static int MeshBedRevision { get; private set; }
         private bool terrainDirty;
         private static IslandShore active;
 
@@ -45,6 +50,20 @@ namespace Water
             return true;
         }
 
+        // Called once per two-metre mesh tile. The field and transforms are
+        // shared with the GPU terrain binding and include sea-level changes.
+        internal static bool IsShoreTile(Vector2 world)
+        {
+            var shore = active;
+            if (shore == null || shore.terrainSamples == null) return false;
+            Vector3 uv = shore.worldToTerrainUV.MultiplyPoint3x4(new Vector3(world.x, 0, world.y));
+            if (uv.x < 0 || uv.x > 1 || uv.z < 0 || uv.z > 1) return false;
+            int n = shore.terrainWidth;
+            int index = Mathf.RoundToInt(uv.z * (n-1)) * n + Mathf.RoundToInt(uv.x * (n-1));
+            float relativeBed = shore.terrainElevation.x + shore.terrainSamples[index] * shore.terrainElevation.y;
+            return Mathf.Abs(relativeBed) <= 3f;
+        }
+
         internal bool HasReefAt(Vector2 xz, float elevation)
         {
             if (shoreField == null || !shoreField.isReadable || localBounds.z <= 0f || localBounds.w <= 0f)
@@ -67,11 +86,14 @@ namespace Water
         }
 
         private ComputeShader waveSolver;
+        private ComputeBuffer coastParents;
         private RenderTexture state, next, coast, forcing, exposure, faces;
         private Vector4 cachedLevels, cachedDirections, cachedBounds;
-        private float cachedCarrierK;
+        private DispersiveShoreStep dispersive;
         private Matrix4x4 cachedTransform;
         private float lastEditorTime;
+        private double accumulatedTime;
+        private const float WaveTimestep = 1f / 60f;
         private Texture2D cachedBed, cachedTerrain;
         private static readonly int Solution = Shader.PropertyToID("_IslandSolution");
         private void LateUpdate()
@@ -92,12 +114,14 @@ namespace Water
             if (initialize)
             {
                 waveSolver = Resources.Load<ComputeShader>("IslandWave");
+                coastParents = new ComputeBuffer(256 * 256 + 1, sizeof(uint));
                 state = WaveTexture();
                 next = WaveTexture();
                 coast = WaveTexture();
                 exposure = WaveTexture(true);
                 forcing = WaveTexture();
                 faces = WaveTexture();
+                dispersive = new DispersiveShoreStep(waveSolver, state, next, coast, forcing, faces);
             }
             Vector3 scale = transform.lossyScale;
             float dx = Mathf.Max(.001f, Mathf.Abs(scale.x) * localBounds.z / 256f);
@@ -114,16 +138,12 @@ namespace Water
             Vector3 windLocal = transform.InverseTransformDirection(new Vector3(wind.x, 0, wind.y));
             Vector4 directions = new Vector4(swellLocal.x, swellLocal.z, windLocal.x, windLocal.z);
             Vector4 levels = Shader.GetGlobalVector(LevelsId);
-            float carrierK = Mathf.Max(.015f, new Vector2(guide.x, guide.y).magnitude);
-            float maxSpeed = Mathf.Sqrt(9.81f * (1f / carrierK + 4f));
-            float stable = .55f / (maxSpeed * Mathf.Sqrt(1f/(dx*dx) + 1f/(dz*dz)));
-            int steps = Mathf.Max(1, Mathf.CeilToInt(elapsed / stable));
-            float dt = elapsed / steps;
+            waveSolver.SetFloat("_WindPeakK", 9.81f / Mathf.Max(1f, .7f * ocean.WindSpeed * ocean.WindSpeed));
             waveSolver.SetVector("_LocalDirections", directions);
-            waveSolver.SetFloat("_CarrierK", carrierK);
             initialize |= cachedBed != shoreField || cachedTerrain != terrainField || cachedLevels != levels ||
                 cachedBounds != localBounds || cachedTransform != transform.localToWorldMatrix;
-            if (initialize || cachedDirections != directions || cachedCarrierK != carrierK)
+            if (initialize) MeshBedRevision++;
+            if (initialize || cachedDirections != directions)
             {
                 int fetch = waveSolver.FindKernel("BuildExposure");
                 waveSolver.SetTexture(fetch, "_Bed", shoreField);
@@ -132,16 +152,24 @@ namespace Water
                 exposure.GenerateMips();
                 int build = waveSolver.FindKernel("BuildCoast");
                 waveSolver.SetTexture(build, "_Bed", shoreField);
-                waveSolver.SetTexture(build, "_Terrain", terrainField != null ? terrainField : Texture2D.blackTexture);
+                waveSolver.SetTexture(build, "_IslandTerrainField", terrainField != null ? terrainField : Texture2D.blackTexture);
                 waveSolver.SetVector("_TerrainBounds", Shader.GetGlobalVector(TerrainBoundsId));
-                waveSolver.SetVector("_TerrainLevels", Shader.GetGlobalVector(TerrainLevelsId));
+                waveSolver.SetVector("_IslandTerrainLevels", Shader.GetGlobalVector(TerrainLevelsId));
                 waveSolver.SetTexture(build, "_Exposure", exposure);
                 waveSolver.SetTexture(build, "_Next", coast);
+                waveSolver.SetBuffer(build, "_Parents", coastParents);
                 waveSolver.Dispatch(build, 32, 32, 1);
+                int connect = waveSolver.FindKernel("ConnectOcean");
+                waveSolver.SetBuffer(connect, "_Parents", coastParents);
+                waveSolver.SetTexture(connect, "_Coast", coast);
+                waveSolver.Dispatch(connect, 32, 32, 1);
+                int mark = waveSolver.FindKernel("MarkOcean");
+                waveSolver.SetBuffer(mark, "_Parents", coastParents);
+                waveSolver.SetTexture(mark, "_Next", coast);
+                waveSolver.Dispatch(mark, 32, 32, 1);
                 cachedLevels = levels;
                 cachedBounds = localBounds;
                 cachedDirections = directions;
-                cachedCarrierK = carrierK;
                 cachedTransform = transform.localToWorldMatrix;
                 cachedBed = shoreField;
                 cachedTerrain = terrainField;
@@ -152,33 +180,30 @@ namespace Water
             ocean.BindCoastalSpectrum(waveSolver);
             waveSolver.SetVector("_InvLengths", Shader.GetGlobalVector("_OceanFFTInvLengths"));
             Texture windField = Shader.GetGlobalTexture("_OceanFFTDisplacement0");
+            waveSolver.SetTexture(incident, "_Exposure", exposure);
             waveSolver.SetTexture(incident, "_Wind0", windField != null ? windField : Texture2D.blackTexture);
             waveSolver.SetTexture(incident, "_Next", forcing);
             waveSolver.SetTexture(incident, "_Coast", coast);
-            waveSolver.SetFloat("_Clock", clock);
             waveSolver.SetInt("_Initialize", initialize ? 1 : 0);
-            waveSolver.Dispatch(incident, 32, 32, 1);
-            int advance = waveSolver.FindKernel("Advance");
-            waveSolver.SetTexture(advance, "_Coast", coast);
-            waveSolver.SetTexture(advance, "_Forcing", forcing);
-            waveSolver.SetTexture(advance, "_Faces", faces);
-            int flow = waveSolver.FindKernel("Flow");
-            waveSolver.SetTexture(flow, "_Coast", coast);
-            waveSolver.SetTexture(flow, "_Forcing", forcing);
-            waveSolver.SetTexture(flow, "_Next", faces);
-            waveSolver.SetFloat("_Dt", dt);
-            for (int i = 0; i < (initialize ? 1 : steps); i++)
+            waveSolver.SetFloat("_Dt", WaveTimestep);
+            if (initialize)
             {
-                waveSolver.SetInt("_Initialize", initialize ? 1 : 0);
-                if (!initialize)
+                accumulatedTime = 0;
+                waveSolver.SetFloat("_Clock", clock);
+                waveSolver.Dispatch(incident, 32, 32, 1);
+                dispersive.Initialize(state, coast, forcing);
+            }
+            else
+            {
+                accumulatedTime += elapsed;
+                while (accumulatedTime >= WaveTimestep)
                 {
-                    waveSolver.SetTexture(flow, "_State", state);
-                    waveSolver.Dispatch(flow, 32, 32, 1);
+                    accumulatedTime -= WaveTimestep;
+                    waveSolver.SetFloat("_Clock", clock - (float)accumulatedTime);
+                    waveSolver.Dispatch(incident, 32, 32, 1);
+                    dispersive.Advance(state);
+                    (state, next) = (next, state);
                 }
-                waveSolver.SetTexture(advance, "_State", state);
-                waveSolver.SetTexture(advance, "_Next", next);
-                waveSolver.Dispatch(advance, 32, 32, 1);
-                (state, next) = (next, state);
             }
             int resolve = waveSolver.FindKernel("ResolveSurface");
             waveSolver.SetTexture(resolve, "_State", state);
@@ -188,7 +213,7 @@ namespace Water
             Shader.SetGlobalFloat("_IslandSolutionReady", 1);
         }
 
-        private static RenderTexture WaveTexture(bool mipMaps = false)
+        internal static RenderTexture WaveTexture(bool mipMaps = false)
         {
             var texture = new RenderTexture(256, 256, 0, RenderTextureFormat.ARGBFloat)
             {
@@ -225,6 +250,10 @@ namespace Water
         {
             TerrainCallbacks.heightmapChanged -= OnHeightmapChanged;
             ReleaseTerrainField();
+            coastParents?.Release();
+            coastParents = null;
+            dispersive?.Dispose();
+            dispersive = null;
             ReleaseWaveTexture(ref state);
             ReleaseWaveTexture(ref next);
             ReleaseWaveTexture(ref coast);
@@ -255,6 +284,7 @@ namespace Water
 
         private void ReleaseTerrainField()
         {
+            terrainSamples = null;
             if (terrainField == null) return;
             if (Application.IsPlaying(gameObject)) Destroy(terrainField);
             else DestroyImmediate(terrainField);
@@ -271,6 +301,10 @@ namespace Water
 
             Vector3 origin = transform.InverseTransformPoint(terrain.transform.position);
             Vector3 size = terrain.terrainData.size;
+            worldToTerrainUV = Matrix4x4.Scale(new Vector3(1f / size.x, 1, 1f / size.z)) *
+                terrain.transform.worldToLocalMatrix;
+            terrainWidth = terrainField.width;
+            terrainElevation = new Vector2(terrain.transform.position.y - ocean.transform.position.y, size.y);
             Shader.SetGlobalTexture(TerrainFieldId, terrainField);
             Shader.SetGlobalVector(TerrainBoundsId, new Vector4(origin.x, origin.z, size.x, size.z));
             Shader.SetGlobalVector(TerrainLevelsId, new Vector4(terrain.transform.position.y, size.y,
@@ -294,6 +328,7 @@ namespace Water
                 hideFlags = HideFlags.HideAndDontSave,
                 wrapMode = TextureWrapMode.Clamp
             };
+            terrainSamples = pixels;
             terrainField.SetPixelData(pixels, 0);
             terrainField.Apply(false, true);
         }

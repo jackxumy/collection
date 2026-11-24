@@ -26,13 +26,14 @@ Varyings Vert(float3 positionOS : POSITION, float2 gridSample : TEXCOORD0)
     float weight = 1.0 - smoothstep(halfSize * 0.6, halfSize * 0.95, distance(rest.xz, center));
     float shoreSpacing = gridSample.x > 0.0 ? gridSample.x : halfSize;
     float3 position = rest;
-    [branch] if (weight > 0.0)
+    IslandShoreSample shore = SampleIslandShore(rest);
+    [branch] if (weight > 0.0 && IslandShoalWeight(shore) < 1.0)
     {
         float3 displaced = rest;
         displaceSea(displaced, max(gridSample.x, 0.01));
         position = lerp(rest, displaced, weight);
     }
-    ShapeIslandWave(rest, SampleIslandShore(rest), position);
+    ShapeIslandWave(rest, shore, position);
     position.y += SampleShoreWater(position.xz).x * (1.0 - smoothstep(.15, .42, shoreSpacing));
     output.positionWS = position;
     output.restXZ = rest.xz;
