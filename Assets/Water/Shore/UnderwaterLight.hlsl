@@ -213,7 +213,13 @@ float3 WaveSunlight(float3 receiver, bool excessOnly, out float3 towardsEntry)
     // Keep the FFT ray density and its inverse-hit confidence intact.
     // The broad crest projects independently of the short-wave ray jitter.
     focus = focus*confidence + SwellCrestFocus(swellEntry,depth,stepSize);
-    float visibility = CloudSunVisibility(entry) * FogSceneSunVisibility(entry);
+    // Floating foam scatters the entering sunlight diffusely, so the bed
+    // beneath a foam patch loses its focused caustic and is dimmed.
+    float foam = 0.0;
+    [branch] if (_OceanFoamSettings.x > 0.5)
+        foam = SAMPLE_TEXTURE2D_LOD(_IslandFoam,sampler_Island_Linear_Clamp,sourceUV,0).x;
+    float visibility = CloudSunVisibility(entry) * FogSceneSunVisibility(entry)
+        * (1 - .7*smoothstep(.05,.9,foam));
     if (_WorldFogLayer.z > 0)
         visibility *= exp(-min(20.0,FogSunOpticalDepth(entry.y,_VoxelSunDirection.y)));
     return _VoxelSunColor * (focus*incident*visibility*smoothstep(0,.12,wet.y)

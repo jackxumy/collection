@@ -15,7 +15,7 @@ namespace Water
         private static EnvironmentDebugPanel activePanel;
         private int tab;
         private Vector2 scroll;
-        private bool swellOpen, windOpen, surfaceOpen = true;
+        private bool swellOpen, windOpen, foamOpen, surfaceOpen = true;
         private bool cloudShapeOpen = true, cloudLightingOpen = true;
         private Water.SeaState seaState, initialSeaState;
         private WindSeaSettings wind, initialWind;
@@ -306,6 +306,13 @@ namespace Water
                     wind.seed = wind.seed == int.MaxValue ? 1 : wind.seed + 1;
                     GUI.changed = true;
                 }
+            }
+            Foldout("泡沫", ref foamOpen);
+            if (foamOpen)
+            {
+                Toggle("启用泡沫", ref wind.foamEnabled);
+                Slider("泡沫持续时间", ref wind.foamLifetime, 0.5f, 20f, "0.0", " s");
+                Slider("近岸泡沫强度", ref wind.shoreFoam, 0f, 3f);
             }
             if (GUI.changed) water.SetDebugSimulation(seaState, wind);
             GUI.changed = false;

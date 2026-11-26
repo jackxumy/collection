@@ -110,9 +110,9 @@ namespace Water
         }
 
         private ComputeShader sampler;
-        private RenderTexture samples, incident, state, next, correction, wetness;
+        private RenderTexture samples, incident, state, next, correction, wetness, foam, foamNext;
         private Material originalTerrainMaterial, beachMaterial;
-        private int initializeKernel, stepKernel, publishKernel;
+        private int initializeKernel, stepKernel, publishKernel, foamKernel, clearFoamKernel;
         private int simulationBedRevision = -1;
         private float lastClock = float.NaN;
         private float pendingStepSeconds;
@@ -122,6 +122,8 @@ namespace Water
         private int sampleKernel;
         private float previousSeaLevel = float.NaN;
         private static readonly int Solution = Shader.PropertyToID("_IslandSolution");
+        private static readonly int FoamId = Shader.PropertyToID("_IslandFoam");
+        private static readonly int OceanFoamSettingsId = Shader.PropertyToID("_OceanFoamSettings");
 
         private void LateUpdate()
         {
@@ -138,12 +140,17 @@ namespace Water
                 initializeKernel = sampler.FindKernel("InitializeWater");
                 stepKernel = sampler.FindKernel("StepWater");
                 publishKernel = sampler.FindKernel("PublishWater");
+                foamKernel = sampler.FindKernel("AdvectFoam");
+                clearFoamKernel = sampler.FindKernel("ClearFoam");
                 samples = WaveTexture();
                 incident = WaveTexture();
                 state = WaveTexture();
                 next = WaveTexture();
                 correction = WaveTexture();
                 wetness = WaveTexture(false, RenderTextureFormat.RFloat);
+                // The texture offsets accumulate each frame and need full precision.
+                foam = WaveTexture();
+                foamNext = WaveTexture();
             }
             sampler.SetMatrix("_IslandToWorld", transform.localToWorldMatrix);
             sampler.SetMatrix("_WorldToIslandShore", transform.worldToLocalMatrix);
@@ -168,6 +175,8 @@ namespace Water
                 sampler.SetTexture(initializeKernel, "_Incident", incident);
                 sampler.SetTexture(initializeKernel, "_Wetness", wetness);
                 sampler.Dispatch(initializeKernel, 32,32,1);
+                sampler.SetTexture(clearFoamKernel, "_FoamNext", foam);
+                sampler.Dispatch(clearFoamKernel, 32,32,1);
                 simulationBedRevision = MeshBedRevision;
                 simulationTransform = transform.localToWorldMatrix;
                 simulationBounds = localBounds;
@@ -203,6 +212,18 @@ namespace Water
             sampler.SetFloat("_WetnessDecay", Mathf.Exp(-.035f*elapsed));
             sampler.SetTexture(publishKernel,"_Samples",samples);
             sampler.Dispatch(publishKernel,32,32,1);
+            // Carry surf-zone foam with the published current.
+            float foamLife = Mathf.Max(.25f, Shader.GetGlobalVector(OceanFoamSettingsId).y);
+            float shoreFoam = Shader.GetGlobalVector(OceanFoamSettingsId).z;
+            sampler.SetVector("_ShoreFoamParams", new Vector4(elapsed, Mathf.Exp(-elapsed/(1.4f*foamLife)),
+                Mathf.Exp(-elapsed/.9f), shoreFoam));
+            sampler.SetTexture(foamKernel,"_State",state);
+            sampler.SetTexture(foamKernel,"_IslandShoreField",shoreField);
+            sampler.SetTexture(foamKernel,"_FoamPrevious",foam);
+            sampler.SetTexture(foamKernel,"_FoamNext",foamNext);
+            sampler.Dispatch(foamKernel,32,32,1);
+            (foam,foamNext)=(foamNext,foam);
+            Shader.SetGlobalTexture(FoamId, foam);
             Shader.SetGlobalTexture("_IslandWaveCorrection",correction);
             Shader.SetGlobalTexture("_IslandWetness",wetness);
             Shader.SetGlobalFloat("_IslandOpticsSpacing", Mathf.Max(cell.x,cell.y));
@@ -276,6 +297,8 @@ namespace Water
             ReleaseWaveTexture(ref next);
             ReleaseWaveTexture(ref correction);
             ReleaseWaveTexture(ref wetness);
+            ReleaseWaveTexture(ref foam);
+            ReleaseWaveTexture(ref foamNext);
             if (beachMaterial != null)
             {
                 if (terrain != null && terrain.materialTemplate == beachMaterial)
@@ -290,6 +313,7 @@ namespace Water
             active = null;
             Shader.SetGlobalFloat("_IslandSolutionReady",0);
             Shader.SetGlobalTexture("_IslandWetness",null);
+            Shader.SetGlobalTexture(FoamId,null);
             Shader.SetGlobalVector(BoundsId, Vector4.zero);
             Shader.SetGlobalVector(TerrainBoundsId, Vector4.zero);
         }

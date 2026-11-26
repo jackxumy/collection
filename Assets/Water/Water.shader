@@ -40,8 +40,6 @@ Shader "Water"
                 float3 eye = toPixel / distanceToEye;
                 float2 rest = input.restXZ;
                 float pixelWidth = max(length(ddx(rest)), length(ddy(rest)));
-                float2 foamDx = ddx(input.positionWS.xz);
-                float2 foamDy = ddy(input.positionWS.xz);
                 IslandShoreSample shore = SampleIslandShore(input.positionWS);
                 float shoreOpacity = ClipIslandWater(input.positionWS, shore);
 
@@ -61,7 +59,6 @@ Shader "Water"
                 }
 
                 SeaSample sea = evaluateSeaPixel(rest, input.positionWS, eye, pixelWidth);
-                float interactionFoam = SampleShoreWater(input.positionWS.xz).y;
                 float2 rippleSlope = 0.0;
                 float2 interactionUV = (input.positionWS.xz - _ShoreInteractionBounds.xy) * _ShoreInteractionBounds.zw;
                 bool interacts = _ShoreInteractionBounds.z > 0.0 && all(abs(interactionUV - .5) < .5);
@@ -96,9 +93,9 @@ Shader "Water"
                 float3 light = _VoxelDaylight > 0.03
                     ? SkyApparentSunDirection(_VoxelSunDirection, GetCameraPositionWS().y)
                     : -_VoxelSunDirection;
-                float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth, shore, GetNormalizedScreenSpaceUV(input.positionCS));
-                color = ShadeIslandFoam(color, input.positionWS, foamDx, foamDy, -eye, _VoxelDaylight, shore);
-                color = lerp(color, float3(.68, .81, .79) * (.25 + .75 * _VoxelDaylight), interactionFoam);
+                OceanFoam foam = EvaluateOceanFoam(input.positionWS, -eye, sea.normal, shore);
+                float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth, shore,
+                    GetNormalizedScreenSpaceUV(input.positionCS), foam);
                 float3 horizon = OceanHorizonSky(eye, input.positionWS.y);
                 color = ApplyOceanHaze(color, horizon, distanceToEye);
 

@@ -6,7 +6,9 @@ SAMPLER(sampler_Island_Linear_Clamp);
 TEXTURE2D(_IslandSolution);
 TEXTURE2D(_IslandWaveCorrection);
 TEXTURE2D(_IslandWetness);
+TEXTURE2D(_IslandFoam); // xy: total and fresh foam, zw: world-space texture offset
 float _IslandSolutionReady;
+float4 _OceanFoamSettings; // x: enabled, y: lifetime (s), z: shore gain
 TEXTURE2D(_IslandCaustics);
 SAMPLER(sampler_IslandCaustics);
 TEXTURE2D(_IslandTerrainField);
@@ -104,54 +106,6 @@ float ClipIslandWater(float3 positionWS, IslandShoreSample shore)
     if (_IslandSolutionReady > .5) depth = min(depth, ShoreState(shore).y);
     clip(depth - .008);
     return lerp(1.0, smoothstep(.008, .065, depth), shore.coverage);
-}
-
-float3 ShadeIslandFoam(float3 color, float3 position, float2 dx, float2 dy, float3 view,
-    float daylight, IslandShoreSample shore)
-{
-    // Convert screen derivatives of reef distance to its outward world-XZ
-    // gradient. A passing or receding flow should not paint the whole rim.
-    float2 dr = float2(ddx(shore.distanceToRock),ddy(shore.distanceToRock));
-    float det = dx.x*dy.y-dx.y*dy.x;
-    float2 reefOut = sign(det)*float2(dr.x*dy.y-dr.y*dx.y,dr.y*dx.x-dr.x*dy.x);
-    [branch] if (shore.coverage <= 0 || _IslandSolutionReady < .5) return color;
-    float4 state = ShoreState(shore);
-    // The reef crest atlas contains discrete hit heights and a no-hit sentinel.
-    // Use the continuous sand surface for swash and the reef distance field for impacts.
-    float sandDepth = max(0, position.y - shore.bed);
-    float depth = max(.001, state.y);
-    float2 velocity = state.zw;
-    float speed = length(velocity);
-    float activity = smoothstep(.12, .85, speed / sqrt(9.81 * max(.035, depth)));
-    float crest = smoothstep(.10, .40, state.x / max(.15, state.y));
-    float closingSpeed = -dot(velocity,reefOut)/max(length(reefOut),1e-7);
-    float impact = (1 - smoothstep(.12, 1.1, shore.distanceToRock))
-        * smoothstep(.12,.7,closingSpeed);
-
-    // Two independently wrapped samples carry the open cells with the local
-    // current. Each sample has zero weight at its own phase reset.
-    float phase = frac(_Time.y * .56);
-    float2 drift = velocity * (.80 / (1 + .45 * speed));
-    float2 uv = position.xz * .31;
-    float laceA = SAMPLE_TEXTURE2D_GRAD(_IslandCaustics, sampler_IslandCaustics,
-        uv - (phase - .5) * drift * .31, dx * .31, dy * .31).r;
-    float laceB = SAMPLE_TEXTURE2D_GRAD(_IslandCaustics, sampler_IslandCaustics,
-        uv + float2(.31,.67) - (frac(phase + .5) - .5) * drift * .31, dx * .31, dy * .31).r;
-    float lace = lerp(smoothstep(.12,.39,laceB), smoothstep(.12,.39,laceA), 1 - abs(phase * 2 - 1));
-    float patch = SAMPLE_TEXTURE2D_GRAD(_IslandCaustics, sampler_IslandCaustics,
-        position.xz * .075 - drift * .018, dx * .075, dy * .075).r;
-
-    // A shallow ribbon in physical water depth, independent of screen-quad
-    // derivatives and the stepped reef top. Break the ribbon into streaks.
-    float rimDepth = .025 + .065 * patch;
-    float rim = 1 - smoothstep(.008, .055, abs(sandDepth - rimDepth));
-    float swash = rim * lace * (.34 + .46 * activity);
-    float spray = lace * smoothstep(.045,.25,patch) * activity
-        * max(.44 * crest * (1 - smoothstep(.4,2.2,depth)), .55 * impact);
-    float coverage = max(swash,spray) * smoothstep(.003,.015,state.y)
-        * shore.coverage * smoothstep(-.12,.20,view.y);
-    float3 foamColor = float3(.82,.89,.88) * (.20 + .80 * daylight);
-    return lerp(color, foamColor, coverage);
 }
 
 #endif

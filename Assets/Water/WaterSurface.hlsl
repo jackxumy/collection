@@ -7,6 +7,7 @@
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/CommonLighting.hlsl"
 
 #include "Shore/UnderwaterLight.hlsl"
+#include "OceanFoam.hlsl"
 
 TEXTURECUBE(_OceanSkyReflection);
 SAMPLER(sampler_OceanSkyReflection);
@@ -37,6 +38,7 @@ struct SeaSample
     float3 reflectionNormal;
     float height;
     float lostVariance; // slope variance of waves too small for the pixel footprint
+    float jacobian;     // area change of the choppy displacement; below 1 on compressed crests
 };
 
 // One FFT cascade: hardware trilinear/anisotropic filtering band-limits the slopes, and the
@@ -116,6 +118,8 @@ SeaSample evaluateSeaPixel(float2 rest, float3 position, float3 viewRay, float p
     float3 longerTangentZ = tangentZ;
     // Give the shortest waves a wider footprint so their normals do not alias into glints.
     OCEAN_FFT_CASCADE(2, rest * uvScale.z, enabled * _CapillaryStrength, 1.6)
+    // Folding of the resolved gravity waves. Capillaries do not break.
+    float jacobian = longerTangentX.x * longerTangentZ.z - longerTangentX.z * longerTangentZ.x;
 
     float4 train = SampleWaveTrain(rest, _OceanWaveTime, pixelWidth,_SharpCrestStrength);
     height += train.x;
@@ -144,6 +148,7 @@ SeaSample evaluateSeaPixel(float2 rest, float3 position, float3 viewRay, float p
     }
     sea.height = height;
     sea.lostVariance = lostVariance;
+    sea.jacobian = jacobian;
     return sea;
 }
 
@@ -260,7 +265,7 @@ float4 FilteredOceanSky(float3 normal, float3 view, float altitude, float lostVa
 }
 
 float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, float pixelWidth,
-    IslandShoreSample shore, float2 screenUV)
+    IslandShoreSample shore, float2 screenUV, OceanFoam foam)
 {
     float3 normal = sea.normal;
     float lostVariance = sea.lostVariance;
@@ -287,8 +292,18 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, f
     float forward = pow(saturate(dot(-view, light)), 4.0);
     float3 subsurfaceTint = lerp(_ScatterColor.rgb * float3(0.75, 1.05, 1.0),
         _OceanBodyColor.rgb * (_ScatterColor.rgb / ClearWaterColor), _OceanBodyColor.a);
+    // A crest compressed by the choppy motion is thinner, and a wind wave about
+    // to break is sharp-topped: both glow more strongly when backlit.
+    float thinning = saturate(1.0 - sea.jacobian);
     float3 subsurface = subsurfaceTint * sunIrradiance * INV_PI * _SubsurfaceStrength
-                      * crest * crest * (forward * 3.0 + 0.25) * (1.0 - fresnel);
+                      * (crest * crest + 1.6 * thinning) * (forward * 3.0 + 0.25) * (1.0 - fresnel);
+
+    // Entrained bubbles under and around the foam scatter the light that
+    // penetrates the surface back up: aerated water turns pale turquoise.
+    float3 bubbleTint = lerp(float3(0.55, 0.86, 0.84), 1.0, 0.35 + 0.4 * _OceanBodyColor.a);
+    // Additive: the refracted seabed in shallow water must stay visible.
+    body += bubbleTint * downwelling * (0.10 * foam.aeration);
+    subsurface *= 1.0 + foam.aeration;
 
     float3 color = (body + subsurface) * (1.0 - skyReflection.a) + skyReflection.rgb;
 
@@ -346,9 +361,22 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, f
     float grazingWidth = 0.055 + unresolvedGlints * sqrt(lostVariance);
     glint *= smoothstep(0.0, grazingWidth, nDotV);
     float shoreSun = 0;
+    float sceneSun = 1;
+    if ((shallow > 0 || foam.coverage > 0.002) && _VoxelDaylight > 0)
+        sceneSun = FogSceneSunVisibility(positionWS);
     if (shallow > 0 && _VoxelDaylight > 0)
-        shoreSun = shallow * _VoxelDaylight * FogSceneSunVisibility(positionWS);
-    return color + sunIrradiance * glint * (.18 + 7.0 * shoreSun);
+        shoreSun = shallow * _VoxelDaylight * sceneSun;
+    color += sunIrradiance * glint * (.18 + 7.0 * shoreSun);
+
+    [branch] if (foam.coverage > 0.002)
+    {
+        float3 tint = _ScatterColor.rgb / max(1e-4, max(_ScatterColor.r, max(_ScatterColor.g, _ScatterColor.b)));
+        float3 foamColor = ShadeFoam(foam, view, light, sunIrradiance * sceneSun, skyAmbient,
+            lerp(1.0, tint, 0.45));
+        // The thinnest lace lets a little of the water show through.
+        color = lerp(color, foamColor, foam.coverage * lerp(0.82, 1.0, foam.thickness));
+    }
+    return color;
 }
 
 #endif

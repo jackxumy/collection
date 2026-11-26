@@ -62,6 +62,7 @@ namespace Water
             Shader.PropertyToID("_OceanFFTDisplacement0"), Shader.PropertyToID("_OceanFFTDisplacement1"),
             Shader.PropertyToID("_OceanFFTDisplacement2")
         };
+        private static readonly int OceanFoamSettingsId = Shader.PropertyToID("_OceanFoamSettings");
         private static readonly int WaveSettingsId = Shader.PropertyToID("_WaveSettings");
         private static readonly int WaveHeightScaleId = Shader.PropertyToID("_WaveHeightScale");
 
@@ -319,6 +320,7 @@ namespace Water
             Shader.SetGlobalFloat("_OceanOpticsActive", 0f);
             RestoreSurfaceMaterial();
             Shader.SetGlobalVector("_WaveTrain", Vector4.zero);
+            Shader.SetGlobalVector(OceanFoamSettingsId, Vector4.zero);
 #if UNITY_EDITOR
             UnityEditor.EditorApplication.update -= RequestOceanPreview;
 #endif
@@ -354,6 +356,8 @@ namespace Water
             float verticalMargin = amplitude + 4f * windSeaHeight;
             Vector2 windDirection = Bearing(heading + windSea.directionOffset);
             Shader.SetGlobalVector("_OceanWindDirection", new Vector4(windDirection.x, windDirection.y, windSea.PeakAngularFrequency(), 0));
+            Shader.SetGlobalVector(OceanFoamSettingsId, new Vector4(windSea.foamEnabled ? 1f : 0f,
+                Mathf.Max(.25f, windSea.foamLifetime), Mathf.Max(0f, windSea.shoreFoam), 0f));
             fft?.Configure(windSea, heading + windSea.directionOffset);
             float halfSize = Mathf.Clamp(wavelength * 3f, 60f, 1200f);
             bool hasIsland = IslandShore.TryGetWaterMeshArea(this, out Rect area);

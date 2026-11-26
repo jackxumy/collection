@@ -1,0 +1,140 @@
+// Procedural, tileable sea-foam detail generated once at start-up.
+//   R: foam density. Thresholding it against the local foam amount keeps the
+//      dense core of fresh foam and leaves a web of bubble walls as it ages.
+//   G: small bubble rims for sparkle and fine relief.
+//   BA: gradient of the foam relief in texels, for lighting the foam volume.
+#pragma kernel Density
+#pragma kernel Relief
+
+#define SIZE 512u
+
+RWTexture2D<float2> _Density;
+Texture2D<float2> _DensitySource;
+RWTexture2D<float4> _Foam;
+uint _Seed;
+
+uint Hash(uint x)
+{
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float2 Hash2(uint2 cell, uint salt)
+{
+    uint h = Hash(uint(cell.x) * 1973u + Hash(uint(cell.y) * 9277u + Hash(salt + _Seed)));
+    return float2(h & 0xffffu, h >> 16) / 65535.0;
+}
+
+// Periodic Voronoi on an n x n lattice over the unit tile.
+// Returns F1, F2 and the per-cell random value of the nearest site.
+float3 Cells(float2 uv, uint n, uint salt, float jitter)
+{
+    float2 p = frac(uv) * n;
+    int2 cell = int2(floor(p));
+    float2 f = p - cell;
+    float f1 = 8.0, f2 = 8.0, id = 0.0;
+    [unroll] for (int j = -2; j <= 2; j++)
+    [unroll] for (int i = -2; i <= 2; i++)
+    {
+        int2 c = cell + int2(i, j);
+        // frac puts the base cell inside the tile. The search extends at most
+        // two cells out, so one tile of bias suffices before unsigned wrapping.
+        uint2 wrapped = uint2(c + int(n)) % n;
+        float2 h = Hash2(wrapped, salt);
+        float2 d = float2(i, j) + 0.5 + jitter * (h - 0.5) - f;
+        float dist = length(d);
+        if (dist < f1) { f2 = f1; f1 = dist; id = frac(h.x * 7.13 + h.y * 3.71); }
+        else if (dist < f2) f2 = dist;
+    }
+    return float3(f1, f2, id);
+}
+
+float ValueNoise(float2 uv, uint n, uint salt)
+{
+    float2 p = frac(uv) * n;
+    uint2 cell = uint2(floor(p));
+    float2 f = p - cell;
+    f = f * f * (3.0 - 2.0 * f);
+    uint2 next = (cell + 1u) % n;
+    float a = Hash2(cell, salt).x;
+    float b = Hash2(uint2(next.x, cell.y), salt).x;
+    float c = Hash2(uint2(cell.x, next.y), salt).x;
+    float d = Hash2(next, salt).x;
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+float Fbm(float2 uv, uint n, uint salt)
+{
+    float sum = 0.0, weight = 0.5, total = 0.0;
+    [unroll] for (int o = 0; o < 4; o++)
+    {
+        sum += weight * ValueNoise(uv, n << o, salt + o * 31u);
+        total += weight;
+        weight *= 0.5;
+    }
+    return sum / total;
+}
+
+// Bubble walls: bright where two neighbouring bubbles meet. Wall thickness
+// varies per bubble so the web is not uniform.
+float Walls(float3 v, float width)
+{
+    float w = width * (0.6 + 0.8 * v.z);
+    return 1.0 - smoothstep(0.0, w, v.y - v.x);
+}
+
+[numthreads(8, 8, 1)]
+void Density(uint3 id : SV_DispatchThreadID)
+{
+    float2 uv = (id.xy + 0.5) / SIZE;
+    // Warp the lattice so bubble walls bend like a stretched film.
+    float2 warp = float2(Fbm(uv, 4, 11u), Fbm(uv, 4, 23u)) - 0.5;
+    float2 q = uv + 0.035 * warp;
+
+    float3 large = Cells(q, 7, 101u, 0.95);
+    float3 medium = Cells(q + 0.13, 17, 211u, 0.95);
+    float3 small = Cells(q + 0.37, 41, 307u, 0.9);
+    float3 fine = Cells(uv, 96, 401u, 0.9);
+
+    float web = 0.50 * Walls(large, 0.16) + 0.34 * Walls(medium, 0.20) + 0.22 * Walls(small, 0.26);
+    // Large bubbles leave open holes; their centres dissolve first.
+    float hole = smoothstep(0.15, 0.55, large.x) * (0.35 + 0.65 * large.z);
+    float patches = Fbm(uv, 3, 503u);
+    float density = web + 0.55 * (patches - 0.5) - 0.18 * hole + 0.30;
+    // Soft dense clumps where many walls meet give the foam its cotton look.
+    density += 0.25 * smoothstep(0.55, 0.85, Fbm(uv, 6, 601u));
+
+    // Bubble rims of differing sizes for glints and relief.
+    float radius = 0.18 + 0.22 * fine.z;
+    float ring = (fine.x - radius) / 0.06;
+    float rim = exp(-ring * ring) * step(0.35, fine.z);
+    _Density[id.xy] = float2(saturate(density), rim);
+}
+
+[numthreads(8, 8, 1)]
+void Relief(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = int2(id.xy);
+    // Blur the density slightly before taking its slope: the foam surface
+    // is a rounded mound over the bubble web, not a sharp step.
+    float h[4];
+    int2 offsets[4] = { int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2) };
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        int2 c = p + offsets[k];
+        float sum = 0.0;
+        [unroll] for (int j = -1; j <= 1; j++)
+        [unroll] for (int i = -1; i <= 1; i++)
+        {
+            // SIZE is a power of two. The low bits also wrap negative offsets.
+            uint2 s = uint2(c + int2(i, j)) & (SIZE - 1u);
+            float2 v = _DensitySource[s];
+            sum += v.x + 0.35 * v.y;
+        }
+        h[k] = sum / 9.0;
+    }
+    float2 center = _DensitySource[p];
+    _Foam[p] = float4(center, (h[0] - h[1]) * 0.25, (h[2] - h[3]) * 0.25);
+}
