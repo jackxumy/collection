@@ -65,6 +65,7 @@ Shader "Terrain/Interactive Beach"
             #include "Packages/com.unity.render-pipelines.universal/Shaders/Terrain/TerrainLitInput.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/Shaders/Terrain/TerrainLitPasses.hlsl"
             #include "../ShoreInteraction.hlsl"
+            #include "../../IslandShore.hlsl"
             float4 _BeachSandLayer;
 
             half4 BeachFragment(Varyings input) : SV_Target
@@ -77,7 +78,17 @@ Shader "Terrain/Interactive Beach"
                 float2 splatUV = (input.uvMainAndLM.xy * (_Control_TexelSize.zw - 1.0) + .5) *
                     _Control_TexelSize.xy;
                 float sand = saturate(dot(_BeachSandLayer, SAMPLE_TEXTURE2D(_Control, sampler_Control, splatUV)));
-                color.rgb *= 1.0 - sand * (.32 * layers.r + .40 * layers.g - .19 * rim);
+                float wetness = max(layers.r, IslandWetness(xz));
+                color.rgb *= 1.0 - sand * (.53 * wetness + .40 * layers.g - .19 * rim);
+                if (_IslandSolutionReady > .5)
+                {
+                    float film = SAMPLE_TEXTURE2D_LOD(_IslandWaveCorrection,sampler_Island_Linear_Clamp,
+                        IslandSimulationUV(xz),0).g;
+                    float3 view = GetWorldSpaceNormalizeViewDir(input.positionWS);
+                    float fresnel = .02 + .98*pow(1-saturate(view.y),5);
+                    float cover = sand*smoothstep(.0005,.006,film);
+                    color.rgb = lerp(color.rgb, SampleSH(float3(0,1,0)), cover*(.10 + .90*fresnel));
+                }
                 return color;
             }
             ENDHLSL

@@ -103,16 +103,20 @@ namespace Water
             active = this;
             ocean = FindFirstObjectByType<Water>();
             terrain = GetComponentInChildren<Terrain>();
+            if (Application.IsPlaying(gameObject)) BindBeachMaterial();
             terrainDirty = true;
             TerrainCallbacks.heightmapChanged += OnHeightmapChanged;
             Bind();
         }
 
         private ComputeShader sampler;
-        private RenderTexture samples, incident, boundary, state, next, correction;
+        private RenderTexture samples, incident, state, next, correction, wetness, poolDepth;
+        private Texture2D poolCapacity;
+        private Material originalTerrainMaterial, beachMaterial;
         private int initializeKernel, stepKernel, publishKernel;
         private int simulationBedRevision = -1;
         private float lastClock = float.NaN;
+        private float pendingStepSeconds;
         private Matrix4x4 simulationTransform;
         private Vector4 simulationBounds;
         private Texture2D simulationBed;
@@ -137,10 +141,11 @@ namespace Water
                 publishKernel = sampler.FindKernel("PublishWater");
                 samples = WaveTexture();
                 incident = WaveTexture();
-                boundary = WaveTexture();
                 state = WaveTexture();
                 next = WaveTexture();
-                correction = WaveTexture(false, RenderTextureFormat.RFloat);
+                correction = WaveTexture();
+                wetness = WaveTexture(false, RenderTextureFormat.RFloat);
+                poolDepth = WaveTexture(false, RenderTextureFormat.RFloat);
             }
             sampler.SetMatrix("_IslandToWorld", transform.localToWorldMatrix);
             sampler.SetMatrix("_WorldToIslandShore", transform.worldToLocalMatrix);
@@ -151,7 +156,6 @@ namespace Water
             sampler.SetTexture(sampleKernel, "_IslandShoreField", shoreField);
             sampler.SetTexture(sampleKernel, "_IslandTerrainField", terrainField != null ? terrainField : Texture2D.blackTexture);
             sampler.SetTexture(sampleKernel, "_Samples", incident);
-            sampler.SetTexture(sampleKernel, "_BoundaryTarget", boundary);
             Vector3 scale = transform.lossyScale;
             Vector2 cell = new Vector2(Mathf.Abs(scale.x)*localBounds.z/samples.width,
                 Mathf.Abs(scale.z)*localBounds.w/samples.height) * 2f;
@@ -162,26 +166,35 @@ namespace Water
             if (simulationBedRevision != MeshBedRevision || simulationTransform != transform.localToWorldMatrix ||
                 simulationBounds != localBounds || simulationBed != shoreField || float.IsNaN(lastClock) || clock < lastClock)
             {
+                BuildPoolCapacity();
+                sampler.SetTexture(initializeKernel, "_PoolDepth", poolDepth);
                 sampler.SetTexture(initializeKernel, "_Next", state);
                 sampler.SetTexture(initializeKernel, "_Incident", incident);
-                sampler.SetTexture(initializeKernel, "_Boundary", boundary);
+                sampler.SetTexture(initializeKernel, "_Boundary", incident);
+                sampler.SetTexture(initializeKernel, "_Wetness", wetness);
                 sampler.Dispatch(initializeKernel, 32,32,1);
                 simulationBedRevision = MeshBedRevision;
                 simulationTransform = transform.localToWorldMatrix;
                 simulationBounds = localBounds;
                 simulationBed = shoreField;
                 lastClock = clock;
+                pendingStepSeconds = 0;
             }
 
-            float elapsed = Mathf.Clamp(clock-lastClock,0,.1f);
+            float elapsed = Mathf.Clamp(clock-lastClock,0,Application.isPlaying ? Time.maximumDeltaTime : .1f);
             lastClock = clock;
-            const float maxVelocity = 25f;
+            float maxVelocity = Mathf.Clamp(6f + Mathf.Sqrt(2f*9.81f*ocean.VerticalWaveMargin), 8f, 25f);
             float designDepth = Mathf.Max(45f,-terrainElevation.x) + 2f*ocean.VerticalWaveMargin + 8f;
             float maxDt = .42f / ((maxVelocity+Mathf.Sqrt(9.81f*designDepth)) * (1f/cell.x + 1f/cell.y));
-            int steps = Mathf.CeilToInt(elapsed/maxDt);
+            // Preserve substep time across frames instead of rounding every
+            // frame up to an extra full-grid dispatch.
+            pendingStepSeconds += elapsed;
+            int steps = Mathf.FloorToInt(pendingStepSeconds/maxDt);
+            pendingStepSeconds -= steps*maxDt;
             sampler.SetFloat("_SpeedLimit",maxVelocity);
-            sampler.SetFloat("_Dt",elapsed/Mathf.Max(1,steps));
-            sampler.SetTexture(stepKernel,"_Boundary",boundary);
+            sampler.SetFloat("_Dt",maxDt);
+            sampler.SetTexture(stepKernel,"_PoolCapacity",poolCapacity);
+            sampler.SetTexture(stepKernel,"_Boundary",incident);
             for (int i=0;i<steps;i++)
             {
                 sampler.SetTexture(stepKernel,"_State",state);
@@ -189,16 +202,96 @@ namespace Water
                 sampler.Dispatch(stepKernel,32,32,1);
                 (state,next)=(next,state);
             }
-            sampler.SetTexture(publishKernel,"_Boundary",boundary);
+            sampler.SetTexture(publishKernel,"_Boundary",incident);
             sampler.SetTexture(publishKernel,"_Incident",incident);
             sampler.SetTexture(publishKernel,"_State",state);
             sampler.SetTexture(publishKernel,"_Correction",correction);
+            sampler.SetTexture(publishKernel,"_Wetness",wetness);
+            sampler.SetTexture(publishKernel,"_PoolDepth",poolDepth);
+            sampler.SetTexture(publishKernel,"_PoolCapacity",poolCapacity);
+            sampler.SetFloat("_PoolSeconds",elapsed);
+            sampler.SetFloat("_WetnessDecay", Mathf.Exp(-.035f*elapsed));
             sampler.SetTexture(publishKernel,"_Samples",samples);
             sampler.Dispatch(publishKernel,32,32,1);
             Shader.SetGlobalTexture("_IslandWaveCorrection",correction);
+            Shader.SetGlobalTexture("_IslandWetness",wetness);
             Shader.SetGlobalFloat("_IslandOpticsSpacing", Mathf.Max(cell.x,cell.y));
             Shader.SetGlobalTexture(Solution, samples);
             Shader.SetGlobalFloat("_IslandSolutionReady", 1);
+        }
+
+        // Priority flood: the first route from the sea to a cell crosses its
+        // lowest possible spill elevation, including outlets several cells away.
+        private void BuildPoolCapacity()
+        {
+            int size = incident.width;
+            int first = size/4, last = size-first-1;
+            var previous = RenderTexture.active;
+            var bed = new Texture2D(size,size,TextureFormat.RGBAFloat,false,true);
+            try
+            {
+                RenderTexture.active = incident;
+                bed.ReadPixels(new Rect(0,0,size,size),0,0,false);
+                var samplesCPU = bed.GetRawTextureData<Color>();
+                var capacity = new float[size*size];
+                var visited = new bool[capacity.Length];
+                var front = new System.Collections.Generic.SortedSet<(float level,int index)>();
+                void Visit(int x,int y,float outlet)
+                {
+                    if (x<first || x>last || y<first || y>last) return;
+                    int i = y*size+x;
+                    if (visited[i]) return;
+                    visited[i] = true;
+                    float height = samplesCPU[i].a;
+                    float spill = Mathf.Max(height,outlet);
+                    capacity[i] = spill-height;
+                    front.Add((spill,i));
+                }
+                for (int k=first;k<=last;k++)
+                {
+                    Visit(first,k,float.NegativeInfinity);
+                    Visit(last,k,float.NegativeInfinity);
+                    Visit(k,first,float.NegativeInfinity);
+                    Visit(k,last,float.NegativeInfinity);
+                }
+                while (front.Count>0)
+                {
+                    var cell = front.Min;
+                    front.Remove(cell);
+                    int x = cell.index%size, y = cell.index/size;
+                    Visit(x-1,y,cell.level);
+                    Visit(x+1,y,cell.level);
+                    Visit(x,y-1,cell.level);
+                    Visit(x,y+1,cell.level);
+                }
+                if (poolCapacity == null)
+                    poolCapacity = new Texture2D(size,size,TextureFormat.RFloat,false,true);
+                poolCapacity.SetPixelData(capacity,0);
+                poolCapacity.Apply(false,false);
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+                if (Application.isPlaying) Destroy(bed); else DestroyImmediate(bed);
+            }
+        }
+
+        private void BindBeachMaterial()
+        {
+            if (terrain == null) return;
+            var shader = Resources.Load<Shader>("InteractiveBeach");
+            if (shader == null || !shader.isSupported) return;
+
+            originalTerrainMaterial = terrain.materialTemplate;
+            beachMaterial = originalTerrainMaterial != null ? new Material(originalTerrainMaterial) : new Material(shader);
+            beachMaterial.shader = shader;
+            beachMaterial.hideFlags = HideFlags.HideAndDontSave;
+            int layer = System.Array.FindIndex(terrain.terrainData.terrainLayers,
+                item => item != null && item.name.IndexOf("sand", System.StringComparison.OrdinalIgnoreCase) >= 0);
+            var sandLayer = Vector4.zero;
+            sandLayer[layer >= 0 && layer < 4 ? layer : 0] = 1f;
+            beachMaterial.SetVector("_BeachSandLayer", sandLayer);
+            terrain.materialTemplate = beachMaterial;
         }
 
         internal static RenderTexture WaveTexture(bool mipMaps = false, RenderTextureFormat format = RenderTextureFormat.ARGBFloat)
@@ -245,14 +338,30 @@ namespace Water
             ReleaseTerrainField();
             ReleaseWaveTexture(ref samples);
             ReleaseWaveTexture(ref incident);
-            ReleaseWaveTexture(ref boundary);
             ReleaseWaveTexture(ref state);
             ReleaseWaveTexture(ref next);
             ReleaseWaveTexture(ref correction);
+            ReleaseWaveTexture(ref wetness);
+            ReleaseWaveTexture(ref poolDepth);
+            if (poolCapacity != null)
+            {
+                if (Application.isPlaying) Destroy(poolCapacity); else DestroyImmediate(poolCapacity);
+                poolCapacity = null;
+            }
+            if (beachMaterial != null)
+            {
+                if (terrain != null && terrain.materialTemplate == beachMaterial)
+                    terrain.materialTemplate = originalTerrainMaterial;
+                if (Application.isPlaying) Destroy(beachMaterial);
+                else DestroyImmediate(beachMaterial);
+                beachMaterial = null;
+                originalTerrainMaterial = null;
+            }
             lastClock = float.NaN;
             if (active != this) return;
             active = null;
             Shader.SetGlobalFloat("_IslandSolutionReady",0);
+            Shader.SetGlobalTexture("_IslandWetness",null);
             Shader.SetGlobalVector(BoundsId, Vector4.zero);
             Shader.SetGlobalVector(TerrainBoundsId, Vector4.zero);
         }

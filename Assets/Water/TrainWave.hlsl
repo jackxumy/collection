@@ -14,7 +14,8 @@ float SwellDepthTransmission(float depth, float amplitude)
 }
 
 // Returns elevation, negative time derivative / encounter frequency, and world XZ slope.
-float4 SampleWaveTrain(float2 xz, float clock, float footprint, float crestStrength)
+float4 SampleWaveTrainWithPhase(float2 xz, float clock, float footprint, float crestStrength,
+                                float phaseOffset, float2 gradientOffset)
 {
     if (_WaveTrain.w <= 0) return 0;
     float2 k = _WaveTrain.xy;
@@ -30,8 +31,8 @@ float4 SampleWaveTrain(float2 xz, float clock, float footprint, float crestStren
     float s1, c1, s2, c2;
     sincos(p1, s1, c1);
     sincos(p2, s2, c2);
-    float phase = dot(k, xz) - omega * clock + 1.2 * s1 + .65 * s2;
-    float2 phaseSlope = k + 1.2 * c1 * k1 + .65 * c2 * k2;
+    float phase = dot(k, xz) + phaseOffset - omega * clock + 1.2 * s1 + .65 * s2;
+    float2 phaseSlope = k + gradientOffset + 1.2 * c1 * k1 + .65 * c2 * k2;
     float phaseSpeed = 1.0 + .12 * c1 + .104 * c2;
 
     float sine, x;
@@ -45,5 +46,9 @@ float4 SampleWaveTrain(float2 xz, float clock, float footprint, float crestStren
     float profile = x + sharpness * (x2 - 1.0) * (8.0 * x2 - 2.0);
     float derivative = -sine * (1.0 + sharpness * x * (32.0 * x2 - 20.0));
     return amplitude * float4(profile, derivative * phaseSpeed, derivative * phaseSlope);
+}
+float4 SampleWaveTrain(float2 xz, float clock, float footprint, float crestStrength)
+{
+    return SampleWaveTrainWithPhase(xz,clock,footprint,crestStrength,0,0);
 }
 #endif

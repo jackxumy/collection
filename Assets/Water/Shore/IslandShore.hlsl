@@ -5,6 +5,7 @@ TEXTURE2D(_IslandShoreField);
 SAMPLER(sampler_Island_Linear_Clamp);
 TEXTURE2D(_IslandSolution);
 TEXTURE2D(_IslandWaveCorrection);
+TEXTURE2D(_IslandWetness);
 float _IslandSolutionReady;
 TEXTURE2D(_IslandCaustics);
 SAMPLER(sampler_IslandCaustics);
@@ -52,13 +53,37 @@ IslandShoreSample SampleIslandShore(float3 positionWS)
 // The solver extends half a terrain width beyond each edge.
 float2 SimulationUV(float2 terrainUV) { return (terrainUV + .5) * .5; }
 
+float2 IslandSimulationUV(float2 world)
+{
+    float2 local=mul(_WorldToIslandShore,float4(world.x,_IslandShoreLevels.z,world.y,1)).xz;
+    return SimulationUV((local-_IslandShoreBounds.xy)/max(.001,_IslandShoreBounds.zw));
+}
+
 float WaveCorrection(float2 world)
 {
     if (_IslandSolutionReady < .5) return 0;
-    float2 local=mul(_WorldToIslandShore,float4(world.x,_IslandShoreLevels.z,world.y,1)).xz;
-    float2 uv=SimulationUV((local-_IslandShoreBounds.xy)/max(.001,_IslandShoreBounds.zw));
+    float2 uv=IslandSimulationUV(world);
     if (any(abs(uv-.5)>=.5)) return 0;
     return SAMPLE_TEXTURE2D_LOD(_IslandWaveCorrection,sampler_Island_Linear_Clamp,uv,0).r;
+}
+
+float IslandSurfaceHeight(float2 world, float oceanHeight)
+{
+    if (_IslandSolutionReady < .5) return oceanHeight;
+    float2 uv = IslandSimulationUV(world);
+    float radius = length(uv - .5);
+    if (radius >= .49) return oceanHeight;
+    float height = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv,0).x;
+    float weight = 1 - smoothstep(.43,.49,radius);
+    return lerp(oceanHeight, _IslandShoreLevels.z + height, weight);
+}
+
+float IslandWetness(float2 world)
+{
+    if (_IslandSolutionReady < .5) return 0;
+    float2 uv = IslandSimulationUV(world);
+    if (any(abs(uv - .5) > .25)) return 0;
+    return SAMPLE_TEXTURE2D_LOD(_IslandWetness,sampler_Island_Linear_Clamp,uv,0).r;
 }
 
 float4 ShoreState(IslandShoreSample shore)

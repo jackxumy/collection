@@ -20,8 +20,6 @@ namespace Water
         private Terrain terrain;
         private IslandShore islandShore;
         private Water ocean;
-        private Material originalTerrainMaterial;
-        private Material beachMaterial;
         private Material mannequinMaterial;
         private GameObject actor;
         private CharacterController character;
@@ -341,9 +339,8 @@ namespace Water
             ocean = FindFirstObjectByType<Water>();
             view = Camera.main;
             var simulation = Resources.Load<ComputeShader>("ShoreInteraction");
-            var beach = Resources.Load<Shader>("InteractiveBeach");
             var model = Resources.Load<GameObject>("ShoreMannequin");
-            if (terrain == null || ocean == null || view == null || simulation == null || beach == null || model == null ||
+            if (terrain == null || ocean == null || view == null || simulation == null || model == null ||
                 !SystemInfo.supportsComputeShaders || !SystemInfo.SupportsRandomWriteOnRenderTextureFormat(RenderTextureFormat.ARGBHalf))
             {
                 Debug.LogWarning("Shore demo requires the island, imported mannequin, and ARGBHalf compute support.", this);
@@ -369,15 +366,6 @@ namespace Water
 
             SetupModel(visual, walkClip, idleClip, runClip);
             EndReefPreview();
-            originalTerrainMaterial = terrain.materialTemplate;
-            beachMaterial = originalTerrainMaterial != null ? new Material(originalTerrainMaterial) : new Material(beach);
-            beachMaterial.shader = beach;
-            int layer = Array.FindIndex(terrain.terrainData.terrainLayers,
-                item => item != null && item.name.IndexOf("sand", StringComparison.OrdinalIgnoreCase) >= 0);
-            var sandLayer = Vector4.zero;
-            sandLayer[layer >= 0 && layer < 4 ? layer : 0] = 1f;
-            beachMaterial.SetVector("_BeachSandLayer", sandLayer);
-            terrain.materialTemplate = beachMaterial;
             field = new ShoreInteractionField(simulation, hasRoute ? routeCenter : start);
             actor.transform.SetPositionAndRotation(new Vector3(start.x, GroundHeight(start) + .015f, start.y),
                 Quaternion.LookRotation(new Vector3(offshore.x, 0f, offshore.y)));
@@ -691,7 +679,6 @@ namespace Water
                 if (ocean != null) ocean.SetDetailTarget(null);
                 field.Dispose();
                 field = null;
-                if (terrain != null) terrain.materialTemplate = originalTerrainMaterial;
                 if (view != null) view.transform.SetPositionAndRotation(savedCameraPosition, savedCameraRotation);
                 if (flyCamera != null && flyWasEnabled) flyCamera.enabled = true;
             }
@@ -713,7 +700,6 @@ namespace Water
             if (ballTraction != null) Destroy(ballTraction);
             collision?.Dispose();
             collision = null;
-            if (beachMaterial != null) Destroy(beachMaterial);
             if (mannequinMaterial != null) Destroy(mannequinMaterial);
         }
 
