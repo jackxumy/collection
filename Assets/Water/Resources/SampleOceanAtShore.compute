@@ -128,7 +128,7 @@ float4 Neighbour(int2 p)
     int2 cell=clamp(p,0,255);
     float4 s=_State[cell];
     if(any(cell!=p))
-        return OpenState(s,FromElevation(_Boundary[cell]),float2(p-cell));
+        s=OpenState(s,FromElevation(_Boundary[cell]),float2(p-cell));
     return s;
 }
 
