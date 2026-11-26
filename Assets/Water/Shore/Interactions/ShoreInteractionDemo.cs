@@ -152,7 +152,7 @@ namespace Water
             float sea = ocean.transform.position.y;
             float wading = Mathf.InverseLerp(.10f, 1.15f, sea - position.y);
             float speed = (autoWalk ? 1.85f : Mathf.Lerp(WalkSpeed, RunSpeed, runWeight)) *
-                Mathf.Lerp(1f, .78f, wading);
+                Mathf.Lerp(1f, .86f, wading);
             float acceleration = grounded ? (direction.sqrMagnitude > .001f ? 27f : 36f) : 13f;
             characterVelocity = Vector3.MoveTowards(characterVelocity, direction * speed, acceleration * delta);
             CollisionFlags hit = character.Move((characterVelocity + Vector3.up * verticalSpeed) * delta);
@@ -264,8 +264,8 @@ namespace Water
                 Vector3 drive = Vector3.ClampMagnitude((targetVelocity - planarVelocity) * 10f, 31f) * traction;
                 ball.AddForce(grounded ? Vector3.ProjectOnPlane(drive, support.normal) : drive, ForceMode.Acceleration);
             }
-            ball.drag = Mathf.Lerp(.12f, 1.1f, submerged);
-            ball.angularDrag = Mathf.Lerp(.18f, .8f, submerged);
+            ball.drag = Mathf.Lerp(.12f, .76f, submerged);
+            ball.angularDrag = Mathf.Lerp(.18f, .62f, submerged);
             if (submerged > 0f)
                 ball.AddForce(-Physics.gravity * (.75f * submerged), ForceMode.Acceleration);
 

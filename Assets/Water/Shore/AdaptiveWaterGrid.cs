@@ -8,7 +8,6 @@ namespace Water
     internal sealed class AdaptiveWaterGrid
     {
         private const float Unit = .0625f;
-        private const int IslandStep = 32;
         private const int ShoreStep = 8; // Half-metre triangles across the moving wet front.
         private const int BodyStep = 2;
         private const int OceanStep = 256;
@@ -18,8 +17,7 @@ namespace Water
         private readonly List<Vector3Int> cells = new List<Vector3Int>();
         private readonly Dictionary<Vector2Int, int> corners = new Dictionary<Vector2Int, int>();
         private readonly List<int> edge = new List<int>();
-        private Rect island;
-        private Vector2 worldOrigin;
+        private System.Func<Vector2,float> shoreDistance;
         private Vector2 body;
         private AdaptiveWaterGrid baseGrid;
         private AdaptiveWaterGrid patch;
@@ -39,7 +37,7 @@ namespace Water
         private static Vector2Int Tile(int x, int z) =>
             new Vector2Int(Mathf.FloorToInt((float)x / OceanStep), Mathf.FloorToInt((float)z / OceanStep));
 
-        public void Build(Mesh mesh, float halfSize, float horizon, int rings, Rect islandArea, Vector2 origin, Vector2? detail)
+        public void Build(Mesh mesh, float halfSize, float horizon, int rings, Vector2 origin, Vector2? detail)
         {
             // A terrain/extent change invalidates the base data the worker reads.
             preparing?.GetAwaiter().GetResult();
@@ -49,15 +47,14 @@ namespace Water
             triangles.Clear();
             cells.Clear();
             corners.Clear();
-            island = islandArea;
-            worldOrigin = origin;
+            shoreDistance = IslandShore.GridDistance(origin);
             tileCells.Clear();
             firstIndex.Clear();
             hidden.Clear();
             appliedHidden.Clear();
             skirtEdges.Clear();
             int radius = Mathf.RoundToInt(halfSize / Unit);
-            Subdivide(-radius, -radius, radius * 2, false);
+            Subdivide(-radius, -radius, radius * 2);
 
             for (int i = 0; i < cells.Count; i++)
             {
@@ -307,26 +304,26 @@ namespace Water
             Refine(x+half,z,half);
         }
 
-        private void Subdivide(int x, int z, int size, bool shoreTile)
+        private static float OceanSpacing(float distance)
+        {
+            float t = Mathf.InverseLerp(2f,110f,distance);
+            return Mathf.Lerp(ShoreStep*Unit,OceanStep*Unit,t*t*(3f-2f*t));
+        }
+
+        private void Subdivide(int x, int z, int size)
         {
             float step = size * Unit;
-            float minX = x * Unit, minZ = z * Unit;
-            float maxX = minX + step, maxZ = minZ + step;
-            float dx = Mathf.Max(0f, Mathf.Max(island.xMin - maxX, minX - island.xMax));
-            float dz = Mathf.Max(0f, Mathf.Max(island.yMin - maxZ, minZ - island.yMax));
-            bool nearIsland = size > IslandStep && Mathf.Max(dx, dz) < .9f * step;
-            if (size == IslandStep && island.Overlaps(new Rect(minX, minZ, step, step)))
-                shoreTile = IslandShore.IsShoreTile(worldOrigin + new Vector2(minX + step * .5f, minZ + step * .5f));
-            if (size > OceanStep || nearIsland || (shoreTile && size > ShoreStep))
+            var centre = new Vector2(x*Unit + .5f*step,z*Unit + .5f*step);
+            // The shore may cross the cell even when its centre is offshore.
+            if (size > OceanStep || step > OceanSpacing(shoreDistance(centre)-.707107f*step))
             {
                 int half = size / 2;
-                Subdivide(x, z, half, shoreTile);
-                Subdivide(x, z + half, half, shoreTile);
-                Subdivide(x + half, z, half, shoreTile);
-                Subdivide(x + half, z + half, half, shoreTile);
+                Subdivide(x,z,half);
+                Subdivide(x,z+half,half);
+                Subdivide(x+half,z,half);
+                Subdivide(x+half,z+half,half);
                 return;
             }
-
             Leaf(x,z,size);
         }
 
@@ -375,7 +372,7 @@ namespace Water
         private void Corner(Vector2Int point, float spacing)
         {
             if (corners.TryGetValue(point, out int index))
-                samples[index] = new Vector2(Mathf.Max(samples[index].x, spacing), 0f);
+                samples[index] = new Vector2(Mathf.Max(samples[index].x, spacing), samples[index].y);
             else
                 corners.Add(point, AddVertex(new Vector3(point.x * Unit, 0f, point.y * Unit), spacing));
         }
@@ -384,7 +381,14 @@ namespace Water
         {
             int index = vertices.Count;
             vertices.Add(position);
-            samples.Add(new Vector2(spacing, 0f));
+            var point = new Vector2(position.x,position.z);
+            float footprint = OceanSpacing((baseGrid ?? this).shoreDistance(point));
+            if (baseGrid != null)
+                footprint = Mathf.Lerp(BodyStep*Unit,footprint,Mathf.SmoothStep(0,1,
+                    Mathf.InverseLerp(3f,6f,Vector2.Distance(body,point))));
+            // x describes actual geometry for local contacts. y filters the
+            // ocean spectrum continuously across dyadic mesh transitions.
+            samples.Add(new Vector2(spacing,footprint));
             return index;
         }
 

@@ -219,7 +219,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   seaState:
-    significantWaveHeight: 1.2
+    swellAmplitude: 1
     peakPeriod: 6
     waveFromDegrees: 45
     currentSpeed: 0.25
@@ -228,8 +228,6 @@ MonoBehaviour:
       frequencyResolution: 0
       frequencies: []
       density: []
-  displayGain: 1.25
-  swellShare: 0.55
   windSea:
     enabled: 1
     windSpeed: 6

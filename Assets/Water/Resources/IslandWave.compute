@@ -187,6 +187,7 @@ void Incident(uint3 id:SV_DispatchThreadID)
     float wind=_Wind0.SampleLevel(sampler_Wind0,xz*_InvLengths.x,mip).y*_InvLengths.w;
     float2 inlet = float2(Inlet(p,_LocalDirections.xy),Inlet(p,_LocalDirections.zw));
     float sponge = 1-smoothstep(0,14,edge);
+    vis.x *= SwellDepthTransmission(-_Coast[p].z, _WaveTrain.w * vis.x);
     float2 amplitude = float2(swell,wind)*vis;
     amplitude *= _Initialize ? smoothstep(.25,2,-_Coast[p].z) : inlet/max(sponge,.0001);
     // Incoming height and depth-integrated discharge are related by q=c*eta.

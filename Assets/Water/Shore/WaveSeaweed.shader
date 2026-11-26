@@ -40,7 +40,7 @@ Shader "Water/Wave Seaweed"
             float depth = _IslandShoreLevels.z + state.x - at.y;
             float strength = smoothstep(0,.2,depth) * smoothstep(.003,.05,state.y)
                 * shore.coverage * exp2(-max(depth,0.0)/7.5);
-            float2 velocity = ShoreWorldVelocity(state);
+            float2 velocity = state.zw;
             float2 flow = velocity / (1+length(velocity));
             float2 sway = flow * (strength * _SeaweedBend * blade * blade);
             return positionOS + TransformWorldToObjectDir(float3(sway.x, 0, sway.y), false);

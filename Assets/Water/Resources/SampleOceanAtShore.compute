@@ -1,0 +1,195 @@
+#pragma kernel SampleOcean
+#pragma kernel InitializeWater
+#pragma kernel StepWater
+#pragma kernel PublishWater
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "../Shore/IslandShore.hlsl"
+#include "../OceanDisplacement.hlsl"
+
+RWTexture2D<float4> _Samples, _Next, _BoundaryTarget;
+Texture2D<float4> _Incident, _Boundary, _State;
+RWTexture2D<float> _Correction;
+float2 _Cell;
+float _Dt, _SpeedLimit;
+float4x4 _IslandToWorld;
+float _OceanWaveTime, _SharpCrestStrength, _CapillaryStrength;
+float4 _OceanWindDirection;
+
+// The padded domain uses the same world-space phase as the rendered ocean.
+[numthreads(8,8,1)]
+void SampleOcean(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    _Samples.GetDimensions(width, height);
+    float2 cell = 2.0 * _IslandShoreBounds.zw / float2(width,height);
+    float2 local = _IslandShoreBounds.xy - .5 * _IslandShoreBounds.zw + (id.xy + .5) * cell;
+    float2 world = mul(_IslandToWorld, float4(local.x,0,local.y,1)).xz;
+    float spacing = max(length(mul((float3x3)_IslandToWorld,float3(cell.x,0,0))),
+                        length(mul((float3x3)_IslandToWorld,float3(0,0,cell.y))));
+    float2 rest = world;
+    // Invert horizontal FFT displacement before sampling a fixed world point.
+    [unroll] for (int i=0; i<2; ++i)
+        rest = world - OceanWindDisplacement(rest,spacing,_CapillaryStrength).xz;
+    float eta = OceanDisplacement(rest,spacing,_OceanWaveTime,_SharpCrestStrength,_CapillaryStrength).y;
+    float2 bedUV = (local-_IslandShoreBounds.xy)/_IslandShoreBounds.zw;
+    float2 edgeLocal = _IslandShoreBounds.xy + clamp(bedUV,.0001,.9999)*_IslandShoreBounds.zw;
+    float3 edgeWorld = mul(_IslandToWorld,float4(edgeLocal.x,0,edgeLocal.y,1)).xyz;
+    IslandShoreSample shore = SampleIslandShore(edgeWorld);
+    float bed = max(SampleTerrainBed(shore),shore.rock) - _IslandShoreLevels.z;
+    // The source terrain ends on a shelf. Extend it into a deep-water inlet.
+    float offshore = smoothstep(0,.48,length(max(abs(bedUV-.5)-.5,0)));
+    bed = lerp(bed,min(bed,-45.0),offshore);
+    float swell = SampleWaveTrain(rest,_OceanWaveTime,spacing,_SharpCrestStrength).x;
+    float k = max(.0001,length(_WaveTrain.xy));
+    float2 dir = _WaveTrain.xy / k;
+    // Linear finite-depth discharge q = eta * omega/k in propagation direction.
+    float depth = max(0,-bed);
+    float windK = max(.0001,_OceanWindDirection.z*_OceanWindDirection.z/9.81);
+    float2 swellQ = dir*swell*sqrt(9.81*tanh(k*depth)/k);
+    float2 windQ = _OceanWindDirection.xy*(eta-swell)*sqrt(9.81*tanh(windK*depth)/windK);
+    float2 q = swellQ + windQ;
+    float2 ex = normalize(_WorldToIslandShore[0].xz), ez = normalize(_WorldToIslandShore[2].xz);
+    _Samples[id.xy] = float4(eta,dot(ex,q),dot(ez,q),bed);
+
+    // Gate by group propagation direction, never by instantaneous orbital
+    // velocity: a trough reverses the latter without reversing the wave.
+    float2 radial = ((id.xy+.5)/256.0-.5) / _Cell;
+    float2 outward = normalize(ex*radial.x + ez*radial.y);
+    float swellIn = smoothstep(0,.35,-dot(dir,outward));
+    float windIn = smoothstep(0,.35,-dot(_OceanWindDirection.xy,outward));
+    float2 incomingQ = swellQ*swellIn + windQ*windIn;
+    _BoundaryTarget[id.xy] = float4(swell*swellIn+(eta-swell)*windIn,
+                                    dot(ex,incomingQ),dot(ez,incomingQ),bed);
+}
+
+// Conservative variables (h, hu, hv), with bed elevation in w.
+// Hydrostatic reconstruction after Audusse et al. (2004).
+float4 FromElevation(float4 f)
+{
+    float h = max(0,f.x-f.w);
+    return float4(h, h>.005 ? f.yz : 0, f.w);
+}
+
+// Blend across an annulus in the open sea. A narrow strip along each
+// Cartesian edge would launch four straight wave fronts during spin-up.
+float InteriorWeight(int2 p)
+{
+    float radius = length((p+.5)/256.0-.5);
+    return 1-smoothstep(.27,.49,radius);
+}
+
+[numthreads(8,8,1)]
+void InitializeWater(uint3 id:SV_DispatchThreadID)
+{
+    float bed = _Incident[id.xy].w;
+    _Next[id.xy] = lerp(FromElevation(_Boundary[id.xy]),float4(max(0,-bed),0,0,bed),InteriorWeight(id.xy));
+}
+
+float2 Velocity(float4 s)
+{
+    return s.x>.005 ? s.yz/s.x : 0;
+}
+
+float3 FaceFlux(float4 left, float4 right, float2 n)
+{
+    float bed = max(left.w,right.w);
+    float h = max(0,left.x+left.w-bed), r = max(0,right.x+right.w-bed);
+    // A newly wetted ledge needs a connected water column above its sill.
+    // Mirror the pressure at a dry wall; exchange no mass across that face.
+    if (min(left.x,right.x)<.005 && max(h,r)<=0)
+        return float3(0,n*(.5*9.81*left.x*left.x));
+    float2 u=Velocity(left), v=Velocity(right);
+    float un=dot(u,n), vn=dot(v,n);
+    float speed=max(abs(un)+sqrt(9.81*h),abs(vn)+sqrt(9.81*r));
+    float3 flux=.5*(h*un*float3(1,u)+r*vn*float3(1,v)
+                    -speed*(r*float3(1,v)-h*float3(1,u)));
+    flux.yz += n*(.25*9.81*(h*h+r*r)+.5*9.81*(left.x*left.x-h*h));
+    return flux;
+}
+
+// Incoming shallow-water characteristic comes from the exterior; outgoing
+// information comes from the interior. In the lee the exterior is at rest.
+float4 OpenState(float4 inside, float4 outside, float2 n)
+{
+    float2 ui=Velocity(inside), ue=Velocity(outside);
+    float un=dot(ui,n), en=dot(ue,n);
+    float ci=sqrt(9.81*inside.x), ce=sqrt(9.81*outside.x);
+    if (inside.x>.005 && un>=ci) return inside;
+    if (outside.x>.005 && en<=-ce) return outside;
+    float outgoing=un+2*ci, incoming=en-2*ce;
+    float c=max(0,.25*(outgoing-incoming));
+    float h=c*c/9.81, normalSpeed=.5*(outgoing+incoming);
+    float2 tangential=normalSpeed<0 ? ue-en*n : ui-un*n;
+    return float4(h,h*(tangential+normalSpeed*n),inside.w);
+}
+
+float4 Neighbour(int2 p)
+{
+    int2 cell=clamp(p,0,255);
+    float4 s=_State[cell];
+    if(any(cell!=p))
+        return OpenState(s,FromElevation(_Boundary[cell]),float2(p-cell));
+    return s;
+}
+
+[numthreads(8,8,1)]
+void StepWater(uint3 id:SV_DispatchThreadID)
+{
+    int2 p=id.xy;
+    float4 s=_State[p];
+    float3 fx=FaceFlux(s,Neighbour(p+int2(1,0)),float2(1,0))
+             +FaceFlux(s,Neighbour(p-int2(1,0)),float2(-1,0));
+    float3 fz=FaceFlux(s,Neighbour(p+int2(0,1)),float2(0,1))
+             +FaceFlux(s,Neighbour(p-int2(0,1)),float2(0,-1));
+    s.xyz -= _Dt*(fx/_Cell.x+fz/_Cell.y);
+    float sponge=1-InteriorWeight(p);
+    if(sponge>0)
+    {
+        float2 outward=normalize(((p+.5)/256.0-.5)/_Cell);
+        float4 imposed=OpenState(float4(max(0,s.x),s.yzw),FromElevation(_Boundary[p]),outward);
+        s.xyz=lerp(s.xyz,imposed.xyz,1-exp(-3*_Dt*sponge));
+    }
+    s.x=max(0,s.x);
+    float2 u=Velocity(s);
+    // Semi-implicit Manning bed friction dissipates fast, shallow run-up
+    // without damping deep-water crests or removing water mass.
+    float speed=length(u);
+    float friction=9.81*.018*.018*speed/pow(max(.01,s.x),4.0/3.0);
+    s.yz=s.x*u*min(1,_SpeedLimit/max(.001,speed))/(1+_Dt*friction);
+    _Next[p]=s;
+}
+
+[numthreads(8,8,1)]
+void PublishWater(uint3 id:SV_DispatchThreadID)
+{
+    int2 p=id.xy;
+    float4 s=_State[p], f=_Incident[p];
+    float weight=InteriorWeight(p);
+    float eta=s.x+s.w;
+    // Dry terrain elevations must not pull the last wet triangles up cliffs.
+    float4 a=Neighbour(p+int2(1,0)), b=Neighbour(p-int2(1,0));
+    float4 c=Neighbour(p+int2(0,1)), d=Neighbour(p-int2(0,1));
+    float4 depths=float4(a.x,b.x,c.x,d.x);
+    float4 beds=float4(a.w,b.w,c.w,d.w);
+    if(s.x<.055) {
+        float4 wet=smoothstep(.005,.055,float4(a.x,b.x,c.x,d.x));
+        float sum=dot(wet,1);
+        float extended=sum>.001 ? dot(wet,float4(a.x+a.w,b.x+b.w,c.x+c.w,d.x+d.w))/sum : min(s.w,0);
+        eta=lerp(min(s.w-.005,extended),eta,smoothstep(.005,.055,s.x));
+    }
+    // At a steep solid face a one-cell run-up crest is unresolved. Limit
+    // only its published height against adjoining water on the fluid side.
+    float cellWidth=min(_Cell.x,_Cell.y);
+    if (any(beds > s.w + cellWidth*.5) && any(depths > .055))
+    {
+        float4 levels=beds+depths;
+        float4 wetLevels=lerp(-1e5,levels,step(.055,depths));
+        float highest=max(max(wetLevels.x,wetLevels.y),max(wetLevels.z,wetLevels.w));
+        eta=min(eta,highest+.25*cellWidth);
+    }
+    float correction=weight*(eta-f.x);
+    float2 ex=normalize(_WorldToIslandShore[0].xz), ez=normalize(_WorldToIslandShore[2].xz);
+    float2 u=lerp(Velocity(FromElevation(f)),Velocity(s),weight);
+    _Samples[p]=float4(f.x+correction,lerp(max(0,f.x-f.w),s.x,weight),ex*u.x+ez*u.y);
+    _Correction[p]=correction;
+}

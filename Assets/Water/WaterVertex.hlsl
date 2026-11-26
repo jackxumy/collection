@@ -12,7 +12,6 @@ struct Varyings
     float3 positionWS : TEXCOORD0;
     float2 restXZ : TEXCOORD1;
     float2 skirtXZ : TEXCOORD2;
-    float shoreSpacing : TEXCOORD3;
 };
 
 Varyings Vert(float3 positionOS : POSITION, float2 gridSample : TEXCOORD0)
@@ -26,22 +25,21 @@ Varyings Vert(float3 positionOS : POSITION, float2 gridSample : TEXCOORD0)
     float weight = 1.0 - smoothstep(halfSize * 0.6, halfSize * 0.95, distance(rest.xz, center));
     float shoreSpacing = gridSample.x > 0.0 ? gridSample.x : halfSize;
     float3 position = rest;
-    IslandShoreSample shore = SampleIslandShore(rest);
-    float shoal = IslandShoalWeight(shore);
-    float fineHeight = 0;
     [branch] if (weight > 0.0)
+        position += weight * OceanDisplacement(rest.xz, max(gridSample.y > 0 ? gridSample.y : gridSample.x, .01), _OceanWaveTime,
+            _SharpCrestStrength, _CapillaryStrength);
+    position.y += WaveCorrection(position.xz);
+    IslandShoreSample shore = SampleIslandShore(position);
+    if (_IslandSolutionReady > .5 && shore.coverage > 0)
     {
-        float3 displaced = rest;
-        displaceSea(displaced, max(gridSample.x, 0.01), shoal, fineHeight);
-        position = lerp(rest, displaced, weight);
+        float4 water = ShoreState(shore);
+        float sheet = shore.coverage * (1 - smoothstep(.08, .65, water.y));
+        position.y = lerp(position.y, _IslandShoreLevels.z + water.x, sheet);
     }
-    ShapeIslandWave(rest, shore, position);
-    if (shoal > 0) position.y += shoal * weight * ShoreWindWeight(shore) * fineHeight;
     position.y += SampleShoreWater(position.xz).x * (1.0 - smoothstep(.15, .42, shoreSpacing));
     output.positionWS = position;
     output.restXZ = rest.xz;
     output.skirtXZ = positionOS.xz;
-    output.shoreSpacing = shoreSpacing;
     output.positionCS = TransformWorldToHClip(position);
     return output;
 }

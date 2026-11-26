@@ -13,8 +13,8 @@ Shader "Water"
 
     SubShader
     {
-        // Draw the shallow sheet after the sand and opaque shoreline props.
-        Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="Opaque" "Queue"="Geometry+499" }
+        // Read the opaque colour and depth before writing the displaced interface.
+        Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="Opaque" "Queue"="Transparent-100" }
         Cull Off
         ZWrite On
 
@@ -30,6 +30,7 @@ Shader "Water"
             #pragma target 3.5
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
 
             half4 Frag(Varyings input) : SV_Target
             {
@@ -60,16 +61,6 @@ Shader "Water"
                 }
 
                 SeaSample sea = evaluateSeaPixel(rest, eye, pixelWidth);
-                float shoaling = IslandShoalWeight(shore);
-                [branch] if (shoaling > 0.0)
-                {
-                    float3 shapedNormal = IslandWaveNormal(rest, max(input.shoreSpacing, pixelWidth));
-                    float fine = ShoreWindWeight(shore);
-                    shapedNormal = SafeNormalize(shapedNormal - shapedNormal.y * fine * float3(sea.fineWindSlope.x,0,sea.fineWindSlope.y));
-                    sea.height = lerp(sea.height, IslandWaveHeight(shore) + fine * sea.fineWindHeight, shoaling);
-                    sea.normal = SafeNormalize(lerp(sea.normal, shapedNormal, shoaling));
-                    sea.reflectionNormal = SafeNormalize(lerp(sea.reflectionNormal, shapedNormal, shoaling));
-                }
                 float interactionFoam = SampleShoreWater(input.positionWS.xz).y;
                 float2 rippleSlope = 0.0;
                 float2 interactionUV = (input.positionWS.xz - _ShoreInteractionBounds.xy) * _ShoreInteractionBounds.zw;
@@ -77,22 +68,34 @@ Shader "Water"
                 [branch] if (interacts)
                 {
                     rippleSlope = ShoreRippleSlope(input.positionWS.xz, pixelWidth);
-                    float3 rippleNormal = float3(rippleSlope.x, 0.0, rippleSlope.y) * 1.55;
+                    float3 rippleNormal = float3(rippleSlope.x, 0.0, rippleSlope.y);
                     sea.normal = SafeNormalize(sea.normal - rippleNormal);
                     sea.reflectionNormal = SafeNormalize(sea.reflectionNormal - rippleNormal);
+                }
+                // The underside transmits sky only inside the water-to-air Snell window.
+                float3 face = cross(ddx(input.positionWS),ddy(input.positionWS));
+                if (dot(eye,face) * sign(face.y) > 0)
+                {
+                    float3 n = sea.normal;
+                    float3 skyRay = refract(eye,-n,1.333);
+                    float3 inner = _ScatterColor.rgb * OceanSkyAmbient(input.positionWS.y);
+                    if (dot(skyRay,skyRay) < .5) return half4(WaterPathColor(inner,cameraPosition,eye,distanceToEye),shoreOpacity);
+                    float cosWater = saturate(dot(eye,n));
+                    float cosAir = saturate(dot(skyRay,n));
+                    float2 a = float2(1.333*cosWater,cosWater);
+                    float2 b = float2(cosAir,1.333*cosAir);
+                    float2 r = (a-b)/max(a+b,1e-4);
+                    float3 sky = SampleOceanSky(skyRay,0,input.positionWS.y);
+                    float sunRadius;
+                    float disc = SkyDiscCoverage(skyRay,SkyApparentSunDirection(_VoxelSunDirection,input.positionWS.y),sunRadius);
+                    sky += disc * _VoxelSunColor * CloudSunVisibility(input.positionWS) * 32 * _VoxelDaylight;
+                    return half4(WaterPathColor(lerp(sky,inner,saturate(.5*dot(r,r))),cameraPosition,eye,distanceToEye),shoreOpacity);
                 }
                 float3 light = _VoxelDaylight > 0.03
                     ? SkyApparentSunDirection(_VoxelSunDirection, GetCameraPositionWS().y)
                     : -_VoxelSunDirection;
-                float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth, shore, rippleSlope);
-                float3 shoreFoamColor = ShadeIslandFoam(color, input.positionWS, foamDx, foamDy, -eye, _VoxelDaylight, shore);
-                // Keep the normal-driven ripples readable through the broad
-                // breaker foam around the actor, with a smooth spatial return.
-                float2 interactionOffset = (interactionUV - .5) / max(_ShoreInteractionBounds.zw, 1e-6);
-                float clearWater = interacts ? .72 * (1.0 - smoothstep(2.8, 5.6, length(interactionOffset))) : 0.0;
-                float3 glintDirection = SafeNormalize(light - eye * .45);
-                float opticalContrast = clamp(dot(rippleSlope, glintDirection.xz) * 2.8, -.30, .34);
-                color = lerp(shoreFoamColor, color * (1.0 + opticalContrast), clearWater);
+                float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth, shore, GetNormalizedScreenSpaceUV(input.positionCS));
+                color = ShadeIslandFoam(color, input.positionWS, foamDx, foamDy, -eye, _VoxelDaylight, shore);
                 color = lerp(color, float3(.68, .81, .79) * (.25 + .75 * _VoxelDaylight), interactionFoam);
                 float3 horizon = OceanHorizonSky(eye, input.positionWS.y);
                 color = ApplyOceanHaze(color, horizon, distanceToEye);
@@ -103,7 +106,9 @@ Shader "Water"
                     color = lerp(color, horizon, 0.35 * _HorizonFade *
                         smoothstep(_WaveSettings.w * 0.8, _WaveSettings.w, length(toPixel.xz)));
 
-                return half4(color, shoreOpacity);
+                float spread = max(length(ddx(eye)),length(ddy(eye)));
+                float4 air = WorldVolume(cameraPosition,eye,distanceToEye,spread);
+                return half4(air.rgb + air.a*color, shoreOpacity);
             }
             ENDHLSL
         }
@@ -140,19 +145,9 @@ Shader "Water"
             half4 DepthNormalsFrag(Varyings input) : SV_Target
             {
                 float3 normal = SafeNormalize(cross(ddx(input.positionWS), ddy(input.positionWS)));
-                float pixelWidth = max(length(ddx(input.restXZ)), length(ddy(input.restXZ)));
                 IslandShoreSample shore = SampleIslandShore(input.positionWS);
                 ClipIslandWater(input.positionWS, shore);
                 normal *= normal.y < 0.0 ? -1.0 : 1.0;
-                float shoaling = IslandShoalWeight(shore);
-                [branch] if (shoaling > 0.0)
-                {
-                    float3 solved = IslandWaveNormal(input.restXZ,max(input.shoreSpacing,pixelWidth));
-                    float3 eye = SafeNormalize(input.positionWS - GetCameraPositionWS());
-                    float2 wind = evaluateSeaPixel(input.restXZ,eye,pixelWidth).fineWindSlope * ShoreWindWeight(shore);
-                    solved = SafeNormalize(solved - solved.y * float3(wind.x,0,wind.y));
-                    normal = SafeNormalize(lerp(normal,solved,shoaling));
-                }
                 #if defined(_GBUFFER_NORMALS_OCT)
                     float2 octNormal = PackNormalOctQuadEncode(normal);
                     return half4(PackFloat2To888(saturate(octNormal * 0.5 + 0.5)), 0.0);

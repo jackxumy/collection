@@ -18,10 +18,17 @@ namespace Water
         private const float DetailRadius = 4.2f;
         private const float DetailGridFraction = .24f;
 
+        // Leave steepness headroom for the crest harmonics and directional modulation.
+        private const float MaxSwellSteepness = 0.27f;
+        public float EffectiveSwellPeriod { get; private set; }
+        public const float MaxSwellAmplitude = 30f;
+
         [Serializable]
         public struct SeaState
         {
-            [Min(0)] public float significantWaveHeight;
+            [UnityEngine.Serialization.FormerlySerializedAs("significantWaveHeight")]
+            [Tooltip("Offshore swell amplitude in metres, measured from mean sea level to a crest.")]
+            [InspectorName("涌浪高度 (m)"), Range(0f, MaxSwellAmplitude)] public float swellAmplitude;
             [Min(0)] public float peakPeriod;
             [Range(0, 360)] public float waveFromDegrees;
             [Min(0)] public float currentSpeed;
@@ -39,25 +46,24 @@ namespace Water
 
         [SerializeField] private SeaState seaState = new SeaState
         {
-            significantWaveHeight = 1.2f,
+            swellAmplitude = 1f,
             peakPeriod = 6f,
             waveFromDegrees = 45f,
             currentSpeed = 0.25f,
             currentToDegrees = 90f
         };
-        [SerializeField, Range(0.1f, 16f)] private float displayGain = 1.65f;
-        [Tooltip("Fraction of the displayed height carried by the swell wave train. " +
-                 "The short-crested wind sea comes from the FFT simulation.")]
-        [SerializeField, Range(0f, 1f)] private float swellShare = 0.55f;
         [SerializeField] private WindSeaSettings windSea = new WindSeaSettings();
         [SerializeField, Range(32, 512)] private int meshSegments = 384;
         [SerializeField] private Transform followCamera;
         [Tooltip("Flat, per-pixel shaded sea beyond the displaced grid, out to this distance (m).")]
         [SerializeField, Min(0f)] private float horizonDistance = 18000f;
 
+        private static readonly int[] DisplacementIds = {
+            Shader.PropertyToID("_OceanFFTDisplacement0"), Shader.PropertyToID("_OceanFFTDisplacement1"),
+            Shader.PropertyToID("_OceanFFTDisplacement2")
+        };
         private static readonly int WaveSettingsId = Shader.PropertyToID("_WaveSettings");
         private static readonly int WaveHeightScaleId = Shader.PropertyToID("_WaveHeightScale");
-        private static readonly int CoastSwellVectorId = Shader.PropertyToID("_CoastSwellVector");
 
 
         private MeshFilter meshFilter;
@@ -77,15 +83,13 @@ namespace Water
         private Rect builtIslandArea;
         private int builtBedRevision;
         private float meshVerticalMargin;
+        internal float VerticalWaveMargin => meshVerticalMargin;
         private bool dirty;
         private Vector3 gridOrigin;
         private OceanFFT fft;
         private CommandBuffer fftCommands;
 
         public SeaState CurrentSeaState => seaState;
-        public float DisplayGain => displayGain;
-        internal float WindSpeed => windSea.windSpeed;
-        public float SwellShare => swellShare;
         internal bool IsWireframe => wireframeMaterial != null;
         internal bool CanShowWireframe => SystemInfo.supportsGeometryShaders;
         internal bool HasVisibleSurface => isActiveAndEnabled && mesh != null && meshRenderer.enabled;
@@ -98,11 +102,10 @@ namespace Water
             if (adaptiveGrid == null) dirty = true;
         }
 
-        public void SetDebugSimulation(SeaState state, float gain, float share, WindSeaSettings wind)
+        public void SetDebugSimulation(SeaState state, WindSeaSettings wind)
         {
+            state.swellAmplitude = Mathf.Clamp(state.swellAmplitude, 0f, MaxSwellAmplitude);
             seaState = state;
-            displayGain = Mathf.Clamp(gain, 0.1f, 16f);
-            swellShare = Mathf.Clamp01(share);
             windSea = wind.Copy();
             // Apply at most once on the next frame, including during slider drags.
             dirty = true;
@@ -150,7 +153,9 @@ namespace Water
             if (shader == null || !shader.isSupported) return;
             surfaceMaterial = meshRenderer.sharedMaterial;
             wireframeMaterial = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
-            wireframeMaterial.SetFloat("_SharpCrestStrength", GetSurfaceSettings().sharpCrests);
+            var surface = GetSurfaceSettings();
+            wireframeMaterial.SetFloat("_SharpCrestStrength", surface.sharpCrests);
+            wireframeMaterial.SetFloat("_CapillaryStrength", surface.capillary);
             meshRenderer.sharedMaterial = wireframeMaterial;
         }
 
@@ -164,17 +169,18 @@ namespace Water
             surfaceMaterial = null;
         }
 
-        private float coastalCrestStrength;
+        private float crestStrength, capillaryStrength;
 
         public void SetSurfaceSettings(SurfaceSettings settings)
         {
             if (meshRenderer == null || properties == null)
                 return;
             meshRenderer.GetPropertyBlock(properties);
-            coastalCrestStrength = Mathf.Clamp(settings.sharpCrests, 0f, 2f);
-            properties.SetFloat("_SharpCrestStrength", coastalCrestStrength);
+            crestStrength = Mathf.Clamp(settings.sharpCrests, 0f, 2f);
+            properties.SetFloat("_SharpCrestStrength", crestStrength);
             properties.SetFloat("_Roughness", Mathf.Clamp(settings.roughness, 0.08f, 0.65f));
-            properties.SetFloat("_CapillaryStrength", Mathf.Clamp01(settings.capillary));
+            capillaryStrength = Mathf.Clamp01(settings.capillary);
+            properties.SetFloat("_CapillaryStrength", capillaryStrength);
             properties.SetFloat("_SubsurfaceStrength", Mathf.Clamp(settings.subsurface, 0f, 12f));
             properties.SetFloat("_HazeDensity", Mathf.Clamp01(settings.haze));
             properties.SetFloat("_HorizonFade", settings.horizonFade ? 1f : 0f);
@@ -184,6 +190,7 @@ namespace Water
 
         public void SetSeaState(SeaState state)
         {
+            state.swellAmplitude = Mathf.Clamp(state.swellAmplitude, 0f, MaxSwellAmplitude);
             seaState = state;
             if (isActiveAndEnabled)
                 Refresh();
@@ -195,7 +202,12 @@ namespace Water
             meshFilter = GetComponent<MeshFilter>();
             meshRenderer = GetComponent<MeshRenderer>();
             properties = new MaterialPropertyBlock();
-            coastalCrestStrength = meshRenderer.sharedMaterial != null ? GetSurfaceSettings().sharpCrests : 1f;
+            if (meshRenderer.sharedMaterial != null)
+            {
+                var surface = GetSurfaceSettings();
+                crestStrength = surface.sharpCrests;
+                capillaryStrength = surface.capillary;
+            }
             CreateFFT();
             Refresh();
         }
@@ -243,6 +255,8 @@ namespace Water
                 Refresh();
             float clock = Application.isPlaying ? Time.timeSinceLevelLoad : Time.realtimeSinceStartup;
             Shader.SetGlobalFloat("_OceanWaveTime", clock);
+            Shader.SetGlobalVector("_OceanOptics", new Vector4(transform.position.y, crestStrength, capillaryStrength, meshVerticalMargin + 1f));
+            Shader.SetGlobalFloat("_OceanOpticsActive", 1f);
             if (fft == null) return;
             fftCommands.Clear();
             fft.Simulate(fftCommands, clock);
@@ -282,6 +296,7 @@ namespace Water
 
         private void OnDisable()
         {
+            Shader.SetGlobalFloat("_OceanOpticsActive", 0f);
             RestoreSurfaceMaterial();
             Shader.SetGlobalVector("_WaveTrain", Vector4.zero);
 #if UNITY_EDITOR
@@ -299,31 +314,26 @@ namespace Water
         private void Refresh()
         {
             dirty = false;
-            float hs = seaState.significantWaveHeight;
+            float amplitude = Mathf.Clamp(seaState.swellAmplitude, 0f, MaxSwellAmplitude);
             float tp = seaState.peakPeriod;
-            ReadSpectrum(seaState.spectrum, ref hs, ref tp);
-            hs = hs > 0f ? hs : 1f;
+            ReadPeakPeriod(seaState.spectrum, ref tp);
             tp = tp > 0f ? tp : 6f;
 
-            float wavelength = Mathf.Clamp(Gravity * tp * tp / Tau, 8f, 400f);
-            float gain = Mathf.Clamp(displayGain, 0.1f, 16f);
+            float wavelength = Mathf.Max(Gravity * tp * tp / Tau, Tau * amplitude / MaxSwellSteepness);
+            float trainK = Tau / wavelength;
+            EffectiveSwellPeriod = Tau / Mathf.Sqrt(Gravity * trainK);
             float heading = seaState.waveFromDegrees + 180f;
             Vector2 direction = Bearing(heading);
             Vector2 current = Bearing(seaState.currentToDegrees) * Mathf.Max(0f, seaState.currentSpeed);
-            float swellHeight = hs * gain * Mathf.Clamp01(swellShare);
             float windSeaHeight = windSea.SignificantHeight();
-            float heightScale = 0.5f * Mathf.Sqrt(swellHeight * swellHeight + windSeaHeight * windSeaHeight) + 1e-3f;
-            float peakFrequency = Tau / tp;
-            float trainK = peakFrequency * peakFrequency / Gravity;
-            float trainAmplitude = .85f * swellHeight;
+            float heightScale = Mathf.Sqrt(amplitude * amplitude + 0.25f * windSeaHeight * windSeaHeight) + 1e-3f;
             float trainOmega = Mathf.Sqrt(Gravity * trainK) + trainK * Vector2.Dot(direction, current);
-            Vector4 train = new Vector4(direction.x * trainK, direction.y * trainK, trainOmega, trainAmplitude);
+            Vector4 train = new Vector4(direction.x * trainK, direction.y * trainK, trainOmega, amplitude);
             Shader.SetGlobalVector("_WaveTrain", train);
-            Shader.SetGlobalVector(CoastSwellVectorId, new Vector4(train.x, train.y, direction.x, direction.y));
-            // Bound coincident train crests, their second harmonic and the FFT wind sea.
-            float verticalMargin = 2.1f * trainAmplitude + 4f * windSeaHeight;
+            // Allow for the full swell excursion and superimposed wind waves.
+            float verticalMargin = amplitude + 4f * windSeaHeight;
             Vector2 windDirection = Bearing(heading + windSea.directionOffset);
-            Shader.SetGlobalVector("_OceanWindDirection", new Vector4(windDirection.x, windDirection.y, 0, 0));
+            Shader.SetGlobalVector("_OceanWindDirection", new Vector4(windDirection.x, windDirection.y, windSea.PeakAngularFrequency(), 0));
             fft?.Configure(windSea, heading + windSea.directionOffset);
             float halfSize = Mathf.Clamp(wavelength * 3f, 60f, 1200f);
             bool hasIsland = IslandShore.TryGetWaterMeshArea(this, out Rect area);
@@ -351,18 +361,28 @@ namespace Water
             meshRenderer.SetPropertyBlock(properties);
         }
 
-        internal void BindCoastalSpectrum(ComputeShader shader)
+        internal void BindOceanSampling(ComputeShader shader, int kernel)
         {
-            shader.SetFloat("_SharpCrestStrength", coastalCrestStrength);
+            shader.SetFloat("_SharpCrestStrength", crestStrength);
+            shader.SetFloat("_CapillaryStrength", capillaryStrength);
+            shader.SetVector("_WaveTrain", Shader.GetGlobalVector("_WaveTrain"));
+            shader.SetFloat("_OceanWaveTime", Shader.GetGlobalFloat("_OceanWaveTime"));
+            shader.SetVector("_OceanFFTInvLengths", Shader.GetGlobalVector("_OceanFFTInvLengths"));
+            shader.SetVector("_OceanWindDirection", Shader.GetGlobalVector("_OceanWindDirection"));
+            for (int i = 0; i < DisplacementIds.Length; i++)
+            {
+                int id = DisplacementIds[i];
+                var texture = Shader.GetGlobalTexture(id);
+                shader.SetTexture(kernel, id, texture != null ? texture : Texture2D.blackTexture);
+            }
         }
 
-        private static void ReadSpectrum(Spectrum spectrum, ref float hs, ref float tp)
+        private static void ReadPeakPeriod(Spectrum spectrum, ref float tp)
         {
             if (spectrum == null || !(spectrum.frequencyResolution > 0f) ||
                 spectrum.frequencies == null || spectrum.density == null)
                 return;
 
-            float energy = 0f;
             float peakDensity = 0f;
             float peakFrequency = 0f;
             int count = Mathf.Min(spectrum.frequencies.Length, spectrum.density.Length);
@@ -377,7 +397,6 @@ namespace Water
                 if (!(binEnergy > 0f) || float.IsInfinity(binEnergy))
                     continue;
 
-                energy += binEnergy;
                 if (density > peakDensity)
                 {
                     peakDensity = density;
@@ -385,8 +404,6 @@ namespace Water
                 }
             }
 
-            if (!(hs > 0f) && energy > 0f)
-                hs = 4f * Mathf.Sqrt(energy);
             if (!(tp > 0f) && peakFrequency > 0f)
                 tp = 1f / peakFrequency;
         }
@@ -526,11 +543,10 @@ namespace Water
 
         private void BuildIslandGrid(Vector2? center, float halfSize, float horizon)
         {
-            Rect localArea = new Rect(islandArea.position - islandArea.center, islandArea.size);
             if (meshHalfSize != halfSize || meshHorizon != horizon || builtBedRevision != IslandShore.MeshBedRevision ||
                 builtIslandArea != islandArea || mesh.vertexCount == 0)
             {
-                adaptiveGrid.Build(mesh, halfSize, horizon, SkirtRings, localArea, islandArea.center, center);
+                adaptiveGrid.Build(mesh, halfSize, horizon, SkirtRings, islandArea.center, center);
                 builtIslandArea = islandArea;
             }
             else adaptiveGrid.RequestDetail(center);

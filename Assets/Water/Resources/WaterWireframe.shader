@@ -2,11 +2,12 @@ Shader "Hidden/Water/Triangle Wireframe"
 {
     Properties
     {
+        _CapillaryStrength("Capillary strength", Float) = .45
         _SharpCrestStrength("Sharp crest strength", Float) = 1.65
     }
     SubShader
     {
-        Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="Opaque" "Queue"="Geometry" }
+        Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="Opaque" "Queue"="Transparent-100" }
         Cull Off
         ZWrite On
         Pass

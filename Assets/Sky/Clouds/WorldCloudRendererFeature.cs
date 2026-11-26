@@ -21,7 +21,7 @@ namespace Water
         {
             return pass != null && (Shader.GetGlobalFloat("_VoxelCloudsEnabled") > 0.5f ||
                 Shader.GetGlobalVector("_WorldFogLayer").z > 0f ||
-                IslandShore.IsUnderwater(camera.camera.transform.position)) &&
+                Shader.GetGlobalFloat("_OceanOpticsActive") > .5f) &&
                 camera.renderType == CameraRenderType.Base &&
                 (camera.cameraType == CameraType.Game || camera.cameraType == CameraType.SceneView);
         }
@@ -29,7 +29,13 @@ namespace Water
         public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData renderingData)
         {
             if (ShouldRender(renderingData.cameraData))
+            {
+                var inputs = ScriptableRenderPassInput.Depth | ScriptableRenderPassInput.Color;
+                if (Shader.GetGlobalFloat("_OceanOpticsActive") > .5f)
+                    inputs |= ScriptableRenderPassInput.Normal;
+                pass.ConfigureInput(inputs);
                 renderer.EnqueuePass(pass);
+            }
         }
 
         public override void SetupRenderPasses(ScriptableRenderer renderer, in RenderingData renderingData)
@@ -55,7 +61,6 @@ namespace Water
             {
                 this.material = material;
                 renderPassEvent = RenderPassEvent.BeforeRenderingTransparents;
-                ConfigureInput(ScriptableRenderPassInput.Depth);
             }
 
             public override void OnCameraSetup(CommandBuffer cmd, ref RenderingData renderingData)
@@ -68,8 +73,7 @@ namespace Water
                 var commands = CommandBufferPool.Get("World volumetric clouds and fog");
                 int lightIndex = renderingData.lightData.mainLightIndex;
                 int cascades = 0;
-                if (Shader.GetGlobalVector("_WorldFogLayer").z > 0f &&
-                    renderingData.shadowData.supportsMainLightShadows && lightIndex >= 0 &&
+                if (renderingData.shadowData.supportsMainLightShadows && lightIndex >= 0 &&
                     renderingData.cameraData.maxShadowDistance > 0f &&
                     !CoreUtils.IsSceneLightingDisabled(renderingData.cameraData.camera))
                 {

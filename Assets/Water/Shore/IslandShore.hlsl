@@ -4,6 +4,7 @@
 TEXTURE2D(_IslandShoreField);
 SAMPLER(sampler_Island_Linear_Clamp);
 TEXTURE2D(_IslandSolution);
+TEXTURE2D(_IslandWaveCorrection);
 float _IslandSolutionReady;
 TEXTURE2D(_IslandCaustics);
 SAMPLER(sampler_IslandCaustics);
@@ -13,18 +14,6 @@ float4 _IslandTerrainLevels; // terrain world Y, height scale, last heightmap sa
 float4 _IslandShoreBounds;
 float4 _IslandShoreLevels; // island base, island Y scale, sea level, atlas width
 float4x4 _WorldToIslandShore;
-
-TEXTURE2D(_IslandExposure);
-float2 OceanTransmission(float2 world)
-{
-    if (_IslandSolutionReady < .5 || any(_IslandShoreBounds.zw <= 0)) return 1;
-    float2 local = mul(_WorldToIslandShore,float4(world.x,_IslandShoreLevels.z,world.y,1)).xz;
-    float2 uv = ((local-_IslandShoreBounds.xy)/_IslandShoreBounds.zw+1.5)*.25;
-    float border = max(abs(uv.x-.5),abs(uv.y-.5));
-    if (border>=.5) return 1;
-    float2 energy = SAMPLE_TEXTURE2D_LOD(_IslandExposure,sampler_Island_Linear_Clamp,uv,.7).xy;
-    return lerp(energy,1,smoothstep(.40,.5,border));
-}
 
 struct IslandShoreSample
 {
@@ -60,57 +49,21 @@ IslandShoreSample SampleIslandShore(float3 positionWS)
     return shore;
 }
 
-float IslandShoalWeight(IslandShoreSample shore)
+// The solver extends half a terrain width beyond each edge.
+float2 SimulationUV(float2 terrainUV) { return (terrainUV + .5) * .5; }
+
+float WaveCorrection(float2 world)
 {
-    if (_IslandSolutionReady < .5 || shore.coverage <= 0) return 0;
-    float2 border = min(shore.uv,1-shore.uv)*_IslandShoreBounds.zw;
-    return smoothstep(0,.14*min(_IslandShoreBounds.z,_IslandShoreBounds.w),min(border.x,border.y));
+    if (_IslandSolutionReady < .5) return 0;
+    float2 local=mul(_WorldToIslandShore,float4(world.x,_IslandShoreLevels.z,world.y,1)).xz;
+    float2 uv=SimulationUV((local-_IslandShoreBounds.xy)/max(.001,_IslandShoreBounds.zw));
+    if (any(abs(uv-.5)>=.5)) return 0;
+    return SAMPLE_TEXTURE2D_LOD(_IslandWaveCorrection,sampler_Island_Linear_Clamp,uv,0).r;
 }
 
 float4 ShoreState(IslandShoreSample shore)
 {
-    return SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,shore.uv,0);
-}
-
-float ShoreWindWeight(IslandShoreSample shore)
-{
-    return smoothstep(.15,1.5,ShoreState(shore).y);
-}
-
-float2 ShoreWorldVelocity(float4 state)
-{
-    float2 x = normalize(_WorldToIslandShore[0].xz);
-    float2 z = normalize(_WorldToIslandShore[2].xz);
-    return state.z*x + state.w*z;
-}
-
-float IslandWaveHeight(IslandShoreSample shore)
-{
-    return _IslandSolutionReady > .5 ? ShoreState(shore).x : 0;
-}
-
-void ShapeIslandWave(float3 rest, IslandShoreSample shore, inout float3 position)
-{
-    float weight = IslandShoalWeight(shore);
-    [branch] if (weight <= 0.0) return;
-    position = lerp(position, rest + float3(0,IslandWaveHeight(shore),0), weight);
-}
-
-float IslandShoreHeightAt(float2 xz, float footprint)
-{
-    IslandShoreSample shore = SampleIslandShore(float3(xz.x, _IslandShoreLevels.z, xz.y));
-    float shoal = IslandShoalWeight(shore);
-    return shoal > 0.0 ? IslandWaveHeight(shore) : 0.0;
-}
-
-float3 IslandWaveNormal(float2 xz, float footprint)
-{
-    float stepSize = clamp(footprint * .5, .48, 2.0);
-    float2 x = float2(stepSize, 0.0);
-    float2 z = x.yx;
-    float dx = IslandShoreHeightAt(xz + x, footprint) - IslandShoreHeightAt(xz - x, footprint);
-    float dz = IslandShoreHeightAt(xz + z, footprint) - IslandShoreHeightAt(xz - z, footprint);
-    return normalize(float3(-dx, 2.0 * stepSize, -dz));
+    return SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,SimulationUV(shore.uv),0);
 }
 
 #include "IslandTerrainHeight.hlsl"
@@ -129,62 +82,34 @@ float SampleTerrainBed(IslandShoreSample shore)
 float ClipIslandWater(float3 positionWS, IslandShoreSample shore)
 {
     if (shore.coverage <= 0.0) return 1.0;
-    float bed = max(SampleTerrainBed(shore), shore.rock);
-    float visibleLevel = positionWS.y;
-    float weight = IslandShoalWeight(shore);
-    if (weight > 0)
-    {
-        float4 state = ShoreState(shore);
-        clip(state.y - .003);
-        // A coarse triangle can bridge a dry bank even where all its vertices
-        // are valid. Test the locally reconstructed level at this fragment too.
-        float localLevel = _IslandShoreLevels.z + state.x;
-        visibleLevel = lerp(visibleLevel, min(visibleLevel,localLevel), weight);
-    }
-    float depth = visibleLevel - bed;
-    clip(depth - .002);
-    return lerp(1.0, smoothstep(.002, .08, depth), shore.coverage);
-}
-
-float IslandCausticPattern(float3 p, float3 light)
-{
-    float3 transmitted = refract(-light, float3(0, 1, 0), .7519);
-    float2 projected = p.xz - (p.y - _IslandShoreLevels.z) * transmitted.xz / min(-.1, transmitted.y);
-    float2 drift = float2(.057, -.041) * _Time.y;
-    float2 uv = projected * .21;
-    float a = SAMPLE_TEXTURE2D(_IslandCaustics, sampler_IslandCaustics, uv + drift).r;
-    float b = SAMPLE_TEXTURE2D(_IslandCaustics, sampler_IslandCaustics,
-        mul(float2x2(.54, -.71, .71, .54), uv) - drift.yx).r;
-    return pow(saturate(min(a, b) * 3.8), 2.0);
-}
-
-float3 IslandWaterBody(float3 openBody, float3 position, float3 view, float3 sun,
-    float3 downwelling, IslandShoreSample shore, float2 rippleSlope)
-{
-    [branch] if (shore.coverage <= 0.0 || view.y <= 0.0) return openBody;
-    float depth = max(0.0, position.y - shore.bed);
-    float bottomWeight = exp(-depth * (.22 + .16 / max(view.y, .21))) * shore.coverage;
-    float3 shelf = lerp(float3(.06, .25, .25), float3(.31, .42, .30), exp(-depth * .52));
-    float2 floorXZ = position.xz - rippleSlope * min(depth, 1.2) * .52;
-    float caustic = IslandCausticPattern(float3(floorXZ.x, shore.bed, floorXZ.y), sun);
-    shelf += float3(.20, .24, .12) * caustic * exp(-depth * .34) * saturate(sun.y);
-    return lerp(openBody, shelf * downwelling, bottomWeight);
+    // The depth buffer resolves actual rock silhouettes at pixel resolution.
+    float depth = positionWS.y - SampleTerrainBed(shore);
+    if (_IslandSolutionReady > .5) depth = min(depth, ShoreState(shore).y);
+    clip(depth - .008);
+    return lerp(1.0, smoothstep(.008, .065, depth), shore.coverage);
 }
 
 float3 ShadeIslandFoam(float3 color, float3 position, float2 dx, float2 dy, float3 view,
     float daylight, IslandShoreSample shore)
 {
+    // Convert screen derivatives of reef distance to its outward world-XZ
+    // gradient. A passing or receding flow should not paint the whole rim.
+    float2 dr = float2(ddx(shore.distanceToRock),ddy(shore.distanceToRock));
+    float det = dx.x*dy.y-dx.y*dy.x;
+    float2 reefOut = sign(det)*float2(dr.x*dy.y-dr.y*dx.y,dr.y*dx.x-dr.x*dy.x);
     [branch] if (shore.coverage <= 0 || _IslandSolutionReady < .5) return color;
     float4 state = ShoreState(shore);
     // The reef crest atlas contains discrete hit heights and a no-hit sentinel.
     // Use the continuous sand surface for swash and the reef distance field for impacts.
     float sandDepth = max(0, position.y - shore.bed);
     float depth = max(.001, state.y);
-    float2 velocity = ShoreWorldVelocity(state);
+    float2 velocity = state.zw;
     float speed = length(velocity);
     float activity = smoothstep(.12, .85, speed / sqrt(9.81 * max(.035, depth)));
     float crest = smoothstep(.10, .40, state.x / max(.15, state.y));
-    float impact = 1 - smoothstep(.12, 1.1, shore.distanceToRock);
+    float closingSpeed = -dot(velocity,reefOut)/max(length(reefOut),1e-7);
+    float impact = (1 - smoothstep(.12, 1.1, shore.distanceToRock))
+        * smoothstep(.12,.7,closingSpeed);
 
     // Two independently wrapped samples carry the open cells with the local
     // current. Each sample has zero weight at its own phase reset.
@@ -210,29 +135,6 @@ float3 ShadeIslandFoam(float3 color, float3 position, float2 dx, float2 dy, floa
         * shore.coverage * smoothstep(-.12,.20,view.y);
     float3 foamColor = float3(.82,.89,.88) * (.20 + .80 * daylight);
     return lerp(color, foamColor, coverage);
-}
-
-half4 IslandUnderwater(float3 origin, float3 ray, float3 surface, bool hasSurface,
-    float3 sun, float daylight, float directVisibility)
-{
-    IslandShoreSample eye = SampleIslandShore(origin);
-    float level = _IslandShoreLevels.z;
-    float distanceToSurface = hasSurface ? distance(origin, surface) : 75.0;
-    float underwaterPath = ray.y > .001 ? min(distanceToSurface, (level - origin.y) / ray.y) : distanceToSurface;
-    float opacity = (1.0 - exp(-max(0.0, underwaterPath) * .093)) * eye.coverage;
-    float light = .22 + .78 * daylight;
-    float3 scattering = float3(.015, .125, .158) * light;
-    float depth = level - surface.y;
-    IslandShoreSample bottom = SampleIslandShore(surface);
-    float solid = min(abs(surface.y - bottom.bed), abs(surface.y - bottom.rock));
-    float caustic = 0.0;
-    [branch] if (hasSurface && depth > .10 && depth < 17.0 && solid < 1.2 && bottom.coverage > 0.0 && sun.y > .03)
-    {
-        caustic = IslandCausticPattern(surface, sun) * exp(-depth * .26 - underwaterPath * .072)
-            * smoothstep(.1, .6, depth) * (1.0 - smoothstep(.55, 1.2, solid))
-            * sun.y * directVisibility * bottom.coverage;
-    }
-    return half4(scattering * opacity + caustic * float3(.42, .65, .49) * eye.coverage * daylight, opacity);
 }
 
 #endif

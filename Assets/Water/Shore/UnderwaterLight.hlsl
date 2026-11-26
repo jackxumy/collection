@@ -1,0 +1,239 @@
+#ifndef UNDERWATER_LIGHT_INCLUDED
+#define UNDERWATER_LIGHT_INCLUDED
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "IslandShore.hlsl"
+#include "Interactions/ShoreInteraction.hlsl"
+#include "../OceanDisplacement.hlsl"
+#include "../../Sky/Clouds/CloudShadowSampling.hlsl"
+#ifndef FOG_SCENE_SHADOWS
+#define FOG_SCENE_SHADOWS
+#endif
+#include "../../Sky/Fog/FogVolume.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareOpaqueTexture.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareNormalsTexture.hlsl"
+
+float _OceanWaveTime;
+float _IslandOpticsSpacing;
+float4 _OceanOptics; // mean level, crest strength, capillary strength, vertical bound
+float _OceanOpticsActive;
+float2 WaterSampleUV(float2 world)
+{
+    float2 local = mul(_WorldToIslandShore,float4(world.x,_OceanOptics.x,world.y,1)).xz;
+    return SimulationUV((local - _IslandShoreBounds.xy) / max(.001,_IslandShoreBounds.zw));
+}
+
+float CameraWaterLevel(float2 world)
+{
+    float2 uv = WaterSampleUV(world);
+    float height;
+    if (_IslandSolutionReady > .5 && all(uv > 0) && all(uv < 1))
+        height = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv,0).x;
+    else
+    {
+        float2 rest = world;
+        [unroll] for (int i=0;i<2;i++)
+            rest = world - OceanWindDisplacement(rest,.25,_OceanOptics.z).xz;
+        height = OceanDisplacement(rest,.25,_OceanWaveTime,_OceanOptics.y,_OceanOptics.z).y;
+    }
+    return _OceanOptics.x + height + SampleShoreWater(world).x;
+}
+
+float ShoreWaterLevel(float2 world)
+{
+    return _OceanOptics.x + SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,
+        WaterSampleUV(world),0).x + SampleShoreWater(world).x;
+}
+
+// Reconstruct the height and its analytic gradient in one quadratic
+// B-spline stencil. Both are continuous at cell boundaries.
+float3 OpticalWave(float2 world, float footprint)
+{
+    uint width,height;
+    _IslandSolution.GetDimensions(width,height);
+    float2 size = float2(width,height);
+    float2 grid = WaterSampleUV(world)*size;
+    int2 centre = int2(floor(grid));
+    float2 f = frac(grid);
+    float2 low = .5*(1-f)*(1-f), high = .5*f*f;
+    float2 mid = 1-low-high;
+    float heightWS = 0;
+    float2 gradient = 0;
+    [unroll] for (int z=-1; z<=1; ++z)
+    {
+        int2 cell = centre + int2(0,z);
+        int2 last = int2(width,height)-1;
+        float a = LOAD_TEXTURE2D(_IslandSolution,clamp(cell-int2(1,0),0,last)).x;
+        float b = LOAD_TEXTURE2D(_IslandSolution,clamp(cell,0,last)).x;
+        float c = LOAD_TEXTURE2D(_IslandSolution,clamp(cell+int2(1,0),0,last)).x;
+        float row = dot(float3(low.x,mid.x,high.x),float3(a,b,c));
+        float wz = z<0 ? low.y : (z>0 ? high.y : mid.y);
+        float dz = z<0 ? f.y-1 : (z>0 ? f.y : 1-2*f.y);
+        heightWS += wz*row;
+        gradient += float2(wz*lerp(b-a,c-b,f.x),dz*row);
+    }
+    gradient *= .5*size/max(.001,_IslandShoreBounds.zw);
+    float2 slope = gradient.x*_WorldToIslandShore[0].xz + gradient.y*_WorldToIslandShore[2].xz;
+    return float3(_OceanOptics.x+heightWS+SampleShoreWater(world).x,slope+ShoreRippleSlope(world,footprint));
+}
+
+// Project one incident solar ray onto the horizontal plane at receiverY.
+// Neighbouring rays on that same plane measure optical convergence.
+float2 ProjectWaterRay(float2 xz, float receiverY, float3 sun, float stepSize,
+    out float3 entry, out float path, out float incident)
+{
+    float3 wave = OpticalWave(xz,stepSize);
+    float h = wave.x;
+    float3 n = normalize(float3(-wave.y,1,-wave.z));
+    float3 down = refract(-sun,n,1.0/1.333);
+    float cosine = saturate(dot(n,sun));
+    incident = cosine * (1.0 - .0204) * (1.0 - pow(1.0-cosine,5.0)) / max(.1,n.y);
+    entry = float3(xz.x,h,xz.y);
+    path = max(0,h-receiverY)/max(.15,-down.y);
+    return xz + path*down.xz;
+}
+
+float3 WaveSunlight(float3 receiver, bool excessOnly, out float3 towardsEntry)
+{
+    towardsEntry = float3(0,1,0);
+    if (_IslandSolutionReady < .5 || _VoxelSunDirection.y <= 0 || _VoxelDaylight <= .03) return 0;
+    float2 uv = WaterSampleUV(receiver.xz);
+    if (any(uv <= 0) || any(uv >= 1)) return 0;
+    float depth = ShoreWaterLevel(receiver.xz)-receiver.y;
+    if (depth <= .01 || depth >= 24) return 0;
+    float3 sun = SkyApparentSunDirection(_VoxelSunDirection, _OceanOptics.x);
+    float3 flatRay = refract(-sun,float3(0,1,0),1.0/1.333);
+    float2 source = receiver.xz - flatRay.xz * depth / max(.15,-flatRay.y);
+    float stepSize = max(.15,_IslandOpticsSpacing);
+    float3 entry;
+    float path, incident;
+    [unroll] for (int i=0;i<2;i++)
+        source += receiver.xz - ProjectWaterRay(source,receiver.y,sun,stepSize,entry,path,incident);
+    float2 sourceUV = WaterSampleUV(source);
+    if (any(sourceUV <= 0) || any(sourceUV >= 1)) return 0;
+    float2 hit = ProjectWaterRay(source,receiver.y,sun,stepSize,entry,path,incident);
+    towardsEntry = normalize(entry - float3(hit.x,receiver.y,hit.y) + float3(0,1e-5,0));
+    float4 wet = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,sourceUV,0);
+    float3 unusedEntry;
+    float unusedPath, unusedIncident;
+    float2 dx = (ProjectWaterRay(source+float2(stepSize,0),receiver.y,sun,stepSize,
+        unusedEntry,unusedPath,unusedIncident)-hit)/stepSize;
+    float2 dz = (ProjectWaterRay(source+float2(0,stepSize),receiver.y,sun,stepSize,
+        unusedEntry,unusedPath,unusedIncident)-hit)/stepSize;
+    float area = abs(dx.x*dz.y-dx.y*dz.x);
+    // A flat surface has unit area and produces no caustic highlight.
+    // Bound the single-ray estimate at folds and fade unresolved inverse hits.
+    float focus = rcp(max(.25,area));
+    if (excessOnly) focus = max(0,focus-1);
+    float confidence = saturate(1-length(hit-receiver.xz)/(2*stepSize));
+    float visibility = CloudSunVisibility(entry) * FogSceneSunVisibility(entry);
+    if (_WorldFogLayer.z > 0)
+        visibility *= exp(-min(20.0,FogSunOpticalDepth(entry.y,_VoxelSunDirection.y)));
+    return _VoxelSunColor * (focus*confidence*incident*visibility*smoothstep(0,.12,wet.y)
+        * (1-smoothstep(16,24,depth))) * exp(-path*float3(.28,.12,.075));
+}
+
+float3 WaveSunlight(float3 receiver, bool excessOnly)
+{
+    float3 direction;
+    return WaveSunlight(receiver,excessOnly,direction);
+}
+
+bool SceneReceiver(float2 uv, out float3 world)
+{
+    float depth = SampleSceneDepth(uv);
+    bool valid = depth != UNITY_RAW_FAR_CLIP_VALUE && all(uv > 0) && all(uv < 1);
+#if !UNITY_REVERSED_Z
+    depth = lerp(UNITY_NEAR_CLIP_VALUE,1,depth);
+#endif
+    world = ComputeWorldSpacePosition(uv,depth,UNITY_MATRIX_I_VP);
+    return valid;
+}
+
+// Use the opaque receiver's interpolated shading normal at the same UV as
+// its colour. Differentiating a refracted depth hit produces flat triangle
+// normals and unstable directions wherever adjacent rays hit different objects.
+float3 ReceiverNormal(float2 uv)
+{
+    float3 n = SampleSceneNormals(uv);
+    return dot(n,n) > .25 ? normalize(n) : float3(0,1,0);
+}
+
+// Recover the material colour from the opaque scene, retaining its texture,
+// ambient lighting and shadow detail. Replace the estimated direct diffuse
+// component with light arriving from the refracted direction.
+float3 SubmergedObjectLight(float3 opaque, float3 receiver, float3 normal)
+{
+    float4 water = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,WaterSampleUV(receiver.xz),0);
+    float depth = min(water.y,_OceanOptics.x+water.x+SampleShoreWater(receiver.xz).x-receiver.y);
+    float wet = smoothstep(0,max(.035,fwidth(depth)),depth);
+    if (wet <= 0) return opaque;
+    float3 direction;
+    float3 direct = WaveSunlight(receiver,false,direction);
+    float shadow = FogSceneSunVisibility(receiver + normal*.035);
+    float3 airSun = _VoxelSunColor * saturate(dot(normal,_VoxelSunDirection)) * shadow;
+    float3 ambient = max(.045, float3(unity_SHAr.w,unity_SHAg.w,unity_SHAb.w));
+    float3 underwater = ambient * exp(-max(0,depth)*float3(.16,.075,.04))
+        + direct * shadow * saturate(dot(normal,direction)) / max(.15,direction.y);
+    float3 ratio = min(4,underwater/max(.02,ambient+airSun));
+    return opaque * lerp(1,ratio,wet);
+}
+
+// Use the opaque depth behind the interface to estimate the refracted
+// receiver. Fall back to the undistorted pixel at silhouettes or screen edges.
+float3 IslandWaterBody(float3 openBody, float3 position, float3 view, float3 normal,
+    IslandShoreSample shore, float2 uv)
+{
+    if (shore.coverage <= 0 || view.y <= 0 || _IslandSolutionReady < .5) return openBody;
+    float3 receiver;
+    if (!SceneReceiver(uv,receiver)) return openBody;
+    float depth = position.y-receiver.y;
+    if (depth <= 0 || depth > 40) return openBody;
+    float3 ray = refract(-view,normal,1.0/1.333);
+    // Distort by the wave slope relative to a flat interface. The opaque
+    // buffer has no hidden background behind a foreground silhouette.
+    float3 flatRay = refract(-view,float3(0,1,0),1.0/1.333);
+    float2 bend = ray.xz / max(.15,-ray.y) - flatRay.xz / max(.15,-flatRay.y);
+    float3 estimate = receiver + float3(bend.x,0,bend.y) * min(depth,1.25);
+    float4 projected = ComputeScreenPos(TransformWorldToHClip(estimate));
+    float2 refractedUV = projected.xy / max(.001,projected.w);
+    float3 hit;
+    // A refracted lookup is valid only on the same receiving surface. A
+    // foreground trunk/leg sampled from another depth otherwise appears twice.
+    float3 baseNormal = ReceiverNormal(uv);
+    float pixelWorld = max(.015, distance(position,GetCameraPositionWS())/_ScaledScreenParams.y);
+    if (SceneReceiver(refractedUV,hit) && dot(hit-position,-view) > 0 &&
+        ShoreWaterLevel(hit.xz) > hit.y && dot(baseNormal,ReceiverNormal(refractedUV)) > .65 &&
+        abs(dot(hit-receiver,baseNormal)) < 3*pixelWorld + .04*min(depth,2.0))
+    {
+        receiver = hit;
+        uv = refractedUV;
+    }
+    float3 n = ReceiverNormal(uv);
+    float3 lit = SubmergedObjectLight(SampleSceneColor(uv),receiver,n);
+    float path = distance(position,receiver);
+    float3 transmission = exp(-path*float3(.24,.105,.065)
+        - (1-exp(-4*path))*float3(.17,.095,.07));
+    return lerp(openBody,lerp(openBody,lit,transmission),shore.coverage);
+}
+
+float3 WaterPathColor(float3 background,float3 origin,float3 ray,float path)
+{
+    float3 transmission = exp(-path*float3(.19,.095,.065));
+    float3 scatter = float3(.015,.125,.158)*(.22+.78*_VoxelDaylight);
+    scatter += float3(.018,.047,.058) * WaveSunlight(origin+ray*min(.5*path,8.0),false);
+    return lerp(scatter,background,transmission);
+}
+
+half4 OceanUnderwater(float2 uv,float3 origin,float3 ray,float3 surface,bool hasSurface)
+{
+    float path = hasSurface ? distance(origin,surface) : 75.0;
+    float3 background = SampleSceneColor(uv);
+    if (hasSurface && _IslandSolutionReady > .5 && SampleIslandShore(surface).coverage > 0)
+    {
+        float3 n = ReceiverNormal(uv);
+        background = SubmergedObjectLight(background,surface,n);
+    }
+    return half4(WaterPathColor(background,origin,ray,path),1);
+}
+#endif

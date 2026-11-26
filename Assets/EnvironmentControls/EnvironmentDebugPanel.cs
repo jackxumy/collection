@@ -19,7 +19,6 @@ namespace Water
         private bool cloudShapeOpen = true, cloudLightingOpen = true;
         private Water.SeaState seaState, initialSeaState;
         private WindSeaSettings wind, initialWind;
-        private float gain, share, initialGain, initialShare;
         private Water.SurfaceSettings surface, initialSurface;
         private SkyEnvironment.DebugSettings environment, initialEnvironment;
         private bool waterBound, skyBound;
@@ -97,8 +96,6 @@ namespace Water
             if (waterBound)
             {
                 seaState = initialSeaState = water.CurrentSeaState;
-                gain = initialGain = water.DisplayGain;
-                share = initialShare = water.SwellShare;
                 wind = water.CopyWindSeaSettings();
                 initialWind = wind.Copy();
                 surface = initialSurface = water.GetSurfaceSettings();
@@ -278,11 +275,11 @@ namespace Water
             Foldout("涌浪", ref swellOpen);
             if (swellOpen)
             {
-                Slider("有效浪高", ref seaState.significantWaveHeight, 0.1f, 6f, "0.00", " m");
-                Slider("峰值周期", ref seaState.peakPeriod, 3f, 15f, "0.0", " s");
+                Slider("涌浪高度", ref seaState.swellAmplitude, 0f, Water.MaxSwellAmplitude, "0.00", " m");
+                Slider("目标峰值周期", ref seaState.peakPeriod, 3f, 15f, "0.0", " s");
+                if (water.EffectiveSwellPeriod > seaState.peakPeriod + .05f)
+                    GUILayout.Label($"当前浪高的实际周期 {water.EffectiveSwellPeriod:0.0} s", mutedStyle);
                 Slider("来浪方向", ref seaState.waveFromDegrees, 0f, 360f, "0", "°");
-                Slider("显示增益", ref gain, 0.1f, 16f);
-                Slider("涌浪比例", ref share, 0f, 1f);
                 Slider("海流速度", ref seaState.currentSpeed, 0f, 3f, "0.00", " m/s");
                 Slider("海流方向", ref seaState.currentToDegrees, 0f, 360f, "0", "°");
             }
@@ -302,7 +299,7 @@ namespace Water
                     GUI.changed = true;
                 }
             }
-            if (GUI.changed) water.SetDebugSimulation(seaState, gain, share, wind);
+            if (GUI.changed) water.SetDebugSimulation(seaState, wind);
             GUI.changed = false;
             Foldout("尖峰与材质", ref surfaceOpen);
             if (surfaceOpen)
@@ -397,11 +394,9 @@ namespace Water
             if (tab == 0 && water != null && waterBound)
             {
                 seaState = initialSeaState;
-                gain = initialGain;
-                share = initialShare;
                 wind = initialWind.Copy();
                 surface = initialSurface;
-                water.SetDebugSimulation(seaState, gain, share, wind);
+                water.SetDebugSimulation(seaState, wind);
                 water.SetSurfaceSettings(surface);
             }
             else if (sky != null && skyBound)

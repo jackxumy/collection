@@ -101,7 +101,7 @@ void UpdateBeach(uint3 id : SV_DispatchThreadID)
 
     _Result[id.xy] = float4(wetness, print, effective, bare);
     float incidentHeight = .10 * tanh(eta / .14);
-    float2 incomingFlux = bare * ShoreWorldVelocity(state);
+    float2 incomingFlux = bare * state.zw;
     _IncomingResult[id.xy] = float4(incidentHeight, incomingFlux, surface - sea);
 }
 
@@ -122,11 +122,16 @@ float FaceFlux(int2 from, int2 to, float oldFlux, float2 eta, int axis, float dt
         // Solve the scattered wave on top of the rendered incident wave.
         // At a solid face their normal flows cancel; at a shoal the depth
         // contrast drives the correction to incident pressure.
-        if (faceDepth < .018) return -.5 * (incomingA[axis] + incomingB[axis]);
+        if (faceDepth < .018)
+        {
+            float incident = -.5 * (incomingA[axis] + incomingB[axis]);
+            float maxScatter = .35 * bareDepth * sqrt(9.81 * bareDepth);
+            return clamp(incident,-maxScatter,maxScatter);
+        }
         forcing = (faceDepth - bareDepth) * (incomingB.r - incomingA.r);
     }
     if (faceDepth < .018) return 0.0;
-    float drag = 1.1 + .08 / faceDepth;
+    float drag = .45 + .018 / faceDepth;
     return (oldFlux - 9.81 * dtOverDx * (faceDepth * (eta.y - eta.x) + forcing)) /
         (1.0 + drag * _DeltaSeconds);
 }
@@ -148,7 +153,7 @@ float ContactImpulse(float2 xz)
         float surface = _IslandShoreLevels.z + _Incoming[source].a;
         float wet = smoothstep(.022, .12, shore.b) * smoothstep(-.025, .12, surface - contact.x);
         // A compact depression and displaced rim exchange volume at contact.
-        perturbation += contact.z * wet * (.25 * exp(-13.0 * r2) - exp(-52.0 * r2));
+        perturbation += .65 * contact.z * wet * (.25 * exp(-13.0 * r2) - exp(-52.0 * r2));
     }
     return perturbation;
 }
@@ -191,11 +196,12 @@ void StepWater(uint3 id : SV_DispatchThreadID)
         float along = dot(offset,travel/distanceMoved);
         float wet = smoothstep(.01,.22,_IslandShoreLevels.z + _Incoming[p].a - _Body.z);
         eta += wet * min(8,distanceMoved/max(.001,_FrameSeconds)) * _DeltaSeconds *
-            .95 * along * exp(-.9*dot(offset,offset));
+            .55 * along * exp(-.9*dot(offset,offset));
     }
     float sponge = 1.0 - smoothstep(1.0, 32.0, edge);
     float absorb = exp(-9.0 * sponge * sponge * _DeltaSeconds);
-    eta = clamp(eta, -min(.12, d * .8), .12);
+    float limit = min(.085, .45*d);
+    eta = clamp(eta,-limit,limit);
     // Foam is only a brief accent on the sharpest positive crests.
     float crest = smoothstep(.052, .098, eta) * .10;
     _Result[p] = float4(eta * absorb, qEast * absorb, qNorth * absorb, crest);

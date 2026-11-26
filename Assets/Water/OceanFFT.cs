@@ -22,6 +22,14 @@ namespace Water
 
         public WindSeaSettings Copy() => (WindSeaSettings)MemberwiseClone();
 
+        internal float PeakAngularFrequency()
+        {
+            float speed = Mathf.Max(.5f, windSpeed);
+            float fetchMetres = 1000f * Mathf.Max(1f, fetchKm);
+            return Mathf.Max(.877f * 9.81f / speed,
+                22f * Mathf.Pow(9.81f * 9.81f / (speed * fetchMetres), 1f / 3f));
+        }
+
         // Fetch-limited significant height, capped by a fully developed sea (Pierson-Moskowitz).
         public float SignificantHeight()
         {
@@ -141,7 +149,7 @@ namespace Water
             peakEnhancement = gamma;
             amplitude = gain;
             // Limit horizontal compression as the characteristic steepness k_p H_s grows.
-            float peak = Mathf.Max(.877f * 9.81f / speed, 22f * Mathf.Pow(9.81f * 9.81f / (speed * fetchMeters), 1f/3f));
+            float peak = settings.PeakAngularFrequency();
             float steepness = peak * peak * settings.SignificantHeight() / 9.81f;
             choppiness = settings.choppiness / (1f + settings.choppiness * steepness);
             Shader.SetGlobalVector(InvLengthsId, new Vector4(1f / Lengths[0], 1f / Lengths[1], 1f / Lengths[2],

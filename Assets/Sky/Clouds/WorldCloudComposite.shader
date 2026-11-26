@@ -13,9 +13,10 @@ Shader "Hidden/Sky/WorldCloudComposite"
             #pragma editor_sync_compilation
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
             #define FOG_SCENE_SHADOWS
             #include "../Fog/FogVolume.hlsl"
-            #include "../../Water/Shore/IslandShore.hlsl"
+            #include "../../Water/Shore/UnderwaterLight.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
 
             float4 Vert(uint vertexID : SV_VertexID) : SV_POSITION
@@ -48,11 +49,9 @@ Shader "Hidden/Sky/WorldCloudComposite"
                 float footprint = max(length(ddx(ray)), length(ddy(ray)));
                 float distanceLimit = max(CloudDrawDistance(), WorldFogDistance);
                 float3 surface = hasSurface ? ComputeWorldSpacePosition(uv, surfaceDepth, UNITY_MATRIX_I_VP) : origin;
-                if (origin.y < _IslandShoreLevels.z && SampleIslandShore(origin).coverage > 0.0)
-                {
-                    return IslandUnderwater(origin, ray, surface, hasSurface, _VoxelSunDirection,
-                        _VoxelDaylight, hasSurface ? CloudSunVisibility(surface) : 0.0);
-                }
+                if (_OceanOpticsActive > .5 && origin.y < _OceanOptics.x + _OceanOptics.w &&
+                    origin.y < CameraWaterLevel(origin.xz))
+                    return OceanUnderwater(uv,origin,ray,surface,hasSurface);
                 if (hasSurface)
                 {
                     float distance = IsPerspectiveProjection()
