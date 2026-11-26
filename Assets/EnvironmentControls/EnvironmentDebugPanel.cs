@@ -264,6 +264,14 @@ namespace Water
             GUILayout.EndHorizontal();
         }
 
+        private void RgbSlider(string channel, ref float value)
+        {
+            float component = Mathf.Round(value*255f);
+            float previous = component;
+            Slider("海水颜色 " + channel, ref component, 0f, 255f, "0");
+            if (component != previous) value = Mathf.Round(component)/255f;
+        }
+
         private void DrawWater()
         {
             bool controlsEnabled = GUI.enabled;
@@ -309,6 +317,24 @@ namespace Water
                 Slider("细小波纹", ref surface.capillary, 0f, 1f);
                 Slider("浪尖透光", ref surface.subsurface, 0f, 12f);
                 Slider("海面雾霭", ref surface.haze, 0f, 1f, "0.000");
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("含沙量低的海水", buttonStyle))
+                {
+                    surface.bodyColor = Water.LowSedimentColor;
+                    surface.suspendedSediment = 0f;
+                    GUI.changed = true;
+                }
+                if (GUILayout.Button("含沙量高的海水", buttonStyle))
+                {
+                    surface.bodyColor = Water.HighSedimentColor;
+                    surface.suspendedSediment = 1f;
+                    GUI.changed = true;
+                }
+                GUILayout.EndHorizontal();
+                Slider("悬沙浓度", ref surface.suspendedSediment, 0f, 1f);
+                RgbSlider("R", ref surface.bodyColor.r);
+                RgbSlider("G", ref surface.bodyColor.g);
+                RgbSlider("B", ref surface.bodyColor.b);
                 Slider("散射颜色 R", ref surface.scatter.r, 0f, 0.3f, "0.000");
                 Slider("散射颜色 G", ref surface.scatter.g, 0f, 0.3f, "0.000");
                 Slider("散射颜色 B", ref surface.scatter.b, 0f, 0.3f, "0.000");

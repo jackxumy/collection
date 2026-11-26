@@ -19,9 +19,18 @@ TEXTURE2D(_OceanFFTSlopes2);
 SAMPLER(sampler_OceanFFTSlopes0);
 
 float _OceanWaveTime;
+float4 _OceanBodyColor; // rgb: linear body colour, a: suspended sediment (0 clear, 1 turbid).
+static const float3 ClearWaterColor = float3(.034,.076,.109);
 float _IslandOpticsSpacing;
 float4 _OceanOptics; // mean level, crest strength, capillary strength, vertical bound
 float _OceanOpticsActive;
+// Suspended grains attenuate the visible spectrum more evenly than clear
+// water. Apply the same medium on the sunlight, bottom and camera paths.
+float3 WaterExtinction(float3 clear)
+{
+    return lerp(clear,float3(1.15,1.18,1.28),_OceanBodyColor.a);
+}
+
 float2 WaterSampleUV(float2 world)
 {
     float2 local = mul(_WorldToIslandShore,float4(world.x,_OceanOptics.x,world.y,1)).xz;
@@ -68,32 +77,37 @@ float2 SubgridSlope(TEXTURE2D_PARAM(field, fieldSampler),float2 world,float invL
          - SAMPLE_TEXTURE2D_LOD(field,fieldSampler,uv,coarse).xy;
 }
 
-// Reconstruct the height and its analytic gradient in one quadratic
-// B-spline stencil. Both are continuous at cell boundaries.
+// Caustic intensity depends on surface curvature. A cubic B-spline
+// keeps the second derivative continuous when a ray crosses a grid cell.
+void CubicWaveWeights(float t,out float4 w,out float4 dw)
+{
+    float u = 1-t, t2 = t*t, u2 = u*u;
+    w = float4(u2*u,4-6*t2+3*t2*t,4-6*u2+3*u2*u,t2*t)/6;
+    dw = float4(-.5*u2,-2*t+1.5*t2,2*u-1.5*u2,.5*t2);
+}
+
 float3 OpticalWave(float2 world, float footprint)
 {
     uint width,height;
     _IslandSolution.GetDimensions(width,height);
     float2 size = float2(width,height);
-    float2 grid = WaterSampleUV(world)*size;
-    int2 centre = int2(floor(grid));
+    float2 grid = WaterSampleUV(world)*size-.5;
+    int2 baseCell = int2(floor(grid))-1;
     float2 f = frac(grid);
-    float2 low = .5*(1-f)*(1-f), high = .5*f*f;
-    float2 mid = 1-low-high;
+    float4 wx,dx,wz,dz;
+    CubicWaveWeights(f.x,wx,dx);
+    CubicWaveWeights(f.y,wz,dz);
     float heightWS = 0;
     float2 gradient = 0;
-    [unroll] for (int z=-1; z<=1; ++z)
+    int2 last = int2(width,height)-1;
+    [loop] for (int z=0; z<4; ++z)
     {
-        int2 cell = centre + int2(0,z);
-        int2 last = int2(width,height)-1;
-        float a = LOAD_TEXTURE2D(_IslandSolution,clamp(cell-int2(1,0),0,last)).x;
-        float b = LOAD_TEXTURE2D(_IslandSolution,clamp(cell,0,last)).x;
-        float c = LOAD_TEXTURE2D(_IslandSolution,clamp(cell+int2(1,0),0,last)).x;
-        float row = dot(float3(low.x,mid.x,high.x),float3(a,b,c));
-        float wz = z<0 ? low.y : (z>0 ? high.y : mid.y);
-        float dz = z<0 ? f.y-1 : (z>0 ? f.y : 1-2*f.y);
-        heightWS += wz*row;
-        gradient += float2(wz*lerp(b-a,c-b,f.x),dz*row);
+        float4 row;
+        [unroll] for (int x=0; x<4; ++x)
+            row[x] = LOAD_TEXTURE2D(_IslandSolution,clamp(baseCell+int2(x,z),0,last)).x;
+        float h = dot(row,wx);
+        heightWS += wz[z]*h;
+        gradient += float2(wz[z]*dot(row,dx),dz[z]*h);
     }
     gradient *= .5*size/max(.001,_IslandShoreBounds.zw);
     float2 slope = gradient.x*_WorldToIslandShore[0].xz + gradient.y*_WorldToIslandShore[2].xz;
@@ -127,6 +141,39 @@ float2 ProjectWaterRay(float2 xz, float receiverY, float3 sun, float stepSize,
     return xz + path*down.xz;
 }
 
+// Average along the crest before measuring curvature across it. This
+// separates coherent long crests from the short, multidirectional FFT facets.
+float2 CrestSection(float2 uv,float2 along)
+{
+    float2 c = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv,0).xy;
+    float2 a = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv-along,0).xy;
+    float2 b = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv+along,0).xy;
+    return float2(.25*(a.x+2*c.x+b.x),min(c.y,min(a.y,b.y)));
+}
+
+float SwellCrestFocus(float2 source,float depth,float footprint)
+{
+    float k = length(_WaveTrain.xy);
+    if (_WaveTrain.w <= 0 || k < 1e-5) return 0;
+    float2 uv = WaterSampleUV(source);
+    float2 direction = _WaveTrain.xy/k;
+    float localDepth = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv,0).y;
+    float c = min(sqrt(9.81/k),sqrt(9.81*max(0,localDepth)));
+    float span = clamp(.85*c/max(.05,abs(_WaveTrain.z)),2*_IslandOpticsSpacing,12*_IslandOpticsSpacing);
+    float2 across = WaterSampleUV(source+span*direction)-uv;
+    float2 along = WaterSampleUV(source+span*float2(-direction.y,direction.x))-uv;
+    if (any(abs(uv-.5)+abs(across)+abs(along)>=.5)) return 0;
+    float2 l = CrestSection(uv-across,along), m = CrestSection(uv,along), r = CrestSection(uv+across,along);
+    float bend = m.x-.5*(l.x+r.x);
+    if (bend<=0) return 0;
+    // Vertex of a local parabolic crest fit, in metres from the entry ray.
+    float offset = .25*span*(r.x-l.x)/bend;
+    float width = max(.14*span,footprint);
+    float ridge = exp2(-offset*offset/(width*width));
+    float curvature = 2*bend/(span*span);
+    return 2.8*ridge*(1-exp(-18*depth*curvature))*smoothstep(.04,.3,min(l.y,min(m.y,r.y)));
+}
+
 float3 WaveSunlight(float3 receiver, bool excessOnly, out float3 towardsEntry)
 {
     towardsEntry = float3(0,1,0);
@@ -137,7 +184,8 @@ float3 WaveSunlight(float3 receiver, bool excessOnly, out float3 towardsEntry)
     if (depth <= .01 || depth >= 24) return 0;
     float3 sun = SkyApparentSunDirection(_VoxelSunDirection, _OceanOptics.x);
     float3 flatRay = refract(-sun,float3(0,1,0),1.0/1.333);
-    float2 source = receiver.xz - flatRay.xz * depth / max(.15,-flatRay.y);
+    float2 swellEntry = receiver.xz - flatRay.xz * depth / max(.15,-flatRay.y);
+    float2 source = swellEntry;
     // Resolve optical ripples independently of the hydraulic grid. Widen
     // the footprint for distant receivers and the finite solar disc.
     float stepSize = max(.08,max(depth*.0093, max(length(ddx(receiver)),length(ddy(receiver)))));
@@ -162,11 +210,14 @@ float3 WaveSunlight(float3 receiver, bool excessOnly, out float3 towardsEntry)
     float focus = rcp(max(.25,area));
     if (excessOnly) focus = max(0,focus-1);
     float confidence = saturate(1-length(hit-receiver.xz)/(2*stepSize));
+    // Keep the FFT ray density and its inverse-hit confidence intact.
+    // The broad crest projects independently of the short-wave ray jitter.
+    focus = focus*confidence + SwellCrestFocus(swellEntry,depth,stepSize);
     float visibility = CloudSunVisibility(entry) * FogSceneSunVisibility(entry);
     if (_WorldFogLayer.z > 0)
         visibility *= exp(-min(20.0,FogSunOpticalDepth(entry.y,_VoxelSunDirection.y)));
-    return _VoxelSunColor * (focus*confidence*incident*visibility*smoothstep(0,.12,wet.y)
-        * (1-smoothstep(16,24,depth))) * exp(-path*float3(.28,.12,.075));
+    return _VoxelSunColor * (focus*incident*visibility*smoothstep(0,.12,wet.y)
+        * (1-smoothstep(16,24,depth))) * exp(-path*WaterExtinction(float3(.28,.12,.075)));
 }
 
 float3 WaveSunlight(float3 receiver, bool excessOnly)
@@ -209,7 +260,7 @@ float3 SubmergedObjectLight(float3 opaque, float3 receiver, float3 normal)
     float shadow = FogSceneSunVisibility(receiver + normal*.035);
     float3 airSun = _VoxelSunColor * saturate(dot(normal,_VoxelSunDirection)) * shadow;
     float3 ambient = max(.045, float3(unity_SHAr.w,unity_SHAg.w,unity_SHAb.w));
-    float3 underwater = ambient * exp(-max(0,depth)*float3(.16,.075,.04))
+    float3 underwater = ambient * exp(-max(0,depth)*WaterExtinction(float3(.16,.075,.04)))
         + direct * shadow * saturate(dot(normal,direction)) / max(.15,direction.y);
     float3 ratio = min(4,underwater/max(.02,ambient+airSun));
     return opaque * lerp(1,ratio,wet);
@@ -248,16 +299,19 @@ float3 IslandWaterBody(float3 openBody, float3 position, float3 view, float3 nor
     float3 n = ReceiverNormal(uv);
     float3 lit = SubmergedObjectLight(SampleSceneColor(uv),receiver,n);
     float path = distance(position,receiver);
-    float3 transmission = exp(-path*float3(.24,.105,.065)
-        - (1-exp(-4*path))*float3(.17,.095,.07));
+    float3 transmission = exp(-path*WaterExtinction(float3(.24,.105,.065))
+        - (1-exp(-4*path))*lerp(float3(.17,.095,.07),.12,_OceanBodyColor.a));
     return lerp(openBody,lerp(openBody,lit,transmission),shore.coverage);
 }
 
 float3 WaterPathColor(float3 background,float3 origin,float3 ray,float path)
 {
-    float3 transmission = exp(-path*float3(.19,.095,.065));
-    float3 scatter = float3(.015,.125,.158)*(.22+.78*_VoxelDaylight);
-    scatter += float3(.018,.047,.058) * WaveSunlight(origin+ray*min(.5*path,8.0),false);
+    float3 transmission = exp(-path*WaterExtinction(float3(.19,.095,.065)));
+    // Retain the original submerged daylight response of the clear-water preset.
+    float3 water = _OceanBodyColor.rgb;
+    float3 scatter = (water + (1-_OceanBodyColor.a)*saturate(water/ClearWaterColor)*(float3(.015,.125,.158)-ClearWaterColor))
+        * (.22+.78*_VoxelDaylight);
+    scatter += lerp(float3(.018,.047,.058),water*.36,_OceanBodyColor.a) * WaveSunlight(origin+ray*min(.5*path,8.0),false);
     return lerp(scatter,background,transmission);
 }
 

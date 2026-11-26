@@ -166,7 +166,6 @@ namespace Water
             {
                 sampler.SetTexture(initializeKernel, "_Next", state);
                 sampler.SetTexture(initializeKernel, "_Incident", incident);
-                sampler.SetTexture(initializeKernel, "_Boundary", incident);
                 sampler.SetTexture(initializeKernel, "_Wetness", wetness);
                 sampler.Dispatch(initializeKernel, 32,32,1);
                 simulationBedRevision = MeshBedRevision;

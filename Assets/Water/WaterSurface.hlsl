@@ -279,13 +279,14 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, f
 
     // Upwelling light from the water column: irradiance reflectance times downwelling light.
     float3 downwelling = skyAmbient + sunIrradiance * (saturate(light.y) * INV_PI);
-    float3 body = _ScatterColor.rgb * downwelling;
+    float3 body = _OceanBodyColor.rgb * (_ScatterColor.rgb / ClearWaterColor) * downwelling;
     body = IslandWaterBody(body, positionWS, view, sea.reflectionNormal, shore, screenUV);
 
     // Sunlight transmitted through thin wave crests when looking toward the sun.
     float crest = saturate(sea.height / max(_WaveHeightScale, 1e-3) * 0.5 + 0.5);
     float forward = pow(saturate(dot(-view, light)), 4.0);
-    float3 subsurfaceTint = _ScatterColor.rgb * float3(0.75, 1.05, 1.0);
+    float3 subsurfaceTint = lerp(_ScatterColor.rgb * float3(0.75, 1.05, 1.0),
+        _OceanBodyColor.rgb * (_ScatterColor.rgb / ClearWaterColor), _OceanBodyColor.a);
     float3 subsurface = subsurfaceTint * sunIrradiance * INV_PI * _SubsurfaceStrength
                       * crest * crest * (forward * 3.0 + 0.25) * (1.0 - fresnel);
 

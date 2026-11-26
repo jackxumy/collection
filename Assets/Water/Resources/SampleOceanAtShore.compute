@@ -16,6 +16,13 @@ float4x4 _IslandToWorld;
 float _OceanWaveTime, _SharpCrestStrength, _CapillaryStrength;
 float4 _OceanWindDirection;
 
+// Some GPU backends expand tanh through exponentials. tanh(10) is
+// already 1 to float precision; larger kh must not produce inf/inf.
+float FiniteDepthPhaseSpeed(float k,float depth)
+{
+    return sqrt(9.81*tanh(min(k*depth,10.0))/k);
+}
+
 // The padded domain uses the same world-space phase as the rendered ocean.
 [numthreads(8,8,1)]
 void SampleOcean(uint3 id : SV_DispatchThreadID)
@@ -51,8 +58,8 @@ void SampleOcean(uint3 id : SV_DispatchThreadID)
     // Linear finite-depth discharge q = eta * omega/k in propagation direction.
     float depth = max(0,-bed);
     float windK = max(.0001,_OceanWindDirection.z*_OceanWindDirection.z/9.81);
-    float2 swellQ = dir*swell*sqrt(9.81*tanh(k*depth)/k);
-    float2 windQ = _OceanWindDirection.xy*wind*sqrt(9.81*tanh(windK*depth)/windK);
+    float2 swellQ = dir*swell*FiniteDepthPhaseSpeed(k,depth);
+    float2 windQ = _OceanWindDirection.xy*wind*FiniteDepthPhaseSpeed(windK,depth);
     float2 q = swellQ + windQ;
     float2 ex = normalize(_WorldToIslandShore[0].xz), ez = normalize(_WorldToIslandShore[2].xz);
     _Samples[id.xy] = float4(eta,dot(ex,q),dot(ez,q),bed);
@@ -70,21 +77,40 @@ float4 FromElevation(float4 f)
     return float4(h, h>.005 ? f.yz : 0, f.w);
 }
 
-// Blend across an annulus in the open sea. A narrow strip along each
-// Cartesian edge would launch four straight wave fronts during spin-up.
+// Relax in the padded sea outside the actual terrain rectangle, including
+// along its four sides. No exterior target is imposed inside the atlas.
 float InteriorWeight(int2 p)
 {
-    float radius = length((p+.5)/256.0-.5);
-    // The terrain atlas occupies the middle half of each axis. Start the
-    // offshore relaxation beyond its corners, so it cannot refill the beach.
-    return 1-smoothstep(.36,.49,radius);
+    float2 padding = max(abs((p+.5)/256.0-.5)-.25,0);
+    return 1-smoothstep(0,.18,length(padding));
+}
+
+// Start an already running sea with its incident wave in exposed water.
+// Trace to the upwave edge once at initialization. Emergent barriers block
+// the incident state, and marginal water starts at rest for natural run-up.
+float InitialExposure(int2 p,float amplitude)
+{
+    float2 direction = _WaveTrain.w > 0 ? _WaveTrain.xy : _OceanWindDirection.xy;
+    float2 ray = float2(dot(normalize(_WorldToIslandShore[0].xz),direction),
+                        dot(normalize(_WorldToIslandShore[2].xz),direction))/_Cell;
+    ray /= max(max(abs(ray.x),abs(ray.y)),1e-8);
+    float clearance = -_Incident[p].w;
+    [loop] for (int i=1; i<256 && clearance>0; ++i)
+    {
+        int2 q = int2(floor(p+.5-ray*i));
+        if (any(q<0) || any(q>=256)) break;
+        clearance = min(clearance,-_Incident[q].w);
+    }
+    return smoothstep(.05,max(.25,2.6*amplitude),clearance);
 }
 
 [numthreads(8,8,1)]
 void InitializeWater(uint3 id:SV_DispatchThreadID)
 {
-    float bed = _Incident[id.xy].w;
-    _Next[id.xy] = lerp(FromElevation(_Boundary[id.xy]),float4(max(0,-bed),0,0,bed),InteriorWeight(id.xy));
+    float4 incident = _Incident[id.xy];
+    float exposure = max(1-InteriorWeight(id.xy),InitialExposure(id.xy,max(_WaveTrain.w,abs(incident.x))));
+    float4 resting = float4(max(0,-incident.w),0,0,incident.w);
+    _Next[id.xy] = lerp(resting,FromElevation(incident),exposure);
     _Wetness[id.xy] = 0;
 }
 

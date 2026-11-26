@@ -23,6 +23,7 @@ namespace Water
         public static void Run()
         {
             var shader = Resources.Load<ComputeShader>("SampleOceanAtShore");
+            ValidateLowWindIncident(shader);
             var flat = Measure(shader, Bed.Flat);
             var reef = Measure(shader, Bed.Reef);
             var low = Measure(shader, Bed.LowReef);
@@ -49,6 +50,62 @@ namespace Water
             if (drainage.slopeDepth > .025f || drainage.basinDepth < .10f)
                 throw new InvalidOperationException("Bulk swash must leave the slope while the basin retains water.");
             Debug.Log("ISLAND_FLOW_TANK_PASS");
+        }
+
+        // A calm wind sea must not invalidate the discharge of a travelling swell.
+        // Exercise the actual sampling kernel at kh >> 1 and compare its two flux
+        // components with the linear finite-depth solution on a flat shelf.
+        private static void ValidateLowWindIncident(ComputeShader source)
+        {
+            var shader = UnityEngine.Object.Instantiate(source);
+            var shelf = new Texture2D(1,1,TextureFormat.RGBAFloat,false,true);
+            var readback = new Texture2D(8,8,TextureFormat.RGBAFloat,false,true);
+            var output = CreateState();
+            var previous = RenderTexture.active;
+            try
+            {
+                shelf.SetPixel(0,0,new Color(-6,-256,0,0));
+                shelf.Apply();
+                int kernel = shader.FindKernel("SampleOcean");
+                shader.SetMatrix("_WorldToIslandShore", Matrix4x4.identity);
+                shader.SetMatrix("_IslandToWorld", Matrix4x4.identity);
+                shader.SetVector("_IslandShoreBounds",new Vector4(-64,-64,128,128));
+                shader.SetVector("_IslandShoreLevels",new Vector4(0,1,0,1));
+                shader.SetVector("_IslandTerrainBounds",Vector4.zero);
+                shader.SetVector("_WaveTrain",new Vector4(.11f,0,1,1));
+                shader.SetFloat("_OceanWaveTime",0);
+                shader.SetVector("_OceanWindDirection",new Vector4(0,1,17.2f,0));
+                shader.SetTexture(kernel,"_IslandShoreField",shelf);
+                shader.SetTexture(kernel,"_IslandTerrainField",Texture2D.blackTexture);
+                for (int band=0;band<3;band++)
+                    shader.SetTexture(kernel,"_OceanFFTDisplacement"+band,Texture2D.blackTexture);
+                shader.SetTexture(kernel,"_Samples",output);
+                float c = Mathf.Sqrt(9.81f*(float)Math.Tanh(.11f*6)/.11f);
+                foreach (float enabled in new[]{0f,1f})
+                {
+                    shader.SetVector("_OceanFFTInvLengths",new Vector4(.01f,.03f,.14f,enabled));
+                    shader.Dispatch(kernel,32,32,1);
+                    RenderTexture.active = output;
+                    readback.ReadPixels(new Rect(124,124,8,8),0,0,false);
+                    float peak = 0;
+                    foreach (var v in readback.GetRawTextureData<Color>())
+                    {
+                        if (!(Mathf.Abs(v.a+6)<1e-4f && Mathf.Abs(v.g-c*v.r)<1e-4f && Mathf.Abs(v.b)<1e-4f))
+                            throw new InvalidOperationException("Low-wind swell discharge is invalid.");
+                        peak = Mathf.Max(peak,Mathf.Abs(v.r));
+                    }
+                    if (peak < .1f) throw new InvalidOperationException("The incident swell disappeared.");
+                }
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+                output.Release();
+                UnityEngine.Object.DestroyImmediate(output);
+                UnityEngine.Object.DestroyImmediate(shelf);
+                UnityEngine.Object.DestroyImmediate(readback);
+                UnityEngine.Object.DestroyImmediate(shader);
+            }
         }
 
         // The drained basin lies above mean sea level while the incident target is dry.

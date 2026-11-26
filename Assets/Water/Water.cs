@@ -117,7 +117,15 @@ namespace Water
             public float sharpCrests, roughness, capillary, subsurface, haze;
             public bool horizonFade;
             public Color scatter;
+            public float suspendedSediment;
+            public Color bodyColor; // sRGB, as displayed in the controls.
         }
+
+        internal static readonly Color LowSedimentColor = new Color(.034f,.076f,.109f,1f).gamma;
+        internal static readonly Color32 HighSedimentColor = new Color32(154,140,100,255);
+        [SerializeField, ColorUsage(false), InspectorName("海水颜色")]
+        private Color bodyColor = LowSedimentColor;
+        [SerializeField, Range(0f,1f), InspectorName("悬沙浓度")] private float suspendedSediment;
 
         public SurfaceSettings GetSurfaceSettings()
         {
@@ -137,6 +145,8 @@ namespace Water
                 sharpCrests = Read("_SharpCrestStrength"), roughness = Read("_Roughness"),
                 capillary = Read("_CapillaryStrength"), subsurface = Read("_SubsurfaceStrength"),
                 haze = Read("_HazeDensity"), horizonFade = Read("_HorizonFade") > 0.5f,
+                bodyColor = this.bodyColor,
+                suspendedSediment = this.suspendedSediment,
                 scatter = new Color(scatter.x, scatter.y, scatter.z, 1)
             };
         }
@@ -171,6 +181,12 @@ namespace Water
 
         private float crestStrength, capillaryStrength;
 
+        private void BindWaterColor()
+        {
+            Color linear = bodyColor.linear;
+            Shader.SetGlobalVector("_OceanBodyColor",new Vector4(linear.r,linear.g,linear.b,suspendedSediment));
+        }
+
         public void SetSurfaceSettings(SurfaceSettings settings)
         {
             if (meshRenderer == null || properties == null)
@@ -184,6 +200,9 @@ namespace Water
             properties.SetFloat("_SubsurfaceStrength", Mathf.Clamp(settings.subsurface, 0f, 12f));
             properties.SetFloat("_HazeDensity", Mathf.Clamp01(settings.haze));
             properties.SetFloat("_HorizonFade", settings.horizonFade ? 1f : 0f);
+            if (settings.bodyColor.a > 0f) bodyColor = settings.bodyColor;
+            suspendedSediment = Mathf.Clamp01(settings.suspendedSediment);
+            BindWaterColor();
             properties.SetVector("_ScatterColor", new Vector4(settings.scatter.r, settings.scatter.g, settings.scatter.b, 0));
             meshRenderer.SetPropertyBlock(properties);
         }
@@ -255,6 +274,7 @@ namespace Water
                 Refresh();
             float clock = Application.isPlaying ? Time.timeSinceLevelLoad : Time.realtimeSinceStartup;
             Shader.SetGlobalFloat("_OceanWaveTime", clock);
+            BindWaterColor();
             Shader.SetGlobalVector("_OceanOptics", new Vector4(transform.position.y, crestStrength, capillaryStrength, meshVerticalMargin + 1f));
             Shader.SetGlobalFloat("_OceanOpticsActive", 1f);
             if (fft == null) return;

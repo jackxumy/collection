@@ -80,7 +80,7 @@ Shader "Water"
                 {
                     float3 n = sea.normal;
                     float3 skyRay = refract(eye,-n,1.333);
-                    float3 inner = _ScatterColor.rgb * OceanSkyAmbient(input.positionWS.y);
+                    float3 inner = _OceanBodyColor.rgb * OceanSkyAmbient(input.positionWS.y);
                     if (dot(skyRay,skyRay) < .5) return half4(WaterPathColor(inner,cameraPosition,eye,distanceToEye),shoreOpacity);
                     float cosWater = saturate(dot(eye,n));
                     float cosAir = saturate(dot(skyRay,n));
