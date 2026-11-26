@@ -51,6 +51,43 @@ namespace Water
             Debug.Log("ISLAND_FLOW_TANK_PASS");
         }
 
+        // The drained basin lies above mean sea level while the incident target is dry.
+        // Check the published water column used for clipping in the storm regime.
+        private static void ValidatePublishedColumn(ComputeShader shader, RenderTexture state,
+            RenderTexture output, Texture2D incident, Texture2D readback)
+        {
+            const int x = 141, y = 128;
+            Color conserved = readback.GetRawTextureData<Color>()[x + Size*y];
+            var correction = CreateState();
+            var wetness = new RenderTexture(Size,Size,0,RenderTextureFormat.RFloat) { enableRandomWrite = true };
+            try
+            {
+                wetness.Create();
+                RenderTexture.active = wetness;
+                GL.Clear(false,true,Color.clear);
+                int publish = shader.FindKernel("PublishWater");
+                shader.SetTexture(publish,"_State",state);
+                shader.SetTexture(publish,"_Incident",incident);
+                shader.SetTexture(publish,"_Samples",output);
+                shader.SetTexture(publish,"_Correction",correction);
+                shader.SetTexture(publish,"_Wetness",wetness);
+                shader.SetFloat("_WetnessDecay",1f);
+                shader.Dispatch(publish,32,32,1);
+                RenderTexture.active = output;
+                readback.ReadPixels(new Rect(x,y,1,1),0,0,false);
+                Color water = readback.GetRawTextureData<Color>()[0];
+                if (!(Mathf.Abs(water.g-conserved.r)<1e-5f && Mathf.Abs(water.r-conserved.a-water.g)<1e-5f))
+                    throw new InvalidOperationException("Published basin height and depth disagree with the solved column.");
+            }
+            finally
+            {
+                correction.Release();
+                wetness.Release();
+                UnityEngine.Object.DestroyImmediate(correction);
+                UnityEngine.Object.DestroyImmediate(wetness);
+            }
+        }
+
         private static RenderTexture CreateState()
         {
             var texture = new RenderTexture(Size, Size, 0, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear);
@@ -106,10 +143,11 @@ namespace Water
                 target.SetPixels(incident); target.Apply();
                 Graphics.CopyTexture(data,state);
                 int kernel = shader.FindKernel("StepWater");
-                shader.SetTexture(kernel,"_PoolCapacity",Texture2D.blackTexture);
                 shader.SetTexture(kernel,"_Boundary",target);
                 shader.SetVector("_Cell",Vector2.one);
-                shader.SetVector("_WaveTrain",new Vector4(0,0,0,surge || drain ? SurgeAmplitude : 0));
+                shader.SetMatrix("_WorldToIslandShore", Matrix4x4.identity);
+                shader.SetVector("_WaveTrain",directional ? new Vector4(direction*.11f,0,1,1) :
+                    new Vector4(0,0,0,surge || drain ? SurgeAmplitude : 0));
                 shader.SetFloat("_Dt",dt);
                 shader.SetFloat("_SpeedLimit",25f);
                 var result = new Gauges();
@@ -120,6 +158,16 @@ namespace Water
                     shader.SetTexture(kernel,"_Next",next);
                     shader.Dispatch(kernel,32,32,1);
                     (state,next)=(next,state);
+                    if (directional && i == 1)
+                    {
+                        // This interior cell has a nonzero exterior target. No face flux can
+                        // reach it from the inlet in a single step through initially still water.
+                        int gaugeX = direction > 0 ? 110 : 145;
+                        RenderTexture.active = state;
+                        data.ReadPixels(new Rect(gaugeX,128,1,1),0,0,false);
+                        if (Mathf.Abs(data.GetRawTextureData<Color>()[0].r - 4f) > 1e-5f)
+                            throw new InvalidOperationException("Incident forcing changed an interior cell before arrival.");
+                    }
                     if (i%20 != 0) continue;
                     RenderTexture.active=state;
                     data.ReadPixels(new Rect(0,0,Size,Size),0,0,false);
@@ -146,6 +194,8 @@ namespace Water
                         result.basinDepth = pixels[141+Size*128].r;
                     }
                 }
+                if (drain)
+                    ValidatePublishedColumn(shader,state,next,target,data);
                 Debug.Log($"ISLAND_FLOW {layout}: transmitted={result.transmitted:F3} reflected={result.reflected:F3} " +
                     $"bypass={result.around:F3} maxDepth={result.crestDepth:F3} finalDepth={result.finalDepth:F3} " +
                     $"westWet={result.westWetTime:F1} eastWet={result.eastWetTime:F1} " +

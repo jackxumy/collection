@@ -28,20 +28,7 @@ Varyings Vert(float3 positionOS : POSITION, float2 gridSample : TEXCOORD0)
     [branch] if (weight > 0.0)
         position += weight * OceanDisplacement(rest.xz, max(gridSample.y > 0 ? gridSample.y : gridSample.x, .01), _OceanWaveTime,
             _SharpCrestStrength, _CapillaryStrength);
-    float storm = smoothstep(2,12,_WaveTrain.w);
-    float offshoreY = position.y;
-    if (storm < 1)
-    {
-        position.y += WaveCorrection(position.xz);
-        IslandShoreSample shore = SampleIslandShore(position);
-        if (_IslandSolutionReady > .5 && shore.coverage > 0)
-        {
-            float4 water = ShoreState(shore);
-            float sheet = shore.coverage * (1 - smoothstep(.08, .65, water.y));
-            position.y = lerp(position.y, _IslandShoreLevels.z + water.x, sheet);
-        }
-    }
-    if (storm > 0) position.y = lerp(position.y,IslandSurfaceHeight(position.xz,offshoreY),storm);
+    position.y = IslandSurfaceHeight(position.xz,position.y);
     position.y += SampleShoreWater(position.xz).x * (1.0 - smoothstep(.15, .42, shoreSpacing));
     output.positionWS = position;
     output.restXZ = rest.xz;

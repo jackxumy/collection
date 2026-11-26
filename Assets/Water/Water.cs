@@ -28,7 +28,7 @@ namespace Water
         {
             [UnityEngine.Serialization.FormerlySerializedAs("significantWaveHeight")]
             [Tooltip("Offshore swell amplitude in metres, measured from mean sea level to a crest.")]
-            [InspectorName("涌浪高度 (m)"), Range(0f, MaxSwellAmplitude)] public float swellAmplitude;
+            [InspectorName("涌浪振幅 (m)"), Range(0f, MaxSwellAmplitude)] public float swellAmplitude;
             [Min(0)] public float peakPeriod;
             [Range(0, 360)] public float waveFromDegrees;
             [Min(0)] public float currentSpeed;

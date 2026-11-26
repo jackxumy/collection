@@ -59,14 +59,6 @@ float2 IslandSimulationUV(float2 world)
     return SimulationUV((local-_IslandShoreBounds.xy)/max(.001,_IslandShoreBounds.zw));
 }
 
-float WaveCorrection(float2 world)
-{
-    if (_IslandSolutionReady < .5) return 0;
-    float2 uv=IslandSimulationUV(world);
-    if (any(abs(uv-.5)>=.5)) return 0;
-    return SAMPLE_TEXTURE2D_LOD(_IslandWaveCorrection,sampler_Island_Linear_Clamp,uv,0).r;
-}
-
 float IslandSurfaceHeight(float2 world, float oceanHeight)
 {
     if (_IslandSolutionReady < .5) return oceanHeight;

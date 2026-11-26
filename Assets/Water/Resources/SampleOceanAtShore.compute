@@ -10,9 +10,6 @@ RWTexture2D<float4> _Samples, _Next;
 Texture2D<float4> _Incident, _Boundary, _State;
 RWTexture2D<float4> _Correction;
 RWTexture2D<float> _Wetness;
-Texture2D<float> _PoolCapacity;
-RWTexture2D<float> _PoolDepth;
-float _PoolSeconds;
 float2 _Cell;
 float _Dt, _SpeedLimit, _WetnessDecay;
 float4x4 _IslandToWorld;
@@ -80,7 +77,7 @@ float InteriorWeight(int2 p)
     float radius = length((p+.5)/256.0-.5);
     // The terrain atlas occupies the middle half of each axis. Start the
     // offshore relaxation beyond its corners, so it cannot refill the beach.
-    return 1-smoothstep(lerp(.27,.36,smoothstep(2,12,_WaveTrain.w)),.49,radius);
+    return 1-smoothstep(.36,.49,radius);
 }
 
 [numthreads(8,8,1)]
@@ -89,7 +86,6 @@ void InitializeWater(uint3 id:SV_DispatchThreadID)
     float bed = _Incident[id.xy].w;
     _Next[id.xy] = lerp(FromElevation(_Boundary[id.xy]),float4(max(0,-bed),0,0,bed),InteriorWeight(id.xy));
     _Wetness[id.xy] = 0;
-    _PoolDepth[id.xy] = 0;
 }
 
 float2 Velocity(float4 s)
@@ -212,25 +208,6 @@ void StepWater(uint3 id:SV_DispatchThreadID)
         float4 imposed=OpenState(float4(max(0,s.x),s.yzw),FromElevation(_Boundary[p]),outward);
         s.xyz=lerp(s.xyz,imposed.xyz,1-exp(-3*_Dt*sponge));
     }
-    // Match the incoming gravity-wave characteristic to the spectral sea
-    // in connected offshore water. Let the outgoing mode carry reflections.
-    // Shoaling, diffraction and wetting are advanced by face fluxes inshore.
-    float k=length(_WaveTrain.xy);
-    float restDepth=max(0,-s.w);
-    float approach=smoothstep(.04,.45,k*restDepth)
-                  * smoothstep(.4,1.2,restDepth/max(.5,_WaveTrain.w))
-                  * (1-smoothstep(2,12,_WaveTrain.w));
-    if (approach>0 && s.w+_PoolCapacity[p]<0)
-    {
-        float2 dir=normalize(float2(dot(normalize(_WorldToIslandShore[0].xz),_WaveTrain.xy),
-                                    dot(normalize(_WorldToIslandShore[2].xz),_WaveTrain.xy)));
-        float4 target=FromElevation(_Boundary[p]);
-        float c=sqrt(9.81*restDepth);
-        float incoming=.5*(target.x-s.x+dot(target.yz-s.yz,dir)/c);
-        float dh=max(-max(0,s.x),incoming*(1-exp(-abs(_WaveTrain.z)*approach*_Dt)));
-        s.x+=dh;
-        s.yz+=dir*(c*dh);
-    }
     s.x=max(0,s.x);
     float2 u=Velocity(s);
     // Keep Manning drag in resolved water. Regularize it in centimetre-scale films so
@@ -243,29 +220,6 @@ void StepWater(uint3 id:SV_DispatchThreadID)
                   +storm*3e-6/max(1e-6,s.x*s.x);
     s.yz=s.x*u*min(1,_SpeedLimit/max(.001,speed))/(1+_Dt*friction);
     _Next[p]=s;
-}
-
-float BeachElevation(float4 s,float4 beds,float4 depths)
-{
-    float eta=s.x+s.w;
-    // Dry terrain elevations must not pull the last wet triangles up cliffs.
-    if(s.x<.055) {
-        float4 wet=smoothstep(.005,.055,depths);
-        float sum=dot(wet,1);
-        float extended=sum>.001 ? dot(wet,beds+depths)/sum : min(s.w,0);
-        eta=lerp(min(s.w-.005,extended),eta,smoothstep(.005,.055,s.x));
-    }
-    // At a steep solid face a one-cell run-up crest is unresolved. Limit
-    // only its published height against adjoining water on the fluid side.
-    float cellWidth=min(_Cell.x,_Cell.y);
-    if (any(beds > s.w + cellWidth*.5) && any(depths > .055))
-    {
-        float4 levels=beds+depths;
-        float4 wetLevels=lerp(-1e5,levels,step(.055,depths));
-        float highest=max(max(wetLevels.x,wetLevels.y),max(wetLevels.z,wetLevels.w));
-        eta=min(eta,highest+.25*cellWidth);
-    }
-    return eta;
 }
 
 [numthreads(8,8,1)]
@@ -281,36 +235,16 @@ void PublishWater(uint3 id:SV_DispatchThreadID)
     float4 depths = float4(w.x,e.x,so.x,n.x);
     float4 wet = smoothstep(.005,.08,depths);
     float neighbourLevel = dot(wet,beds+depths)/max(.001,dot(wet,1));
-    float solved = s.w+s.x;
-    // Dry high ground must not lift triangles shared with the last wet cell.
-    float extended = dot(wet,1)>.001 ? min(s.w,neighbourLevel) : min(s.w,f.x);
-    solved = lerp(extended,solved,smoothstep(.003,.06,s.x));
+    // Extend only dry-cell heights for triangle interpolation. Every wet
+    // cell publishes the same column that transports mass and momentum.
+    float dryLevel = dot(wet,1)>.001 ? min(s.w,neighbourLevel) : min(s.w,f.x);
+    float solved = s.x > 0 ? s.w+s.x : dryLevel;
     float weight = InteriorWeight(p);
-    float residual = solved-f.x;
-    // Preserve the propagating solution across the shelf and in the lee.
-    // Compress large departures only in storm seas, where a depth-averaged
-    // reflection can otherwise lift the mesh many metres up a cliff.
-    float storm = smoothstep(2,12,_WaveTrain.w);
-    // Keep the incident crest reaching marginally wet sand even where the
-    // coarse bathymetry attenuates the computed uprush before the beach.
-    if (storm < 1) residual = lerp(BeachElevation(s,beds,depths)-f.x,residual,storm);
-    float limit = 2.5 + .05*_WaveTrain.w;
-    float correction = weight*lerp(residual,limit*residual/(limit+abs(residual)),storm);
-    float eta = f.x+correction;
-    float depth = min(max(0,eta-f.w),lerp(max(0,f.x-f.w),s.x,weight*(1-storm)));
+    float eta = lerp(f.x,solved,weight);
+    float depth = max(0,eta-s.w);
+    float correction = eta-f.x;
     float2 ex=normalize(_WorldToIslandShore[0].xz), ez=normalize(_WorldToIslandShore[2].xz);
-    depth=lerp(lerp(max(0,f.x-f.w),s.x,weight),depth,storm);
     float2 u=lerp(Velocity(FromElevation(f)),Velocity(s),weight);
-    float capacityToOutlet = _PoolCapacity[p];
-    float stored = min(capacityToOutlet,max(depth,_PoolDepth[p]-.001*_PoolSeconds));
-    _PoolDepth[p] = stored;
-    if (stored > depth)
-    {
-        u *= depth/stored;
-        depth = stored;
-        eta = f.w+depth;
-        correction = eta-f.x;
-    }
     float speed=length(u);
     u *= min(1,_SpeedLimit/max(.001,speed))*smoothstep(.005,.05,depth);
     _Samples[p]=float4(eta,depth,ex*u.x+ez*u.y);

@@ -13,10 +13,6 @@ SAMPLER(sampler_OceanSkyReflection);
 float _OceanSkyReflectionReady;
 float _OceanSkyReflectionSize;
 
-TEXTURE2D(_OceanFFTSlopes1);
-TEXTURE2D(_OceanFFTSlopes2);
-TEXTURE2D(_OceanFFTSlopes0);
-SAMPLER(sampler_OceanFFTSlopes0);
 TEXTURE2D(_OceanFFTExtra0);
 TEXTURE2D(_OceanFFTExtra1);
 TEXTURE2D(_OceanFFTExtra2);
@@ -104,7 +100,7 @@ float OceanSpectrumFootprint(inout float2 dx, inout float2 dy, float angularScal
     lostVariance += (variance.x + variance.y) * (weight) * (weight); \
 }
 
-SeaSample evaluateSeaPixel(float2 rest, float3 viewRay, float pixelWidth)
+SeaSample evaluateSeaPixel(float2 rest, float3 position, float3 viewRay, float pixelWidth)
 {
     float3 tangentX = float3(1, 0, 0);
     float3 tangentZ = float3(0, 0, 1);
@@ -123,16 +119,10 @@ SeaSample evaluateSeaPixel(float2 rest, float3 viewRay, float pixelWidth)
 
     float4 train = SampleWaveTrain(rest, _OceanWaveTime, pixelWidth,_SharpCrestStrength);
     height += train.x;
-    float stepSize = max(_IslandOpticsSpacing,pixelWidth);
-    float2 d = float2(max(.1,stepSize),0);
-    float2 slope = float2(WaveCorrection(rest+d)-WaveCorrection(rest-d),
-                          WaveCorrection(rest+d.yx)-WaveCorrection(rest-d.yx))/(2*d.x);
-    height += WaveCorrection(rest);
-    float2 trainSlope = train.zw + slope;
-    tangentX.y += trainSlope.x;
-    tangentZ.y += trainSlope.y;
-    longerTangentX.y += trainSlope.x;
-    longerTangentZ.y += trainSlope.y;
+    tangentX.y += train.z;
+    tangentZ.y += train.w;
+    longerTangentX.y += train.z;
+    longerTangentZ.y += train.w;
     SeaSample sea;
     sea.normal = SafeNormalize(cross(tangentZ, tangentX));
     // Capillary detail still shapes the solar glints. The broad sky reflection
@@ -140,6 +130,18 @@ SeaSample evaluateSeaPixel(float2 rest, float3 viewRay, float pixelWidth)
     float3 reflectionTangentX = lerp(longerTangentX, tangentX, 0.30);
     float3 reflectionTangentZ = lerp(longerTangentZ, tangentZ, 0.30);
     sea.reflectionNormal = SafeNormalize(cross(reflectionTangentZ, reflectionTangentX));
+    if (_IslandSolutionReady > .5)
+    {
+        float weight = 1-smoothstep(.43,.49,length(IslandSimulationUV(position.xz)-.5));
+        if (weight > 0)
+        {
+            float3 optical = OpticalWave(position.xz,max(.08,pixelWidth));
+            float3 n = normalize(float3(-optical.y,1,-optical.z));
+            sea.normal = normalize(lerp(sea.normal,n,weight));
+            sea.reflectionNormal = normalize(lerp(sea.reflectionNormal,n,weight));
+            height = lerp(height,position.y-_OceanOptics.x,weight);
+        }
+    }
     sea.height = height;
     sea.lostVariance = lostVariance;
     return sea;

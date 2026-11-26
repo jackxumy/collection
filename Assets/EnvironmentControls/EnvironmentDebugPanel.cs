@@ -275,10 +275,10 @@ namespace Water
             Foldout("涌浪", ref swellOpen);
             if (swellOpen)
             {
-                Slider("涌浪高度", ref seaState.swellAmplitude, 0f, Water.MaxSwellAmplitude, "0.00", " m");
+                Slider("涌浪振幅", ref seaState.swellAmplitude, 0f, Water.MaxSwellAmplitude, "0.00", " m");
                 Slider("目标峰值周期", ref seaState.peakPeriod, 3f, 15f, "0.0", " s");
                 if (water.EffectiveSwellPeriod > seaState.peakPeriod + .05f)
-                    GUILayout.Label($"当前浪高的实际周期 {water.EffectiveSwellPeriod:0.0} s", mutedStyle);
+                    GUILayout.Label($"当前振幅下的实际周期 {water.EffectiveSwellPeriod:0.0} s", mutedStyle);
                 Slider("来浪方向", ref seaState.waveFromDegrees, 0f, 360f, "0", "°");
                 Slider("海流速度", ref seaState.currentSpeed, 0f, 3f, "0.00", " m/s");
                 Slider("海流方向", ref seaState.currentToDegrees, 0f, 360f, "0", "°");

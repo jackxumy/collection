@@ -60,14 +60,16 @@ Shader "Water"
                         return half4(DistantOceanRadiance(eye, cameraPosition.y), 1.0);
                 }
 
-                SeaSample sea = evaluateSeaPixel(rest, eye, pixelWidth);
+                SeaSample sea = evaluateSeaPixel(rest, input.positionWS, eye, pixelWidth);
                 float interactionFoam = SampleShoreWater(input.positionWS.xz).y;
                 float2 rippleSlope = 0.0;
                 float2 interactionUV = (input.positionWS.xz - _ShoreInteractionBounds.xy) * _ShoreInteractionBounds.zw;
                 bool interacts = _ShoreInteractionBounds.z > 0.0 && all(abs(interactionUV - .5) < .5);
                 [branch] if (interacts)
                 {
-                    rippleSlope = ShoreRippleSlope(input.positionWS.xz, pixelWidth);
+                    float outside = _IslandSolutionReady > .5 ?
+                        smoothstep(.43,.49,length(IslandSimulationUV(input.positionWS.xz)-.5)) : 1;
+                    rippleSlope = outside*ShoreRippleSlope(input.positionWS.xz, pixelWidth);
                     float3 rippleNormal = float3(rippleSlope.x, 0.0, rippleSlope.y);
                     sea.normal = SafeNormalize(sea.normal - rippleNormal);
                     sea.reflectionNormal = SafeNormalize(sea.reflectionNormal - rippleNormal);

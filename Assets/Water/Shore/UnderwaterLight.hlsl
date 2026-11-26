@@ -13,6 +13,11 @@
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareOpaqueTexture.hlsl"
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareNormalsTexture.hlsl"
 
+TEXTURE2D(_OceanFFTSlopes0);
+TEXTURE2D(_OceanFFTSlopes1);
+TEXTURE2D(_OceanFFTSlopes2);
+SAMPLER(sampler_OceanFFTSlopes0);
+
 float _OceanWaveTime;
 float _IslandOpticsSpacing;
 float4 _OceanOptics; // mean level, crest strength, capillary strength, vertical bound
@@ -28,7 +33,11 @@ float CameraWaterLevel(float2 world)
     float2 uv = WaterSampleUV(world);
     float height;
     if (_IslandSolutionReady > .5 && all(uv > 0) && all(uv < 1))
-        height = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv,0).x;
+    {
+        float4 water = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv,0);
+        if (water.y <= .008) return -1e20;
+        height = water.x;
+    }
     else
     {
         float2 rest = world;
@@ -43,6 +52,20 @@ float ShoreWaterLevel(float2 world)
 {
     return _OceanOptics.x + SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,
         WaterSampleUV(world),0).x + SampleShoreWater(world).x;
+}
+
+// The hydraulic grid already carries long-wave slopes. Add the FFT bands
+// between the optical footprint and the hydraulic cell, without counting
+// their low-frequency slope twice.
+float2 SubgridSlope(TEXTURE2D_PARAM(field, fieldSampler),float2 world,float invLength,
+    float footprint,float cell)
+{
+    float density = OCEAN_FFT_SIZE*invLength;
+    float fine = max(0,log2(max(1,footprint*density)));
+    float coarse = max(fine,log2(max(1,cell*density)));
+    float2 uv = world*invLength;
+    return SAMPLE_TEXTURE2D_LOD(field,fieldSampler,uv,fine).xy
+         - SAMPLE_TEXTURE2D_LOD(field,fieldSampler,uv,coarse).xy;
 }
 
 // Reconstruct the height and its analytic gradient in one quadratic
@@ -74,6 +97,17 @@ float3 OpticalWave(float2 world, float footprint)
     }
     gradient *= .5*size/max(.001,_IslandShoreBounds.zw);
     float2 slope = gradient.x*_WorldToIslandShore[0].xz + gradient.y*_WorldToIslandShore[2].xz;
+    if (_OceanFFTInvLengths.w > 0 && footprint < _IslandOpticsSpacing)
+    {
+        float2 detail = SubgridSlope(TEXTURE2D_ARGS(_OceanFFTSlopes0,sampler_OceanFFTSlopes0),
+            world,_OceanFFTInvLengths.x,footprint,_IslandOpticsSpacing);
+        detail += SubgridSlope(TEXTURE2D_ARGS(_OceanFFTSlopes1,sampler_OceanFFTSlopes0),
+            world,_OceanFFTInvLengths.y,footprint,_IslandOpticsSpacing);
+        detail += _OceanOptics.z * SubgridSlope(TEXTURE2D_ARGS(_OceanFFTSlopes2,sampler_OceanFFTSlopes0),
+            world,_OceanFFTInvLengths.z,footprint,_IslandOpticsSpacing);
+        float depth = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,WaterSampleUV(world),0).y;
+        slope += detail*smoothstep(.01,.25,depth);
+    }
     return float3(_OceanOptics.x+heightWS+SampleShoreWater(world).x,slope+ShoreRippleSlope(world,footprint));
 }
 
@@ -104,7 +138,9 @@ float3 WaveSunlight(float3 receiver, bool excessOnly, out float3 towardsEntry)
     float3 sun = SkyApparentSunDirection(_VoxelSunDirection, _OceanOptics.x);
     float3 flatRay = refract(-sun,float3(0,1,0),1.0/1.333);
     float2 source = receiver.xz - flatRay.xz * depth / max(.15,-flatRay.y);
-    float stepSize = max(.15,_IslandOpticsSpacing);
+    // Resolve optical ripples independently of the hydraulic grid. Widen
+    // the footprint for distant receivers and the finite solar disc.
+    float stepSize = max(.08,max(depth*.0093, max(length(ddx(receiver)),length(ddy(receiver)))));
     float3 entry;
     float path, incident;
     [unroll] for (int i=0;i<2;i++)
