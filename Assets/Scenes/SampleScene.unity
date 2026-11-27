@@ -223,7 +223,7 @@ MonoBehaviour:
     peakPeriod: 6
     waveFromDegrees: 45
     currentSpeed: 0.25
-    currentToDegrees: 90
+    currentToDegrees: 314
     spectrum:
       frequencyResolution: 0
       frequencies: []
@@ -237,9 +237,14 @@ MonoBehaviour:
     amplitude: 1
     choppiness: 0.9
     seed: 1337
+    foamEnabled: 1
+    foamLifetime: 5
+    shoreFoam: 1
   meshSegments: 384
   followCamera: {fileID: 330585546}
   horizonDistance: 18000
+  bodyColor: {r: 0.20285088, g: 0.30551615, b: 0.3639673, a: 1}
+  suspendedSediment: 0
 --- !u!1 &330585543
 GameObject:
   m_ObjectHideFlags: 0
