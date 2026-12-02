@@ -1,0 +1,173 @@
+#pragma kernel ResetArgs
+#pragma kernel Cull
+#pragma kernel HzbCopy
+#pragma kernel HzbReduce
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "../Cluster/ClusterCommon.hlsl"
+
+RWStructuredBuffer<uint> _ClusterArgs;          // 4 uints per bucket: vertex count, instance count, 0, 0
+RWStructuredBuffer<uint> _ClusterVisibleWrite;
+StructuredBuffer<uint2> _ClusterBuckets;        // x: visible base, y: capacity
+int _ClusterBucketCount;
+int _ClusterItemCount;
+float4 _ClusterFrustum[6];
+float3 _ClusterCameraPosition;
+float4x4 _ClusterHzbViewProjection;             // previous frame view-projection matching the HZB
+float4 _ClusterHzbSize;                         // mip 0 width, height, mip count, enabled
+int _ClusterConeCulling;
+
+Texture2D<float> _ClusterHzb;
+RWTexture2D<float> _ClusterHzbWrite;
+RWTexture2D<float> _ClusterHzbSource;   // previous mip, bound as a separate UAV subresource
+Texture2D<float> _CameraDepthTexture;   // bound globally by URP when the HZB is built
+int2 _ClusterHzbSourceSize;
+
+[numthreads(64, 1, 1)]
+void ResetArgs(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _ClusterBucketCount)
+        return;
+    _ClusterArgs[id.x * 4 + 0] = CLUSTER_TRIANGLES * 3;
+    _ClusterArgs[id.x * 4 + 1] = 0;
+    _ClusterArgs[id.x * 4 + 2] = 0;
+    _ClusterArgs[id.x * 4 + 3] = 0;
+}
+
+// Farthest depth of the occluders in a screen rectangle (reversed-Z aware).
+bool OccludedByHzb(float3 center, float radius)
+{
+    if (_ClusterHzbSize.w < 0.5)
+        return false;
+    float2 minUv = 1.0, maxUv = 0.0;
+    #if UNITY_REVERSED_Z
+        float nearestDepth = 0.0;
+    #else
+        float nearestDepth = 1.0;
+    #endif
+    [unroll] for (int i = 0; i < 8; ++i)
+    {
+        float3 corner = center + radius * float3(i & 1 ? 1 : -1, i & 2 ? 1 : -1, i & 4 ? 1 : -1);
+        float4 clip = mul(_ClusterHzbViewProjection, float4(corner, 1.0));
+        if (clip.w <= 1e-4)
+            return false; // crosses the near plane
+        float3 ndc = clip.xyz / clip.w;
+        float2 uv = ndc.xy * 0.5 + 0.5;
+        #if UNITY_UV_STARTS_AT_TOP
+            uv.y = 1.0 - uv.y;
+        #endif
+        minUv = min(minUv, uv);
+        maxUv = max(maxUv, uv);
+        #if UNITY_REVERSED_Z
+            nearestDepth = max(nearestDepth, ndc.z);
+        #else
+            nearestDepth = min(nearestDepth, ndc.z * 0.5 + 0.5);
+        #endif
+    }
+    minUv = saturate(minUv);
+    maxUv = saturate(maxUv);
+    float2 extent = (maxUv - minUv) * _ClusterHzbSize.xy;
+    float mip = clamp(ceil(log2(max(max(extent.x, extent.y), 1.0))), 0.0, _ClusterHzbSize.z - 1.0);
+    // The 2x2 footprint at this mip covers the rectangle.
+    float2 size = max(1.0, floor(_ClusterHzbSize.xy / exp2(mip)));
+    int2 a = (int2)floor(minUv * size);
+    int2 b = min((int2)floor(maxUv * size), (int2)size - 1);
+    if (any(b - a > 1))
+    {
+        mip = min(mip + 1.0, _ClusterHzbSize.z - 1.0);
+        size = max(1.0, floor(_ClusterHzbSize.xy / exp2(mip)));
+        a = (int2)floor(minUv * size);
+        b = min((int2)floor(maxUv * size), (int2)size - 1);
+    }
+    int level = (int)mip;
+    float d0 = _ClusterHzb.Load(int3(a.x, a.y, level));
+    float d1 = _ClusterHzb.Load(int3(b.x, a.y, level));
+    float d2 = _ClusterHzb.Load(int3(a.x, b.y, level));
+    float d3 = _ClusterHzb.Load(int3(b.x, b.y, level));
+    #if UNITY_REVERSED_Z
+        float farthest = min(min(d0, d1), min(d2, d3));
+        return nearestDepth < farthest;
+    #else
+        float farthest = max(max(d0, d1), max(d2, d3));
+        return nearestDepth > farthest;
+    #endif
+}
+
+[numthreads(64, 1, 1)]
+void Cull(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _ClusterItemCount)
+        return;
+    ClusterItem item = _ClusterItems[id.x];
+    ClusterData cluster = _Clusters[item.cluster];
+    ClusterInstance instance = _ClusterInstances[item.instance];
+    float3 center = mul(instance.localToWorld, float4(cluster.sphere.xyz, 1.0)).xyz;
+    float4x4 m = instance.localToWorld;
+    float scale = sqrt(max(dot(float3(m[0][0], m[1][0], m[2][0]), float3(m[0][0], m[1][0], m[2][0])),
+        max(dot(float3(m[0][1], m[1][1], m[2][1]), float3(m[0][1], m[1][1], m[2][1])),
+            dot(float3(m[0][2], m[1][2], m[2][2]), float3(m[0][2], m[1][2], m[2][2])))));
+    float radius = cluster.sphere.w * scale;
+
+    [unroll] for (int p = 0; p < 6; ++p)
+        if (dot(_ClusterFrustum[p].xyz, center) + _ClusterFrustum[p].w < -radius)
+            return;
+
+    // Normal cone backface test (Wihlidal 2016): every triangle faces away from the camera.
+    if (_ClusterConeCulling != 0 && cluster.cone.w <= 1.0)
+    {
+        float3 axis = normalize(mul((float3x3)instance.normalToWorld, cluster.cone.xyz));
+        float3 toCluster = center - _ClusterCameraPosition;
+        float distanceToCluster = length(toCluster);
+        if (distanceToCluster > radius &&
+            dot(toCluster, axis) >= cluster.cone.w * distanceToCluster + radius)
+            return;
+    }
+
+    if (OccludedByHzb(center, radius))
+        return;
+
+    uint2 bucket = _ClusterBuckets[item.bucket];
+    uint slot;
+    InterlockedAdd(_ClusterArgs[item.bucket * 4 + 1], 1, slot);
+    if (slot < bucket.y)
+        _ClusterVisibleWrite[bucket.x + slot] = id.x;
+}
+
+[numthreads(8, 8, 1)]
+void HzbCopy(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= (int2)_ClusterHzbSize.xy))
+        return;
+    // Conservative 2x2 reduction from the full-resolution depth into mip 0 (half resolution).
+    int2 source = min((int2)id.xy * 2, _ClusterHzbSourceSize - 1);
+    int2 source1 = min(source + 1, _ClusterHzbSourceSize - 1);
+    float a = _CameraDepthTexture.Load(int3(source, 0));
+    float b = _CameraDepthTexture.Load(int3(source1.x, source.y, 0));
+    float c = _CameraDepthTexture.Load(int3(source.x, source1.y, 0));
+    float d = _CameraDepthTexture.Load(int3(source1, 0));
+    #if UNITY_REVERSED_Z
+        _ClusterHzbWrite[id.xy] = min(min(a, b), min(c, d));
+    #else
+        _ClusterHzbWrite[id.xy] = max(max(a, b), max(c, d));
+    #endif
+}
+
+[numthreads(8, 8, 1)]
+void HzbReduce(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    _ClusterHzbWrite.GetDimensions(width, height);
+    if (id.x >= width || id.y >= height)
+        return;
+    int2 source = min((int2)id.xy * 2, _ClusterHzbSourceSize - 1);
+    int2 source1 = min(source + 1, _ClusterHzbSourceSize - 1);
+    float a = _ClusterHzbSource[source];
+    float b = _ClusterHzbSource[int2(source1.x, source.y)];
+    float c = _ClusterHzbSource[int2(source.x, source1.y)];
+    float d = _ClusterHzbSource[source1];
+    #if UNITY_REVERSED_Z
+        _ClusterHzbWrite[id.xy] = min(min(a, b), min(c, d));
+    #else
+        _ClusterHzbWrite[id.xy] = max(max(a, b), max(c, d));
+    #endif
+}

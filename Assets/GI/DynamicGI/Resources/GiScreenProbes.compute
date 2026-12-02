@@ -1,0 +1,651 @@
+#pragma kernel PlaceUniform
+#pragma kernel PlaceAdaptive
+#pragma kernel Trace
+#pragma kernel Filter
+#pragma kernel WorldMark
+#pragma kernel WorldCompact
+#pragma kernel WorldPrepare
+#pragma kernel WorldTrace
+
+// Lumen screen probe gather (Wright, "Lumen: Real-time Global Illumination in Unreal Engine 5", SIGGRAPH 2022):
+//   PlaceUniform   one probe per tile on a jittered pixel
+//   PlaceAdaptive  extra probes on half-size sub-tiles the uniform probes cannot interpolate
+//   Trace          8x8 octahedral rays per probe, structured importance sampling: cells whose
+//                  (previous-frame lighting x tile BRDF) pdf is negligible give their rays to the top cells,
+//                  which are traced at 2x2 sub-cell resolution
+//   Filter         3x3 spatial probe filter with hit angle / hit distance rejection, then L2 SH projection
+// World radiance cache (Lumen world space probes): a camera-centred clipmap of 8x8 octahedral probes. Screen probes
+// mark the world probes around them, the marked ones are traced (interleaved, accumulated over time), and screen
+// probe rays stop after twice a world cell diagonal and take the rest of their light from the world probes.
+//   WorldMark / WorldCompact / WorldPrepare / WorldTrace
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
+#include "../GiTrace.hlsl"
+Texture3D<uint> _GiNormal;
+#define GI_LOAD_NORMAL(voxel) _GiNormal[voxel]
+#include "../GiVolume.hlsl"
+#define GI_NO_SCREEN_TRACE
+#include "../GiHybrid.hlsl"
+
+RWStructuredBuffer<float4> _GiProbeHeadersWrite;
+RWStructuredBuffer<int> _GiAdaptiveIndexWrite;
+#define GI_PROBE_HEADER(i) _GiProbeHeadersWrite[i]
+#define GI_ADAPTIVE_INDEX(i) _GiAdaptiveIndexWrite[i]
+#include "../GiScreenProbeCommon.hlsl"
+
+Texture2D<float4> _GiScreenPosition;   // xyz world position, w eye depth (0: sky)
+Texture2D<float4> _GiScreenNormal;     // xyz normal, w smoothness
+StructuredBuffer<float4> _GiProbeHeadersPrevious;
+StructuredBuffer<float4> _GiProbeRadiancePrevious; // previous frame's accumulated radiance (rgb, hit distance)
+RWStructuredBuffer<float4> _GiProbeRadianceWrite;  // this frame's temporally accumulated radiance per octahedral cell
+StructuredBuffer<float4> _GiProbeRadiance;
+RWStructuredBuffer<float4> _GiProbeSHWrite;
+RWStructuredBuffer<uint> _GiAdaptiveCounter;
+float4 _GiOctSolidAngle[16];  // steradians per octahedral cell (sums to 4 PI)
+int _GiProbeHistoryValid;
+int _GiImportanceSampling;
+int _GiProbeFilter;
+int _GiAdaptiveProbes;
+float _GiImportanceThreshold;  // cull cells whose pdf is below this fraction of the uniform pdf
+float _GiProbeTemporalWeight;  // weight of a new trace against the reprojected probe history
+
+// Distance field cone aperture for sky occlusion on far-field rays: the value the per-pixel gather is calibrated
+// with (1.3 / sqrt(6 rays)); narrower cones let escaping rays see too much sky through windows and voxel gaps.
+#define GI_FAR_CONE_TAN 0.53
+#define GI_WORLD_MAX_LEVELS 4
+float4 _GiWorldLevels[GI_WORLD_MAX_LEVELS]; // xyz: clipmap origin in cells (integers), w: probe spacing (metres)
+int _GiWorldLevelCount;      // 0: world probes off
+int _GiWorldResolution;      // probes per axis per level
+int _GiWorldInterleave;      // a valid probe is retraced every N frames
+float _GiWorldTemporalWeight;
+uint _GiWorldCapacity;
+int _GiWorldDebug;
+RWStructuredBuffer<uint> _GiRayComparison;
+int _GiWindowCount;
+float4 _GiWindowMin[8], _GiWindowMax[8];
+RWStructuredBuffer<uint> _GiWorldMark;       // frame + 1 when a screen probe needed it this frame
+RWStructuredBuffer<int4> _GiWorldMeta;       // xyz: global cell the slot holds, w: 1 once traced
+RWStructuredBuffer<uint2> _GiWorldRadiance;  // 64 texels per probe: half rgb + half hit distance
+AppendStructuredBuffer<uint> _GiWorldAppend;
+StructuredBuffer<uint> _GiWorldList;
+RWStructuredBuffer<uint> _GiWorldArgs;       // [0..2] dispatch, [3] count (CopyCounterValue)
+
+uint2 GiPackHalf4(float4 c) { return uint2(f32tof16(c.r) | (f32tof16(c.g) << 16), f32tof16(c.b) | (f32tof16(c.a) << 16)); }
+float4 GiUnpackHalf4(uint2 v) { return float4(f16tof32(v.x), f16tof32(v.x >> 16), f16tof32(v.y), f16tof32(v.y >> 16)); }
+
+int3 GiWorldWrap(int3 c)
+{
+    // Cells are far above -2^20, so the biased value is non-negative and the modulus can be unsigned.
+    uint r = (uint)_GiWorldResolution;
+    return (int3)((uint3)(c + (1 << 20) * _GiWorldResolution) % r);
+}
+
+uint GiWorldSlot(int level, int3 cell)
+{
+    int r = _GiWorldResolution;
+    int3 w = GiWorldWrap(cell);
+    return (uint)(((level * r + w.z) * r + w.y) * r + w.x);
+}
+
+// Finest level whose probe lattice surrounds p with a one-probe margin; local = p in that level's lattice units.
+int GiWorldLevel(float3 p, out float3 local)
+{
+    local = 0.0;
+    [loop] for (int level = 0; level < _GiWorldLevelCount; ++level)
+    {
+        float4 l = _GiWorldLevels[level];
+        local = p / l.w - l.xyz;
+        if (all(local >= 1.0) && all(local <= _GiWorldResolution - 2.0))
+            return level;
+    }
+    return -1;
+}
+
+float4 GiWorldTexel(uint slot, float2 octUv)
+{
+    // Bilinear over the 8x8 octahedral texels (clamped at the map border).
+    float2 coord = clamp(octUv * GI_PROBE_OCT - 0.5, 0.0, GI_PROBE_OCT - 1.0);
+    uint2 base = (uint2)floor(coord);
+    float2 f = coord - base;
+    uint2 next = min(base + 1u, GI_PROBE_OCT - 1u);
+    uint first = slot * GI_PROBE_TEXELS;
+    float4 a = GiUnpackHalf4(_GiWorldRadiance[first + base.y * GI_PROBE_OCT + base.x]);
+    float4 b = GiUnpackHalf4(_GiWorldRadiance[first + base.y * GI_PROBE_OCT + next.x]);
+    float4 c = GiUnpackHalf4(_GiWorldRadiance[first + next.y * GI_PROBE_OCT + base.x]);
+    float4 d = GiUnpackHalf4(_GiWorldRadiance[first + next.y * GI_PROBE_OCT + next.x]);
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+// Radiance arriving at origin from direction beyond range, from the eight surrounding world probes. Each probe is
+// looked up toward the point where the screen ray leaves the range (Lumen's parallax correction: the ray bends so a
+// world probe on the far side of a nearby occluder does not see straight through it).
+// visibleMask: bit i set when world probe i (offset (i&1, i>>1&1, i>>2)) is visible from the screen probe; probes
+// behind a wall see the other side of it and must not be interpolated.
+bool GiWorldRadianceLookup(int level, float3 local, float3 origin, float3 direction, float range, uint visibleMask,
+    out float3 radiance)
+{
+    radiance = 0.0;
+    float spacing = _GiWorldLevels[level].w;
+    int3 originCell = (int3)_GiWorldLevels[level].xyz;
+    int3 base = (int3)floor(local);
+    float3 f = local - base;
+    float3 target = origin + direction * range;
+    float total = 0.0;
+    [unroll] for (int i = 0; i < 8; ++i)
+    {
+        int3 offset = int3(i & 1, (i >> 1) & 1, i >> 2);
+        int3 cell = originCell + base + offset;
+        uint slot = GiWorldSlot(level, cell);
+        int4 meta = _GiWorldMeta[slot];
+        if ((visibleMask & (1u << i)) == 0 || meta.w == 0 || any(meta.xyz != cell))
+            continue;
+        float3 trilinear = lerp(1.0 - f, f, (float3)offset);
+        float w = trilinear.x * trilinear.y * trilinear.z;
+        float3 probePosition = (float3)cell * spacing;
+        float3 toTarget = target - probePosition;
+        float targetDistance = length(toTarget);
+        float4 texel = GiWorldTexel(slot, GiOctEncode(toTarget / max(targetDistance, 1e-4)));
+        // The world probe hits something well before the point where the screen ray left its (verified free)
+        // range: an occluder the screen ray never saw sits between them, so this probe sees the wrong side.
+        if (texel.a < 0.75 * targetDistance - 0.05)
+            continue;
+        radiance += texel.rgb * w;
+        total += w;
+    }
+    if (total < 0.05)
+        return false;
+    radiance /= total;
+    return true;
+}
+
+// Keep the exact near range consistent with per-pixel tracing before handing off to the world cache.
+float3 GiScreenProbeRay(float3 origin, float3 direction, float coneTan, uint visibleMask, inout uint state,
+    out float hitDistance)
+{
+    hitDistance = _DynamicGIDistance;
+    float3 local = 0.0;
+    int level = -1;
+    if (_GiWorldLevelCount > 0)
+        level = GiWorldLevel(origin, local);
+    float3 radiance = 0.0;
+    bool resolved = false;
+    if (level >= 0 && visibleMask != 0)
+    {
+        float range = 2.0 * sqrt(3.0) * _GiWorldLevels[level].w;
+        bool shortRange = _GiWorldDebug == 1 || _GiWorldDebug == 2;
+        if (!shortRange)
+            range = max(range, _DynamicGINearDistance);
+        GiHit hit = GiTrace(origin, direction, range, false);
+        if (hit.tri >= 0)
+        {
+            hitDistance = hit.distance;
+            float3 hitPosition, hitNormal, reflectance;
+            bool cached;
+            radiance = GiHitRadiance(hit, origin, direction, state, hitPosition, hitNormal, reflectance, cached);
+            resolved = true;
+        }
+        else if (shortRange)
+        {
+            float visibility;
+            float4 farHit = GiVolumeTrace(origin, direction, range, _DynamicGIDistance,
+                1.0 / max(coneTan, 0.05), visibility, hitDistance);
+            radiance = farHit.a > 0.5 ? farHit.rgb : visibility * GiSkyLod(direction, 1.0);
+            resolved = true;
+        }
+        else if (GiWorldRadianceLookup(level, local, origin, direction, range, visibleMask, radiance))
+        {
+            hitDistance = range;
+            resolved = true;
+        }
+    }
+    if (!resolved)
+        radiance = GiHybridRay(origin, direction, coneTan, 1.0, false, state, hitDistance);
+    return radiance;
+}
+
+static const float3 Luma = float3(0.2126, 0.7152, 0.0722);
+
+float4 LoadPosition(int2 pixel) { return _GiScreenPosition[clamp(pixel, 0, (int2)_GiScreenSize.xy - 1)]; }
+float3 LoadNormal(int2 pixel) { return _GiScreenNormal[clamp(pixel, 0, (int2)_GiScreenSize.xy - 1)].xyz; }
+
+void WriteHeader(int probe, float4 position, float3 normal, int2 pixel)
+{
+    _GiProbeHeadersWrite[probe * 2] = position;
+    _GiProbeHeadersWrite[probe * 2 + 1] = float4(normal, asfloat((uint)pixel.x | ((uint)pixel.y << 16)));
+}
+
+[numthreads(8, 8, 1)]
+void PlaceUniform(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= GiGrid().xy))
+        return;
+    int probe = id.y * GiGrid().x + id.x;
+    int tile = GiGrid().z;
+    int2 origin = (int2)id.xy * tile;
+    uint state = GiHash((uint)probe * 7919u + (uint)_DynamicGIFrame * 104729u);
+    // Jittered placement; retry a few pixels so a tile partly covered by sky still gets a probe.
+    [loop] for (int attempt = 0; attempt < 4; ++attempt)
+    {
+        int2 pixel = origin + min(tile - 1, (int2)(float2(GiRandom(state), GiRandom(state)) * tile));
+        float4 position = LoadPosition(pixel);
+        if (position.w > 0.0)
+        {
+            WriteHeader(probe, position, normalize(LoadNormal(pixel)), origin);
+            return;
+        }
+    }
+    _GiProbeHeadersWrite[probe * 2] = 0.0;
+    _GiProbeHeadersWrite[probe * 2 + 1] = float4(0.0, 0.0, 1.0, asfloat((uint)origin.x | ((uint)origin.y << 16)));
+}
+
+[numthreads(8, 8, 1)]
+void PlaceAdaptive(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= GiAdaptiveGrid().xy))
+        return;
+    int index = id.y * GiAdaptiveGrid().x + id.x;
+    _GiAdaptiveIndexWrite[index] = -1;
+    if (_GiAdaptiveProbes == 0)
+        return;
+    uint size = max(1u, (uint)GiGrid().z >> 1);
+    int2 origin = (int2)(id.xy * size);
+    int2 pixel = origin + (int)(size >> 1);
+    if (any(pixel >= (int2)_GiScreenSize.xy))
+        return;
+    float4 position = LoadPosition(pixel);
+    if (position.w <= 0.0)
+        return;
+    float3 normal = normalize(LoadNormal(pixel));
+    int4 probes;
+    float4 weights;
+    if (GiUniformProbeWeights(float2(pixel) + 0.5, position.xyz, normal, position.w, probes, weights) >= 0.3)
+        return;
+    uint slot;
+    InterlockedAdd(_GiAdaptiveCounter[0], 1u, slot);
+    if (slot >= (uint)GiAdaptiveGrid().z)
+        return;
+    int probe = GiGrid().w + (int)slot;
+    WriteHeader(probe, position, normal, origin);
+    _GiAdaptiveIndexWrite[index] = probe;
+}
+
+bool ProbeActive(uint probe)
+{
+    if ((int)probe < GiGrid().w)
+        return true;
+    return probe - (uint)GiGrid().w < min(_GiAdaptiveCounter[0], (uint)GiAdaptiveGrid().z);
+}
+
+groupshared float3 gsNormal[GI_PROBE_TEXELS];
+groupshared float gsNormalWeight[GI_PROBE_TEXELS];
+groupshared float gsKey[GI_PROBE_TEXELS];
+groupshared uint gsCell[GI_PROBE_TEXELS];
+groupshared uint gsRank[GI_PROBE_TEXELS];
+groupshared float4 gsRay[GI_PROBE_TEXELS];
+groupshared float gsReduce[GI_PROBE_TEXELS];
+groupshared uint gsBelow;
+groupshared uint gsWorldVisible;
+
+float GroupSum(uint thread, float value)
+{
+    gsReduce[thread] = value;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint stride = GI_PROBE_TEXELS / 2; stride > 0; stride >>= 1)
+    {
+        if (thread < stride)
+            gsReduce[thread] += gsReduce[thread + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float sum = gsReduce[0];
+    GroupMemoryBarrierWithGroupSync();
+    return sum;
+}
+
+// One group per probe, one thread per octahedral cell.
+[numthreads(GI_PROBE_TEXELS, 1, 1)]
+void Trace(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint probe = group.x;
+    bool active = ProbeActive(probe);
+    float4 header = active ? _GiProbeHeadersWrite[probe * 2] : 0.0;
+    float4 header1 = active ? _GiProbeHeadersWrite[probe * 2 + 1] : float4(0.0, 0.0, 1.0, 0.0);
+    active = active && header.w > 0.0;
+    float3 position = header.xyz;
+    float3 normal = active ? normalize(header1.xyz) : float3(0.0, 0.0, 1.0);
+    float eyeDepth = header.w;
+
+    // BRDF pdf: cosine lobes of the tile pixels this probe serves (a single probe normal underestimates the spread).
+    uint packedOrigin = asuint(header1.w);
+    int2 origin = int2(packedOrigin & 0xFFFFu, packedOrigin >> 16);
+    uint size = (int)probe < GiGrid().w ? (uint)GiGrid().z : max(1u, (uint)GiGrid().z >> 1);
+    int2 pixel = origin + (int2)((uint2(thread & 7u, thread >> 3) * size) >> 3) + (int)(size >> 4);
+    float4 pixelPosition = LoadPosition(pixel);
+    float3 pixelNormal = normalize(LoadNormal(pixel) + 1e-6);
+    float served = active && pixelPosition.w > 0.0 &&
+        GiProbeWeight(header, normal, pixelPosition.xyz, pixelNormal, pixelPosition.w) > 0.0 ? 1.0 : 0.0;
+    gsNormal[thread] = pixelNormal * served;
+    gsNormalWeight[thread] = served;
+    GroupMemoryBarrierWithGroupSync();
+
+    float3 direction = GiProbeCellDirection(thread);
+    float brdf = max(0.0, dot(normal, direction));
+    float normalCount = 1.0;
+    [loop] for (uint j = 0; j < GI_PROBE_TEXELS; ++j)
+    {
+        brdf += max(0.0, dot(gsNormal[j], direction));
+        normalCount += gsNormalWeight[j];
+    }
+    brdf /= normalCount;
+
+    // Lighting pdf: last frame's filtered radiance of the probes around this probe's reprojected position.
+    float4 history = 0.0;
+    float historyWeight = 0.0;
+    if (active && _GiProbeHistoryValid != 0)
+    {
+        float4 clip = mul(_DynamicGIPreviousVP, float4(position, 1.0));
+        if (clip.w > 0.0)
+        {
+            float2 uv = clip.xy / clip.w * 0.5 + 0.5;
+            #if UNITY_UV_STARTS_AT_TOP
+                uv.y = 1.0 - uv.y;
+            #endif
+            float2 grid = uv * _GiScreenSize.xy / GiGrid().z - 0.5;
+            float2 base = floor(grid);
+            float2 f = grid - base;
+            [unroll] for (int i = 0; i < 4; ++i)
+            {
+                int2 offset = int2(i & 1, i >> 1);
+                int2 cell = (int2)base + offset;
+                if (any(cell < 0) || any(cell >= GiGrid().xy))
+                    continue;
+                int q = cell.y * GiGrid().x + cell.x;
+                float2 bilinear = lerp(1.0 - f, f, (float2)offset);
+                float w = bilinear.x * bilinear.y * GiProbeWeight(_GiProbeHeadersPrevious[q * 2],
+                    _GiProbeHeadersPrevious[q * 2 + 1].xyz, position, normal, eyeDepth);
+                if (w > 0.0)
+                {
+                    history += _GiProbeRadiancePrevious[q * GI_PROBE_TEXELS + thread] * w;
+                    historyWeight += w;
+                }
+            }
+        }
+    }
+    // Same weights for every thread of the group, so this branch is group-uniform.
+    bool hasHistory = historyWeight > 0.05;
+    history = hasHistory ? history / historyWeight : float4(0.0, 0.0, 0.0, _DynamicGIDistance);
+    float lighting = hasHistory ? dot(history.rgb, Luma) : 1.0;
+    float meanLighting = GroupSum(thread, brdf > 0.0 ? lighting : 0.0) / GI_PROBE_TEXELS;
+    // The floor keeps dim directions traced, so a light that switches on there is still discovered.
+    float pdf = _GiImportanceSampling != 0 ? brdf * (hasHistory ? lighting + 0.1 * meanLighting + 1e-6 : 1.0) : 1.0;
+    float pdfSum = GroupSum(thread, pdf);
+
+    // Bitonic sort of (pdf, cell), ascending.
+    gsKey[thread] = pdf;
+    gsCell[thread] = thread;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint k = 2; k <= GI_PROBE_TEXELS; k <<= 1)
+    {
+        [unroll] for (uint stride = k >> 1; stride > 0; stride >>= 1)
+        {
+            uint partner = thread ^ stride;
+            float a = gsKey[thread], b = gsKey[partner];
+            uint cellB = gsCell[partner];
+            bool takeMin = ((thread & k) == 0) == (thread < partner);
+            bool swap = takeMin ? b < a : b > a;
+            GroupMemoryBarrierWithGroupSync();
+            if (swap)
+            {
+                gsKey[thread] = b;
+                gsCell[thread] = cellB;
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    gsRank[gsCell[thread]] = thread;
+    if (thread == 0)
+        gsBelow = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (_GiImportanceSampling != 0 && gsKey[thread] * GI_PROBE_TEXELS < _GiImportanceThreshold * pdfSum)
+        InterlockedAdd(gsBelow, 1u);
+    GroupMemoryBarrierWithGroupSync();
+
+    // Every three culled cells fund one refined cell (1 ray -> 4 sub-cell rays): the ray count stays fixed.
+    uint refined = min(gsBelow / 3u, GI_PROBE_TEXELS / 4u);
+    uint culled = refined * 3u;
+    uint kept = GI_PROBE_TEXELS - refined - culled;
+    uint state = GiHash(probe * 9781u + thread * 6271u + (uint)_DynamicGIFrame * 26699u);
+    float2 jitter = float2(GiRandom(state), GiRandom(state));
+    float2 octUv;
+    float coneTan;
+    if (thread < kept)
+    {
+        uint cell = gsCell[culled + thread];
+        octUv = (float2(cell % GI_PROBE_OCT, cell / GI_PROBE_OCT) + jitter) / GI_PROBE_OCT;
+        coneTan = GI_FAR_CONE_TAN;
+    }
+    else
+    {
+        uint r = thread - kept;
+        uint cell = gsCell[GI_PROBE_TEXELS - refined + r / 4u];
+        uint sub = r % 4u;
+        octUv = (float2(cell % GI_PROBE_OCT, cell / GI_PROBE_OCT) * 2.0 + float2(sub & 1u, sub >> 1) + jitter) / (2.0 * GI_PROBE_OCT);
+        coneTan = GI_FAR_CONE_TAN;
+    }
+    // Which of the eight surrounding world probes this probe can see (eight short shadow rays per probe).
+    float3 rayOrigin = position + normal * (0.006 + eyeDepth * 0.0015);
+    if (thread == 0)
+        gsWorldVisible = 0;
+    GroupMemoryBarrierWithGroupSync();
+    float3 worldLocal;
+    int worldLevel = active && _GiWorldLevelCount > 0 ? GiWorldLevel(rayOrigin, worldLocal) : -1;
+    if (worldLevel >= 0 && thread < 8)
+    {
+        int3 corner = (int3)_GiWorldLevels[worldLevel].xyz + (int3)floor(worldLocal) + int3(thread & 1, (thread >> 1) & 1, thread >> 2);
+        float3 toProbe = (float3)corner * _GiWorldLevels[worldLevel].w - rayOrigin;
+        float span = max(1e-4, sqrt(dot(toProbe, toProbe)));
+        if (GiTrace(rayOrigin, toProbe / span, span, true).tri < 0)
+            InterlockedOr(gsWorldVisible, 1u << thread);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float4 ray = float4(0.0, 0.0, 0.0, _DynamicGIDistance);
+    if (active)
+    {
+        float3 rayDirection = GiOctDecode(octUv);
+        uint pairedState = state;
+        float hitDistance;
+        float3 radiance = GiScreenProbeRay(rayOrigin, rayDirection, coneTan, gsWorldVisible, state, hitDistance);
+        ray = float4(min(radiance, 64.0), hitDistance);
+        if ((_GiWorldDebug == 2 || _GiWorldDebug == 3) && probe < min(2048u, (uint)GiGrid().w))
+        {
+            // Both traces start on the same surface, use the same direction and share the random seed.
+            float pairedDistance;
+            float3 paired = GiHybridRay(rayOrigin, rayDirection, coneTan, 1.0, false, pairedState, pairedDistance);
+            float3 reciprocal = rcp(lerp(-1.0, 1.0, step(0.0, rayDirection)) * max(abs(rayDirection), 1e-6));
+            uint throughWindow = 0u;
+            [loop] for (int window = 0; window < _GiWindowCount; window++)
+            {
+                float3 a = (_GiWindowMin[window].xyz - rayOrigin) * reciprocal;
+                float3 b = (_GiWindowMax[window].xyz - rayOrigin) * reciprocal;
+                float3 low = min(a, b), high = max(a, b);
+                if (min(high.x, min(high.y, high.z)) >= max(0.0, max(low.x, max(low.y, low.z))))
+                    throughWindow = 1u;
+            }
+            uint bin = (rayDirection.y > 0.333 ? 0u : rayDirection.y < -0.333 ? 2u : 1u) * 2u + throughWindow;
+            uint offset = bin * 4u;
+            float probeLuma = dot(radiance, Luma), pairedLuma = dot(paired, Luma);
+            InterlockedAdd(_GiRayComparison[offset], 1u);
+            InterlockedAdd(_GiRayComparison[offset + 1u], (uint)round(clamp(probeLuma, 0.0, 64.0) * 256.0));
+            InterlockedAdd(_GiRayComparison[offset + 2u], (uint)round(clamp(pairedLuma, 0.0, 64.0) * 256.0));
+            InterlockedAdd(_GiRayComparison[offset + 3u], hitDistance < _DynamicGIDistance && pairedDistance >= _DynamicGIDistance ? 1u : 0u);
+        }
+    }
+    gsRay[thread] = ray;
+    GroupMemoryBarrierWithGroupSync();
+
+    // Composite this thread's cell. Culled cells keep their reprojected history (their pdf said they barely matter).
+    uint rank = gsRank[thread];
+    float4 radiance;
+    if (rank < culled)
+        radiance = history;
+    else
+    {
+        if (rank >= GI_PROBE_TEXELS - refined)
+        {
+            uint first = kept + (rank - (GI_PROBE_TEXELS - refined)) * 4u;
+            radiance = 0.25 * (gsRay[first] + gsRay[first + 1] + gsRay[first + 2] + gsRay[first + 3]);
+        }
+        else
+            radiance = gsRay[rank - culled];
+        // Probe-space temporal accumulation (Lumen filters probes over time before the screen-space resolve, whose
+        // variance clamp sees almost no spatial variance inside a probe's footprint and cannot remove probe noise).
+        // Radiance only: hit distances stay per frame (an averaged distance of a hit and a miss means nothing).
+        if (hasHistory)
+            radiance.rgb = lerp(history.rgb, radiance.rgb, _GiProbeTemporalWeight);
+    }
+    if (active)
+        _GiProbeRadianceWrite[probe * GI_PROBE_TEXELS + thread] = radiance;
+}
+
+groupshared float3 gsSh[GI_PROBE_SH_COUNT][GI_PROBE_TEXELS];
+
+[numthreads(GI_PROBE_TEXELS, 1, 1)]
+void Filter(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint probe = group.x;
+    bool active = ProbeActive(probe);
+    float4 header = active ? _GiProbeHeadersWrite[probe * 2] : 0.0;
+    float3 normal = active ? normalize(_GiProbeHeadersWrite[probe * 2 + 1].xyz) : float3(0.0, 0.0, 1.0);
+    active = active && header.w > 0.0;
+    float3 position = header.xyz;
+    float4 own = active ? _GiProbeRadiance[probe * GI_PROBE_TEXELS + thread] : 0.0;
+    float3 direction = GiProbeCellDirection(thread);
+    float3 sum = own.rgb;
+    float total = 1.0;
+    if (active && _GiProbeFilter != 0 && (int)probe < GiGrid().w)
+    {
+        int2 cellXY = int2(probe % (uint)GiGrid().x, probe / (uint)GiGrid().x);
+        [unroll] for (int i = 0; i < 9; ++i)
+        {
+            int2 cell = cellXY + int2(i % 3 - 1, i / 3 - 1);
+            if (i == 4 || any(cell < 0) || any(cell >= GiGrid().xy))
+                continue;
+            int q = cell.y * GiGrid().x + cell.x;
+            float4 neighborHeader = _GiProbeHeadersWrite[q * 2];
+            if (GiProbeWeight(neighborHeader, _GiProbeHeadersWrite[q * 2 + 1].xyz, position, normal, header.w) <= 0.0)
+                continue;
+            float4 neighbor = _GiProbeRadiance[q * GI_PROBE_TEXELS + thread];
+            // The neighbour's hit must be seen from this probe within 10 degrees of the same direction...
+            float3 toHit = neighborHeader.xyz + direction * neighbor.a - position;
+            if (dot(toHit, direction) < 0.9848 * length(toHit))
+                continue;
+            // ...and must not lie beyond this probe's own hit (it would leak light around an occluder).
+            if (neighbor.a > own.a * 1.5 + 0.05)
+                continue;
+            sum += neighbor.rgb;
+            total += 1.0;
+        }
+    }
+    float3 filtered = sum / total;
+
+    // Project to L2 SH (low-pass, like Lumen's SH integration); per-pixel normals evaluate it later.
+    float basis[GI_PROBE_SH_COUNT];
+    GiShBasis(direction, basis);
+    float omega = _GiOctSolidAngle[thread >> 2][thread & 3];
+    [unroll] for (int c = 0; c < GI_PROBE_SH_COUNT; ++c)
+        gsSh[c][thread] = filtered * (basis[c] * omega);
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint stride = GI_PROBE_TEXELS / 2; stride > 0; stride >>= 1)
+    {
+        if (thread < stride)
+        {
+            [unroll] for (int c2 = 0; c2 < GI_PROBE_SH_COUNT; ++c2)
+                gsSh[c2][thread] += gsSh[c2][thread + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (active && thread < GI_PROBE_SH_COUNT)
+        _GiProbeSHWrite[probe * GI_PROBE_SH_COUNT + thread] = float4(gsSh[thread][0] * GiShCosine[thread], 0.0);
+}
+
+// One thread per screen probe: mark the eight world probes its rays will interpolate.
+[numthreads(64, 1, 1)]
+void WorldMark(uint3 id : SV_DispatchThreadID)
+{
+    uint probe = id.x;
+    if (probe >= (uint)(GiGrid().w + GiAdaptiveGrid().z) || !ProbeActive(probe))
+        return;
+    float4 header = _GiProbeHeadersWrite[probe * 2];
+    if (header.w <= 0.0)
+        return;
+    float3 normal = normalize(_GiProbeHeadersWrite[probe * 2 + 1].xyz);
+    float3 origin = header.xyz + normal * (0.006 + header.w * 0.0015);
+    float3 local;
+    int level = GiWorldLevel(origin, local);
+    if (level < 0)
+        return;
+    int3 base = (int3)_GiWorldLevels[level].xyz + (int3)floor(local);
+    [unroll] for (int i = 0; i < 8; ++i)
+        _GiWorldMark[GiWorldSlot(level, base + int3(i & 1, (i >> 1) & 1, i >> 2))] = (uint)_DynamicGIFrame + 1u;
+}
+
+// One thread per world probe slot: queue marked probes that are new (or scrolled in) or due for a refresh.
+[numthreads(64, 1, 1)]
+void WorldCompact(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = id.x;
+    if (slot >= _GiWorldCapacity || _GiWorldMark[slot] != (uint)_DynamicGIFrame + 1u)
+        return;
+    uint r = (uint)_GiWorldResolution;
+    uint level = slot / (r * r * r);
+    uint rest = slot - level * r * r * r;
+    int3 wrapped = int3(rest % r, (rest / r) % r, rest / (r * r));
+    int3 originCell = (int3)_GiWorldLevels[level].xyz;
+    int3 cell = originCell + GiWorldWrap(wrapped - originCell);
+    int4 meta = _GiWorldMeta[slot];
+    bool valid = meta.w != 0 && all(meta.xyz == cell);
+    if (!valid)
+        _GiWorldMeta[slot] = int4(cell, 0);
+    if (!valid || (slot + (uint)_DynamicGIFrame) % (uint)max(1, _GiWorldInterleave) == 0)
+        _GiWorldAppend.Append(slot);
+}
+
+[numthreads(1, 1, 1)]
+void WorldPrepare(uint3 id : SV_DispatchThreadID)
+{
+    uint count = min(_GiWorldArgs[3], _GiWorldCapacity);
+    _GiWorldArgs[0] = count;
+    _GiWorldArgs[1] = 1;
+    _GiWorldArgs[2] = 1;
+    _GiWorldArgs[3] = count;
+}
+
+// One group per queued world probe, one thread per octahedral cell. Rays start at the probe (skipping the cell
+// diagonal as Lumen does jumps past nearby walls and ceilings here) and run through the global distance field into
+// the voxel surface cache; the hit distance lets lookups reject probes that see an occluder first.
+[numthreads(GI_PROBE_TEXELS, 1, 1)]
+void WorldTrace(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint slot = _GiWorldList[group.x];
+    uint r = (uint)_GiWorldResolution;
+    uint level = slot / (r * r * r);
+    int4 meta = _GiWorldMeta[slot];
+    GroupMemoryBarrierWithGroupSync();
+    float spacing = _GiWorldLevels[level].w;
+    float3 position = (float3)meta.xyz * spacing;
+    uint state = GiHash(slot * 7919u + thread * 6271u + (uint)_DynamicGIFrame * 26699u);
+    float2 octUv = (float2(thread % GI_PROBE_OCT, thread / GI_PROBE_OCT) + float2(GiRandom(state), GiRandom(state))) / GI_PROBE_OCT;
+    float3 direction = GiOctDecode(octUv);
+    float visibility, hitDistance;
+    int volumeLevel = GiFinestLevel(position, 1.0);
+    float start = volumeLevel >= 0 ? 0.5 * _GiVolumeLevels[volumeLevel].w : 0.05;
+    float4 hit = GiVolumeTrace(position, direction, start, _DynamicGIDistance, 1.0 / GI_FAR_CONE_TAN, visibility, hitDistance);
+    float3 radiance = min(64.0, hit.a > 0.5 ? hit.rgb : visibility * GiSky(direction));
+    uint texel = slot * GI_PROBE_TEXELS + thread;
+    if (meta.w != 0)
+        radiance = lerp(GiUnpackHalf4(_GiWorldRadiance[texel]).rgb, radiance, _GiWorldTemporalWeight);
+    // Hit distances are not averaged (a hit and a miss do not average to anything meaningful).
+    _GiWorldRadiance[texel] = GiPackHalf4(float4(radiance, min(hitDistance, 60000.0)));
+    if (thread == 0)
+        _GiWorldMeta[slot] = int4(meta.xyz, 1);
+}

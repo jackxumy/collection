@@ -16,33 +16,48 @@ namespace Water
 
         public void Load()
         {
-            Atmosphere=LoadVolume("Sky/AtmosphereScatteringLut",512,128,33,GraphicsFormat.R16G16B16A16_SFloat,8,TextureWrapMode.Clamp,true);
+            LoadAtmosphere();
             BaseNoise=LoadVolume("Clouds/CloudShapeNoise",128,128,128,GraphicsFormat.R8G8B8A8_UNorm,4,TextureWrapMode.Repeat,false);
             DetailNoise=LoadVolume("Clouds/CloudErosionNoise",32,32,32,GraphicsFormat.R8G8B8A8_UNorm,4,TextureWrapMode.Repeat,false);
             Shader.SetGlobalTexture("_AtmosphereScatteringLut",Atmosphere);
             Shader.SetGlobalTexture("_CloudShapeNoise",BaseNoise);
             Shader.SetGlobalTexture("_CloudErosionNoise",DetailNoise);
         }
+        internal void LoadAtmosphere()
+        {
+            Atmosphere = LoadVolume("Sky/AtmosphereScatteringLut", 512, 128, 33,
+                GraphicsFormat.R16G16B16A16_SFloat, 8, TextureWrapMode.Clamp, true);
+        }
+
+        private static byte[] ReadVolume(string name, int size)
+        {
+            var asset = Resources.Load<TextAsset>(name);
+            if (!asset)
+                throw new InvalidOperationException("Missing sky texture volume: " + name);
+            byte[] bytes = asset.bytes;
+            Resources.UnloadAsset(asset);
+            if (bytes.Length != size)
+                throw new InvalidOperationException("Invalid sky texture volume size: " + name);
+            return bytes;
+        }
+
+        private void KeepLightingPlane(byte[] bytes, int planeSize)
+        {
+            lightingPlane = new byte[planeSize];
+            Buffer.BlockCopy(bytes, bytes.Length - planeSize, lightingPlane, 0, planeSize);
+        }
+
         Texture3D LoadVolume(string name,int width,int height,int depth,GraphicsFormat format,int stride,TextureWrapMode wrap,bool keepLighting)
         {
-            var asset=Resources.Load<TextAsset>(name);
-            if(!asset) throw new InvalidOperationException("Missing sky texture volume: "+name);
-            byte[] bytes=asset.bytes;
-            if(bytes.Length!=width*height*depth*stride) throw new InvalidOperationException("Invalid sky texture volume size: "+name);
-            if(keepLighting)
-            {
-                // Only the final plane contains CPU sun/sky lighting data.
-                // Release the other 16 MiB and all CPU noise pixels after upload.
-                lightingPlane=new byte[width*height*stride];
-                Buffer.BlockCopy(bytes,(depth-1)*lightingPlane.Length,lightingPlane,0,lightingPlane.Length);
-            }
+            byte[] bytes = ReadVolume(name, width * height * depth * stride);
+            if (keepLighting)
+                KeepLightingPlane(bytes, width * height * stride);
             // Filter cloud noise to the ray/pixel footprint; the atmosphere LUT
             // retains its exact original table without mip averaging.
             bool noise=!keepLighting;
             var texture=new Texture3D(width,height,depth,format,noise ? TextureCreationFlags.MipChain : TextureCreationFlags.None)
             { name=name,wrapMode=wrap,filterMode=noise ? FilterMode.Trilinear : FilterMode.Bilinear };
             texture.SetPixelData(bytes,0); texture.Apply(noise,true);
-            Resources.UnloadAsset(asset);
             return texture;
         }
         static float Half(byte[] data,int offset)
@@ -105,3 +120,5 @@ namespace Water
         }
     }
 }
+
+

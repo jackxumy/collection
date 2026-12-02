@@ -1,0 +1,481 @@
+#pragma kernel Clear
+#pragma kernel ClearRadiance
+#pragma kernel Voxelize
+#pragma kernel JumpFloodInit
+#pragma kernel JumpFloodStep
+#pragma kernel BuildDistance
+#pragma kernel BuildSurfaces
+#pragma kernel ReuseSurfaces
+#pragma kernel PrepareInject
+#pragma kernel Inject
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#define DYNAMIC_GI_CACHE_UPDATE
+#include "../GiTrace.hlsl"
+RWTexture3D<uint> _GiNormalWrite;     // packed canonical normal
+#define GI_LOAD_NORMAL(voxel) _GiNormalWrite[voxel]
+#define GI_PREVIOUS_RADIANCE_PLACEMENT
+#include "../GiVolume.hlsl"     // reads _GiSdf and the previous frame's _GiRadianceFront/Back
+
+GiHit GiTraceGather(float3 origin, float3 direction) { return GiTrace(origin, direction, _DynamicGIDistance, false); }
+bool GiCachedIrradiance(float3 position, float3 normal, out float3 irradiance) { irradiance = 0.0; return false; }
+
+RWTexture3D<uint> _GiAlbedoWrite;     // packed albedo rgb + coverage
+RWTexture3D<uint> _GiSeedRead;
+RWTexture3D<uint> _GiSeedWrite;
+RWTexture3D<float> _GiSdfWrite;
+RWTexture3D<float4> _GiFrontWrite;
+RWTexture3D<float4> _GiBackWrite;
+RWTexture3D<float4> _GiClearFront;
+RWTexture3D<float4> _GiClearBack;
+int _GiTriangleCount;                 // triangles summed over instances
+int _GiInstanceCount;
+StructuredBuffer<int> _GiInstanceTriangleOffsets; // prefix sums, InstanceCount + 1 entries
+int _GiJumpStep;
+int _GiInjectPhase;
+int _GiInjectInterleave;
+int _GiHasPrevious;
+int _GiIncremental;
+float4 _GiRetainedMin[GI_VOLUME_MAX_LEVELS];
+float4 _GiRetainedMax[GI_VOLUME_MAX_LEVELS];
+int _GiChangedBoundsCount;
+float4 _GiChangedBoundsMin[32];
+float4 _GiChangedBoundsMax[32];
+
+bool GiDirtyBounds(int level, int3 first, int3 last, int padding)
+{
+    if (_GiIncremental == 0)
+        return true;
+    int3 start = (int3)_GiRetainedMin[level].xyz;
+    int3 end = (int3)_GiRetainedMax[level].xyz;
+    start += int3(start > 0) * padding;
+    end -= int3(end < _GiVolumeResolution) * padding;
+    if (any(first < start) || any(last >= end))
+        return true;
+    if (_GiChangedBoundsCount == 0)
+        return false;
+    float3 firstWorld = GiVoxelCenter(level, first);
+    float3 lastWorld = GiVoxelCenter(level, last);
+    float reach = (padding + 2.0) * _GiVolumeLevels[level].w;
+    [loop] for (int i = 0; i < _GiChangedBoundsCount; i++)
+        if (all(lastWorld >= _GiChangedBoundsMin[i].xyz - reach) &&
+            all(firstWorld <= _GiChangedBoundsMax[i].xyz + reach))
+            return true;
+    return false;
+}
+
+bool GiDirty(int level, int3 local, int padding)
+{
+    return GiDirtyBounds(level, local, local, padding);
+}
+
+// Compact surface cache: one entry per occupied voxel, the true surface point seen from each side of it.
+struct GiVoxelSurface
+{
+    uint voxel;          // x | y << 10 | z << 20 (z spans the stacked levels)
+    uint material0;      // 0xFFFFFFFF: no surface on this side
+    uint material1;
+    uint albedo0;        // packed unorm reflectance
+    float3 position0;
+    uint normal0;        // packed unorm normal
+    float3 position1;
+    uint normal1;
+    uint albedo1;
+    uint3 pad;
+};
+AppendStructuredBuffer<GiVoxelSurface> _GiSurfaceAppend;
+StructuredBuffer<GiVoxelSurface> _GiSurfaceList;
+StructuredBuffer<GiVoxelSurface> _GiReuseSurfaceList;
+StructuredBuffer<uint> _GiReuseCount;
+RWStructuredBuffer<uint> _GiInjectArgs;   // [0..2] dispatch groups, [3] entry count (from CopyCount at [3])
+StructuredBuffer<uint> _GiInjectCount;
+uint _GiSurfaceCapacity;
+static const uint NoSurface = 0xFFFFFFFFu;
+
+static const uint InvalidSeed = 0xFFFFFFFFu;
+
+int3 Dimensions() { return int3(_GiVolumeResolution, _GiVolumeResolution, _GiVolumeResolution * _GiVolumeLevelCount); }
+
+[numthreads(4, 4, 4)]
+void Clear(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= Dimensions()))
+        return;
+    uint resolution = (uint)_GiVolumeResolution;
+    int level = (int)(id.z / resolution);
+    int3 local = int3(id.xy, id.z - (uint)level * resolution);
+    if (!GiDirty(level, local, 0))
+        return;
+    int3 address = GiVolumeAddress(level, local);
+    _GiAlbedoWrite[address] = 0;
+    _GiNormalWrite[address] = 0;
+    _GiClearFront[address] = 0;
+    _GiClearBack[address] = 0;
+}
+
+[numthreads(4, 4, 4)]
+void ClearRadiance(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= Dimensions()))
+        return;
+    uint resolution = (uint)_GiVolumeResolution;
+    int level = (int)(id.z / resolution);
+    int3 local = int3(id.xy, id.z - (uint)level * resolution);
+    if (!GiDirty(level, local, 0))
+        return;
+    int3 address = GiVolumeAddress(level, local);
+    _GiClearFront[address] = 0;
+    _GiClearBack[address] = 0;
+}
+
+// Closest point on a triangle (Ericson, Real-Time Collision Detection 5.1.5).
+float3 ClosestOnTriangle(float3 p, float3 a, float3 b, float3 c, out float2 barycentric)
+{
+    float3 ab = b - a, ac = c - a, ap = p - a;
+    float d1 = dot(ab, ap), d2 = dot(ac, ap);
+    if (d1 <= 0 && d2 <= 0) { barycentric = float2(0, 0); return a; }
+    float3 bp = p - b;
+    float d3 = dot(ab, bp), d4 = dot(ac, bp);
+    if (d3 >= 0 && d4 <= d3) { barycentric = float2(1, 0); return b; }
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) { float v = d1 / (d1 - d3); barycentric = float2(v, 0); return a + v * ab; }
+    float3 cp = p - c;
+    float d5 = dot(ab, cp), d6 = dot(ac, cp);
+    if (d6 >= 0 && d5 <= d6) { barycentric = float2(0, 1); return c; }
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) { float w = d2 / (d2 - d6); barycentric = float2(0, w); return a + w * ac; }
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0)
+    {
+        float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        barycentric = float2(1 - w, w);
+        return b + w * (c - b);
+    }
+    float denominator = 1.0 / (va + vb + vc);
+    float v = vb * denominator, w = vc * denominator;
+    barycentric = float2(v, w);
+    return a + ab * v + ac * w;
+}
+
+// One thread per instance triangle: mark every voxel whose centre lies within half a voxel diagonal of it.
+[numthreads(64, 1, 1)]
+void Voxelize(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _GiTriangleCount)
+        return;
+    // Find the owning instance by binary search over the triangle prefix sums.
+    int left = 0, right = _GiInstanceCount - 1;
+    [loop] while (left < right)
+    {
+        int mid = (left + right + 1) >> 1;
+        if (_GiInstanceTriangleOffsets[mid] <= (int)id.x)
+            left = mid;
+        else
+            right = mid - 1;
+    }
+    GiInstance instance = _DynamicGIInstances[left];
+    if (instance.volumeExcluded != 0)
+        return;
+    GiTriangle tri = _DynamicGITriangles[instance.triangleStart + (int)id.x - _GiInstanceTriangleOffsets[left]];
+    int material = _DynamicGIInstanceMaterials[instance.materialBase + (int)tri.a.w];
+    if (material < 0)
+        return;
+    GiSurface surface = _DynamicGISurfaces[material];
+    float3 a = GiTransformPoint(instance.localToWorld0, instance.localToWorld1, instance.localToWorld2, tri.a.xyz);
+    float3 edge1 = GiTransformVector(instance.localToWorld0, instance.localToWorld1, instance.localToWorld2, tri.edge1.xyz);
+    float3 edge2 = GiTransformVector(instance.localToWorld0, instance.localToWorld1, instance.localToWorld2, tri.edge2.xyz);
+    float3 b = a + edge1, c = a + edge2;
+    float3 normal = GiCanonicalNormal(normalize(cross(edge1, edge2)));
+    uint packedNormal = GiPackUnorm4(float4(normal * 0.5 + 0.5, 1.0));
+    float3 lo = min(a, min(b, c)), hi = max(a, max(b, c));
+    [loop] for (int level = 0; level < _GiVolumeLevelCount; ++level)
+    {
+        float4 l = _GiVolumeLevels[level];
+        int3 first = max(0, (int3)floor((lo - l.xyz) / l.w - 0.5));
+        int3 last = min(_GiVolumeResolution - 1, (int3)floor((hi - l.xyz) / l.w + 0.5));
+        if (any(first > last) || !GiDirtyBounds(level, first, last, 0))
+            continue;
+        float radius = 0.87 * l.w;
+        float radiusSquared = radius * radius;
+        // Cheap plane rejection before the closest-point test.
+        float3 triangleNormal = normalize(cross(edge1, edge2));
+        [loop] for (int z = first.z; z <= last.z; ++z)
+        [loop] for (int y = first.y; y <= last.y; ++y)
+        [loop] for (int x = first.x; x <= last.x; ++x)
+        {
+            if (!GiDirty(level, int3(x, y, z), 0))
+                continue;
+            float3 center = l.xyz + (float3(x, y, z) + 0.5) * l.w;
+            if (abs(dot(center - a, triangleNormal)) > radius)
+                continue;
+            float2 barycentric;
+            float3 closest = ClosestOnTriangle(center, a, b, c, barycentric);
+            float3 delta = closest - center;
+            if (dot(delta, delta) > radiusSquared)
+                continue;
+            float4 texel = GiSample(tri, barycentric, material);
+            if (surface.diffuse.a >= 0.0 && texel.a < surface.diffuse.a)
+                continue;
+            float metallic = GiMetallicSmoothness(tri, barycentric, surface).x;
+            float3 albedo = min(0.95, texel.rgb * surface.diffuse.rgb * (1.0 - metallic));
+            int3 voxel = GiVolumeAddress(level, int3(x, y, z));
+            InterlockedMax(_GiAlbedoWrite[voxel], GiPackUnorm4(float4(albedo, 1.0)));
+            InterlockedMax(_GiNormalWrite[voxel], packedNormal);
+        }
+    }
+}
+
+uint PackSeed(int3 v) { return (uint)v.x | ((uint)v.y << 10) | ((uint)v.z << 20); }
+int3 UnpackSeed(uint s) { return int3(s & 1023, (s >> 10) & 1023, (s >> 20) & 1023); }
+
+[numthreads(4, 4, 4)]
+void JumpFloodInit(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= Dimensions()))
+        return;
+    uint resolution = (uint)_GiVolumeResolution;
+    int level = (int)(id.z / resolution);
+    int3 local = int3(id.xy, id.z - (uint)level * resolution);
+    if (!GiDirty(level, local, ((uint)_GiVolumeResolution >> 2)))
+        return;
+    int3 address = GiVolumeAddress(level, local);
+    _GiSeedWrite[address] = _GiAlbedoWrite[address] != 0 ? PackSeed(local) : InvalidSeed;
+}
+
+// 3D jump flooding (Rong & Tan 2006), confined to each level's slab.
+[numthreads(4, 4, 4)]
+void JumpFloodStep(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= Dimensions()))
+        return;
+    uint resolution = (uint)_GiVolumeResolution;
+    int level = (int)(id.z / resolution);
+    int3 local = int3(id.xy, id.z - (uint)level * resolution);
+    int workingMargin = ((uint)_GiVolumeResolution >> 2);
+    if (!GiDirty(level, local, workingMargin))
+        return;
+    int3 address = GiVolumeAddress(level, local);
+    uint best = _GiSeedRead[address];
+    float bestDistance = best == InvalidSeed ? 1e30 : dot(float3(UnpackSeed(best) - local), float3(UnpackSeed(best) - local));
+    [unroll] for (int z = -1; z <= 1; ++z)
+    [unroll] for (int y = -1; y <= 1; ++y)
+    [unroll] for (int x = -1; x <= 1; ++x)
+    {
+        int3 sampleLocal = local + int3(x, y, z) * _GiJumpStep;
+        if (any(sampleLocal < 0) || any(sampleLocal >= _GiVolumeResolution) ||
+            !GiDirty(level, sampleLocal, workingMargin))
+            continue;
+        uint seed = _GiSeedRead[GiVolumeAddress(level, sampleLocal)];
+        if (seed == InvalidSeed)
+            continue;
+        float3 delta = float3(UnpackSeed(seed) - local);
+        float d = dot(delta, delta);
+        if (d < bestDistance)
+        {
+            bestDistance = d;
+            best = seed;
+        }
+    }
+    _GiSeedWrite[address] = best;
+}
+
+[numthreads(4, 4, 4)]
+void BuildDistance(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= Dimensions()))
+        return;
+    uint resolution = (uint)_GiVolumeResolution;
+    int level = (int)(id.z / resolution);
+    int3 local = int3(id.xy, id.z - (uint)level * resolution);
+    if (!GiDirty(level, local, ((uint)_GiVolumeResolution >> 3)))
+        return;
+    int3 address = GiVolumeAddress(level, local);
+    uint seed = _GiSeedRead[address];
+    float voxel = _GiVolumeLevels[level].w;
+    float distanceVoxels = seed == InvalidSeed ? _GiVolumeResolution : length(float3(UnpackSeed(seed) - local));
+    _GiSdfWrite[address] = max(0.0, distanceVoxels - 0.5) * voxel;
+}
+
+// Cosine-distributed sphere-traced rays through the previous frame's surface radiance: one more bounce per
+// frame (infinite bounce over time). Escaping rays see the sky through the distance-field cone occlusion.
+float3 PreviousIrradiance(float3 position, float3 normal, float voxel, inout uint state)
+{
+    if (_GiHasPrevious == 0)
+        return 0.0;
+    float3 sum = 0.0;
+    [unroll] for (int i = 0; i < 4; ++i)
+    {
+        float3 direction = GiHemisphere(normal, state);
+        float visibility;
+        float4 hit = GiVolumeTrace(position, direction, 1.5 * voxel, _DynamicGIDistance, 4.0, visibility);
+        sum += hit.a > 0.5 ? hit.rgb : visibility * GiSky(direction);
+    }
+    return sum * 0.25;
+}
+
+// Rebuild only: for each occupied voxel find the real surface seen from each side along the voxel normal.
+[numthreads(4, 4, 4)]
+void BuildSurfaces(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= Dimensions()))
+        return;
+    uint resolution = (uint)_GiVolumeResolution;
+    int level = (int)(id.z / resolution);
+    int3 local = int3(id.xy, id.z - (uint)level * resolution);
+    uint3 address = (uint3)GiVolumeAddress(level, local);
+    if (!GiDirty(level, local, 0) || _GiAlbedoWrite[address] == 0)
+        return;
+    float voxel = _GiVolumeLevels[level].w;
+    float3 center = GiVoxelCenter(level, local);
+    float3 normal = normalize(GiUnpackUnorm4(_GiNormalWrite[address]).xyz * 2.0 - 1.0);
+    GiVoxelSurface entry = (GiVoxelSurface)0;
+    entry.voxel = address.x | (address.y << 10) | (address.z << 20);
+    entry.material0 = entry.material1 = NoSurface;
+    [unroll] for (int side = 0; side < 2; ++side)
+    {
+        float3 n = side == 0 ? normal : -normal;
+        float reach = 0.9 * voxel;
+        float3 start = center + n * reach;
+        GiHit hit = GiTrace(start, -n, 2.0 * reach, false, 0.0, true);
+        if (hit.tri < 0)
+            continue;
+        float3 surfaceNormal = GiHitNormal(hit, -n);
+        if (dot(surfaceNormal, n) <= 0.2)
+            continue;
+        GiTriangle tri = _DynamicGITriangles[hit.tri];
+        uint albedo = GiPackUnorm4(float4(GiReflectance(tri, hit.barycentric, hit.material), 1.0));
+        uint packedNormal = GiPackUnorm4(float4(surfaceNormal * 0.5 + 0.5, 1.0));
+        float3 position = start - n * hit.distance;
+        if (side == 0)
+        {
+            entry.material0 = (uint)hit.material; entry.albedo0 = albedo; entry.normal0 = packedNormal; entry.position0 = position;
+        }
+        else
+        {
+            entry.material1 = (uint)hit.material; entry.albedo1 = albedo; entry.normal1 = packedNormal; entry.position1 = position;
+        }
+    }
+    _GiSurfaceAppend.Append(entry);
+}
+
+[numthreads(64, 1, 1)]
+void ReuseSurfaces(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GiReuseCount[3])
+        return;
+    GiVoxelSurface entry = _GiReuseSurfaceList[id.x];
+    int3 address = int3(entry.voxel & 1023, (entry.voxel >> 10) & 1023, entry.voxel >> 20);
+    int level = (int)((uint)address.z / (uint)_GiVolumeResolution);
+    if (!GiDirty(level, GiVolumeLocal(level, address), 0))
+        _GiSurfaceAppend.Append(entry);
+}
+
+[numthreads(1, 1, 1)]
+void PrepareInject(uint3 id : SV_DispatchThreadID)
+{
+    uint count = min(_GiInjectArgs[3], _GiSurfaceCapacity);
+    _GiInjectArgs[0] = (count + 63) / 64;
+    _GiInjectArgs[1] = 1;
+    _GiInjectArgs[2] = 1;
+    _GiInjectArgs[3] = count;
+}
+
+struct GiEmissiveTriangle { float4 vertex, edge1, edge2, radiance; };
+StructuredBuffer<GiEmissiveTriangle> _GiEmitters;
+uint _GiEmitterCount;
+
+float3 GiEmitterIrradiance(float3 origin, float3 normal, inout uint state)
+{
+    float surfaceArea = _GiEmitters[_GiEmitterCount - 1u].radiance.w;
+    float mass = GiRandom(state) * surfaceArea;
+    uint lo = 0u, hi = _GiEmitterCount - 1u;
+    [loop] while (lo < hi)
+    {
+        uint middle = (lo + hi) >> 1;
+        if (mass < _GiEmitters[middle].radiance.w)
+            hi = middle;
+        else
+            lo = middle + 1u;
+    }
+    GiEmissiveTriangle card = _GiEmitters[lo];
+    float u = sqrt(GiRandom(state)), v = GiRandom(state);
+    float3 target = card.vertex.xyz + u * (1.0 - v) * card.edge1.xyz + u * v * card.edge2.xyz;
+    float3 delta = target - origin;
+    float squaredSpan = dot(delta, delta);
+    if (squaredSpan < 0.0001 || squaredSpan > _DynamicGIDistance * _DynamicGIDistance)
+        return 0.0;
+    float span = sqrt(squaredSpan);
+    float3 direction = delta / span;
+    float cosine = max(0.0, dot(normal, direction));
+    float sourceCosine = abs(dot(normalize(cross(card.edge1.xyz, card.edge2.xyz)), direction));
+    if (cosine <= 0.0 || sourceCosine <= 0.0 ||
+        GiTrace(origin, direction, max(0.0, span - 0.008), true).tri >= 0)
+        return 0.0;
+    return card.radiance.rgb * (cosine * sourceCosine * surfaceArea * INV_PI / squaredSpan);
+}
+
+float3 LightSide(uint material, uint albedo, float3 position, uint packedNormal, float voxel, inout uint state)
+{
+    float3 n = normalize(GiUnpackUnorm4(packedNormal).xyz * 2.0 - 1.0);
+    float3 origin = position + n * 0.004;
+    float3 direct = GiDirect(origin, n, state);
+    float3 indirect = PreviousIrradiance(origin + n * (0.5 * voxel), n, voxel, state);
+    float3 emission = _DynamicGISurfaces[material].emission.rgb;
+    if (_GiEmitterCount > 0u)
+    {
+        direct += GiEmitterIrradiance(origin, n, state);
+        if (_DynamicGISurfaces[material].diffuse.a < 0.0)
+            emission = 0.0;
+    }
+    return emission + GiUnpackUnorm4(albedo).rgb * (direct + indirect);
+}
+
+// Per frame: relight the surface cache entries (interleaved), carrying the others over.
+[numthreads(64, 1, 1)]
+void Inject(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GiInjectCount[3])
+        return;
+    GiVoxelSurface entry = _GiSurfaceList[id.x];
+    uint3 voxelId = uint3(entry.voxel & 1023, (entry.voxel >> 10) & 1023, entry.voxel >> 20);
+    int level = (int)(voxelId.z / (uint)_GiVolumeResolution);
+    int3 previousVoxel = (int3)voxelId;
+    bool history = _GiHasPrevious != 0;
+    if (history && _GiRemapPreviousRadiance != 0)
+    {
+        int3 local = GiVolumeLocal(level, (int3)voxelId);
+        float3 previousLocal = GiPreviousLocal(level, GiVoxelCenter(level, local));
+        previousVoxel = (int3)floor(previousLocal);
+        history = all(previousVoxel >= 0) && all(previousVoxel < _GiVolumeResolution);
+        if (history)
+            previousVoxel = GiAddress(level, previousVoxel, (int3)_GiPreviousOrigins[level].xyz);
+    }
+    float4 previousFront = 0.0, previousBack = 0.0;
+    if (history)
+    {
+        previousFront = _GiRadianceFront.Load(int4(previousVoxel, 0));
+        previousBack = _GiRadianceBack.Load(int4(previousVoxel, 0));
+    }
+    bool hasFront = entry.material0 == NoSurface || previousFront.a > 0.5;
+    bool hasBack = entry.material1 == NoSurface || previousBack.a > 0.5;
+    if (history && hasFront && hasBack && _GiInjectInterleave > 1 &&
+        (int)((GiHash(entry.voxel) + (uint)_GiInjectPhase) % (uint)_GiInjectInterleave) != 0)
+    {
+        _GiFrontWrite[voxelId] = previousFront;
+        _GiBackWrite[voxelId] = previousBack;
+        return;
+    }
+    float voxel = _GiVolumeLevels[level].w;
+    uint state = GiHash(entry.voxel * 2654435761u ^ (uint)_DynamicGIFrame * 0x9e3779b9u);
+    // Low blend: far-field rays read this cache, so its noise would otherwise survive the screen filters.
+    float blend = _GiHasPrevious != 0 ? 0.15 : 1.0;
+    float4 front = 0.0, back = 0.0;
+    if (entry.material0 != NoSurface)
+        front = float4(lerp(previousFront.rgb, LightSide(entry.material0, entry.albedo0, entry.position0, entry.normal0, voxel, state),
+            previousFront.a > 0.5 ? blend : 1.0), 1.0);
+    if (entry.material1 != NoSurface)
+        back = float4(lerp(previousBack.rgb, LightSide(entry.material1, entry.albedo1, entry.position1, entry.normal1, voxel, state),
+            previousBack.a > 0.5 ? blend : 1.0), 1.0);
+    _GiFrontWrite[voxelId] = front;
+    _GiBackWrite[voxelId] = back;
+}

@@ -62,6 +62,8 @@ namespace Water
                 return existing;
             }
             var environment = FindFirstObjectByType<SkyEnvironment>();
+            if (environment != null && environment.IsAtmosphereOnly)
+                environment = null;
             var ocean = FindFirstObjectByType<Water>();
             if (environment == null && ocean == null)
                 return null;

@@ -12,6 +12,8 @@ namespace Water
         [SerializeField] private Light sun;
         [SerializeField] private Shader reflectionShader;
         [SerializeField] private Water reflectionOcean;
+        [SerializeField] private bool atmosphereOnly;
+        [SerializeField] private Transform weatherShelter;
 
         [SerializeField, Range(0f, 360f)] private float sunAzimuth = 30f;
         [SerializeField, Range(0f, 5f)] private float sunStrength = 1.65f;
@@ -59,13 +61,33 @@ namespace Water
         private MaterialPropertyBlock faceProperties;
         private double captureTime = double.NegativeInfinity;
         private Vector3 captureOrigin;
+        private Color clearSunColor;
+        private float clearSunStrength;
+        private bool refreshAmbient;
+        private Color sceneSolarRadiance;
+        private Camera sunlightCamera;
+        private float savedLightIntensity;
+        private Color savedLightColor;
+        private Bounds shelterBounds;
+        private bool hasShelter;
+        private static readonly int ShelterMin = Shader.PropertyToID("_WeatherShelterMin");
+        private static readonly int ShelterMax = Shader.PropertyToID("_WeatherShelterMax");
+        internal int SkyCaptureRevision { get; private set; }
+        internal bool IsAtmosphereOnly => atmosphereOnly;
+
+        internal RenderTexture CapturedAtmosphere => atmosphereOnly && isActiveAndEnabled &&
+            skyReflection != null && skyReflection.IsCreated() && !double.IsNegativeInfinity(captureTime)
+            ? skyReflection : null;
 
         private void OnEnable()
         {
             var data = new SkyTextureLoader();
             try
             {
-                data.Load();
+                if (atmosphereOnly && weatherShelter == null)
+                    data.LoadAtmosphere();
+                else
+                    data.Load();
                 atmosphere = data;
             }
             catch
@@ -77,10 +99,35 @@ namespace Water
             Shader.SetGlobalFloat("_PlanetModeEnabled", 0);
             Shader.SetGlobalFloat("_VoxelAltitudeOffset", 0);
             viewCamera = GetComponent<Camera>();
-            if (reflectionOcean == null)
+            if (viewCamera == null && atmosphereOnly)
+                viewCamera = Camera.main;
+            if (weatherShelter != null)
+            {
+                foreach (var renderer in weatherShelter.GetComponentsInChildren<Renderer>())
+                {
+                    if (!hasShelter)
+                        shelterBounds = renderer.bounds;
+                    else
+                        shelterBounds.Encapsulate(renderer.bounds);
+                    hasShelter = true;
+                }
+            }
+            if (!atmosphereOnly && reflectionOcean == null)
                 reflectionOcean = FindFirstObjectByType<Water>();
-            ApplyEnvironment();
-            RenderPipelineManager.beginCameraRendering += BindOceanHorizon;
+            if (atmosphereOnly)
+            {
+                if (viewCamera == null)
+                    viewCamera = Camera.main;
+                if (ApplySceneAtmosphere())
+                    UnityEngine.DynamicGI.UpdateEnvironment();
+                RenderPipelineManager.beginCameraRendering += BindSceneAtmosphere;
+                RenderPipelineManager.endCameraRendering += RestoreSceneSun;
+            }
+            else
+            {
+                ApplyEnvironment();
+                RenderPipelineManager.beginCameraRendering += BindOceanHorizon;
+            }
             if (viewCamera != null && reflectionShader != null && reflectionShader.isSupported &&
                 SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf))
             {
@@ -94,6 +141,15 @@ namespace Water
         {
             if (atmosphere == null)
                 return;
+            if (atmosphereOnly)
+            {
+                if (ApplySceneAtmosphere() || refreshAmbient)
+                {
+                    refreshAmbient = false;
+                    UnityEngine.DynamicGI.UpdateEnvironment();
+                }
+                return;
+            }
             if (environmentDirty || timeOfDay != lastTimeOfDay || SeaLevel != lastSeaLevel)
                 ApplyEnvironment();
             Shader.SetGlobalFloat("_VoxelTime", Time.time);
@@ -181,8 +237,96 @@ namespace Water
 
         private float SeaLevel => reflectionOcean != null ? reflectionOcean.transform.position.y : 0f;
 
+        private bool UsesSceneAtmosphere(Camera camera) =>
+            camera != null && (camera.gameObject.scene == gameObject.scene || camera.cameraType == CameraType.SceneView) &&
+            UnityEngine.SceneManagement.SceneManager.GetActiveScene() == gameObject.scene &&
+            RenderSettings.skybox != null && RenderSettings.skybox.shader.name == "Sky/Procedural";
+
+        private void BindSceneAtmosphere(ScriptableRenderContext context, Camera camera)
+        {
+            if (UsesSceneAtmosphere(camera))
+            {
+                if (viewCamera == null && camera.cameraType == CameraType.Game)
+                    viewCamera = camera;
+                if (ApplySceneAtmosphere())
+                    refreshAmbient = true;
+                Shader.SetGlobalFloat("_ClassroomWindowSkyReady", CapturedAtmosphere != null ? 1f : 0f);
+                if (CapturedAtmosphere != null)
+                    Shader.SetGlobalTexture("_ClassroomWindowSky", CapturedAtmosphere);
+                if (sun != null && sun.isActiveAndEnabled)
+                {
+                    sunlightCamera = camera;
+                    savedLightIntensity = sun.intensity;
+                    savedLightColor = sun.color;
+                    sun.intensity = Mathf.Max(sceneSolarRadiance.r, Mathf.Max(sceneSolarRadiance.g, sceneSolarRadiance.b));
+                    if (sun.intensity > 1e-5f)
+                        sun.color = (sceneSolarRadiance / sun.intensity).gamma;
+                }
+            }
+        }
+
+        private void RestoreSceneSun(ScriptableRenderContext context, Camera camera)
+        {
+            if (sunlightCamera == null || sunlightCamera != camera)
+                return;
+            sunlightCamera = null;
+            if (!sun)
+                return;
+            sun.intensity = savedLightIntensity;
+            sun.color = savedLightColor;
+        }
+
+        private static float SunAboveHorizon(Vector3 direction) =>
+            Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0f, 0.07f, direction.y));
+
+        private bool ApplySceneAtmosphere()
+        {
+            if (!UsesSceneAtmosphere(viewCamera))
+                return false;
+            Vector3 direction = sun != null ? -sun.transform.forward :
+                Quaternion.Euler(timeOfDay * 360f - 90f, sunAzimuth, 0f) * Vector3.back;
+            float strength = sun != null ? sun.intensity : sunStrength;
+            Color color = sun != null ? sun.color.linear * strength : Color.white * strength;
+            bool changed = environmentDirty || direction != sunDirection || strength != clearSunStrength || color != clearSunColor;
+            if (changed)
+            {
+                captureTime = double.NegativeInfinity;
+                environmentDirty = false;
+                sunDirection = direction;
+                clearSunStrength = strength;
+                clearSunColor = color;
+                atmosphere.Lighting(0f, direction, out Color solar, out _, out _);
+                // Calibrate against the scene's authored 26-degree daytime light.
+                var referenceDirection = new Vector3(0f, Mathf.Sin(26f * Mathf.Deg2Rad), Mathf.Cos(26f * Mathf.Deg2Rad));
+                atmosphere.Lighting(0f, referenceDirection, out Color reference, out _, out _);
+                sceneSolarRadiance = new Color(solar.r / Mathf.Max(0.01f, reference.r),
+                    solar.g / Mathf.Max(0.01f, reference.g), solar.b / Mathf.Max(0.01f, reference.b)) *
+                    color * SunAboveHorizon(direction);
+                sceneSolarRadiance.a = 1f;
+                ApplyWeather();
+                BindWeatherLighting(direction, strength);
+            }
+            Shader.SetGlobalTexture("_AtmosphereScatteringLut", atmosphere.Atmosphere);
+            Shader.SetGlobalVector("_VoxelSunDirection", direction);
+            Shader.SetGlobalVector("_VoxelSunColor", sceneSolarRadiance);
+            Shader.SetGlobalFloat("_OceanSunStrength", strength);
+            Shader.SetGlobalFloat("_VoxelDaylight", Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(-0.08f, 0.25f, direction.y)));
+            Shader.SetGlobalFloat("_VoxelTime", Time.time);
+            Shader.SetGlobalFloat("_VoxelCloudsEnabled", hasShelter && cloudsEnabled ? 1f : 0f);
+            Shader.SetGlobalFloat("_PlanetModeEnabled", 0f);
+            Shader.SetGlobalFloat("_VoxelAltitudeOffset", 0f);
+            if (!hasShelter)
+                Shader.SetGlobalVector("_WorldFogLayer", Vector4.zero);
+            Shader.SetGlobalVector(OceanHorizonPlaneId, Vector4.zero);
+            var min = shelterBounds.min;
+            Shader.SetGlobalVector(ShelterMin, new Vector4(min.x, min.y, min.z, hasShelter ? 1f : 0f));
+            Shader.SetGlobalVector(ShelterMax, shelterBounds.max);
+            return changed;
+        }
+
         private void BindOceanHorizon(ScriptableRenderContext context, Camera camera)
         {
+            Shader.SetGlobalVector(ShelterMin, Vector4.zero);
             bool visible = reflectionOcean != null && reflectionOcean.HasVisibleSurface &&
                 !camera.orthographic && (camera.cullingMask & (1 << reflectionOcean.gameObject.layer)) != 0 &&
                 (camera.cameraType == CameraType.SceneView ||
@@ -195,6 +339,12 @@ namespace Water
             if (atmosphere == null)
                 return;
             environmentDirty = false;
+            ApplyWeather();
+            UpdateSkyLight();
+        }
+
+        private void ApplyWeather()
+        {
             Shader.SetGlobalFloat("_VoxelRain", rain);
             Shader.SetGlobalFloat("_VoxelCloudsEnabled", cloudsEnabled ? 1f : 0f);
             Shader.SetGlobalFloat("_VoxelCloudCoverage", cloudCoverage);
@@ -207,8 +357,9 @@ namespace Water
                 cloudAppearance.diffusion, cloudAppearance.skyFill, cloudAppearance.lightSteps));
             Shader.SetGlobalVector("_CloudDensityControls", new Vector4(cloudAppearance.density,
                 cloudAppearance.weatherScale, 0f, 0f));
-            Shader.SetGlobalVector("_VoxelCloudLayer", new Vector4(cloudBase,
-                cloudBase + cloudThickness, cloudScale, cloudSpeed));
+            float floor = hasShelter ? Mathf.Max(cloudBase, shelterBounds.max.y + 0.5f) : cloudBase;
+            Shader.SetGlobalVector("_VoxelCloudLayer", new Vector4(floor,
+                floor + cloudThickness, cloudScale, cloudSpeed));
             lastSeaLevel = SeaLevel;
             float bottom = lastSeaLevel + fogBase;
             // WorldEngine's saturating aerosol strength, with rain increasing the amount of suspended droplets.
@@ -217,7 +368,6 @@ namespace Water
             Shader.SetGlobalVector("_WorldFogLayer", new Vector4(bottom, bottom + fogHeight,
                 0.004f * effective * effective, fogSteps));
             Shader.SetGlobalFloat("_WorldFogBeamStrength", fogBeamStrength / 8f);
-            UpdateSkyLight();
         }
 
         private void UpdateSkyLight()
@@ -228,23 +378,14 @@ namespace Water
             Quaternion rotation = Quaternion.Euler(timeOfDay * 360f - 90f, sunAzimuth, 0f);
             Vector3 direction = sunDirection = rotation * Vector3.back;
             float daylight = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(-0.08f, 0.25f, direction.y));
-            float night = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(-0.18f, 0.04f, direction.y));
             atmosphere.Lighting(transform.position.y, direction, out Color solar, out Color lunar, out _);
             Color direct = daylight > 0.03f ? solar * sunStrength : lunar * 3f;
-            atmosphere.Lighting(cloudBase + cloudThickness * 0.5f, direction,
-                out Color cloudSolar, out Color cloudLunar, out Color cloudSky);
-            atmosphere.Lighting(lastSeaLevel + fogBase + fogHeight * 0.5f, direction,
-                out Color fogSolar, out _, out Color fogSky);
 
             Shader.SetGlobalVector("_VoxelSunDirection", direction);
             Shader.SetGlobalVector("_VoxelSunColor", direct);
             Shader.SetGlobalFloat("_OceanSunStrength", sunStrength);
             Shader.SetGlobalFloat("_VoxelDaylight", daylight);
-            Shader.SetGlobalVector("_VoxelCloudLightColor", cloudSolar * sunStrength);
-            Shader.SetGlobalVector("_VoxelCloudMoonColor", cloudLunar * 3f);
-            Shader.SetGlobalVector("_VoxelCloudSkyColor", cloudSky + new Color(0.035f, 0.05f, 0.08f) * night);
-            Shader.SetGlobalVector("_WorldFogSun", fogSolar * sunStrength);
-            Shader.SetGlobalVector("_WorldFogSky", fogSky + new Color(0.035f, 0.05f, 0.08f) * night);
+            BindWeatherLighting(direction, sunStrength);
 
             if (sun != null && Application.IsPlaying(gameObject))
             {
@@ -254,13 +395,30 @@ namespace Water
             }
         }
 
+        private void BindWeatherLighting(Vector3 direction, float strength)
+        {
+            float night = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(-0.18f, 0.04f, direction.y));
+            var nightFill = new Color(0.035f, 0.05f, 0.08f) * night;
+            float solarStrength = atmosphereOnly ? strength * SunAboveHorizon(direction) : strength;
+            atmosphere.Lighting(cloudBase + cloudThickness * 0.5f, direction, out Color cloudSun, out Color moon, out Color cloudSky);
+            atmosphere.Lighting(lastSeaLevel + fogBase + fogHeight * 0.5f, direction, out Color fogSun, out _, out Color fogSky);
+            Shader.SetGlobalVector("_VoxelCloudLightColor", cloudSun * solarStrength);
+            Shader.SetGlobalVector("_VoxelCloudMoonColor", moon * 3f);
+            Shader.SetGlobalVector("_VoxelCloudSkyColor", cloudSky + nightFill);
+            Shader.SetGlobalVector("_WorldFogSun", fogSun * solarStrength);
+            Shader.SetGlobalVector("_WorldFogSky", fogSky + nightFill);
+        }
+
         private void CaptureSky(ScriptableRenderContext context, Camera camera)
         {
             if (camera != viewCamera && camera.cameraType != CameraType.SceneView)
                 return;
+            if (atmosphereOnly && (!UsesSceneAtmosphere(camera) || CapturedAtmosphere != null))
+                return;
 
             double now = Time.realtimeSinceStartupAsDouble;
-            CaptureFogCloudShadow(context, camera);
+            if (!atmosphereOnly)
+                CaptureFogCloudShadow(context, camera);
             // The incident sky belongs to the water surface. Probing from the
             // eye inside a cloud projects nearby droplets into the ocean's lighting.
             Vector3 origin = viewCamera.transform.position;
@@ -302,14 +460,23 @@ namespace Water
                 commands.DrawProcedural(Matrix4x4.identity, captureMaterial, 0, MeshTopology.Triangles, 3, 1, faceProperties);
             }
             commands.GenerateMips(skyReflection);
-            commands.SetGlobalTexture("_OceanSkyReflection", skyReflection);
-            commands.SetGlobalFloat("_OceanSkyReflectionSize", skyReflection.width);
-            commands.SetGlobalFloat("_OceanSkyReflectionReady", 1f);
+            if (!atmosphereOnly)
+            {
+                commands.SetGlobalTexture("_OceanSkyReflection", skyReflection);
+                commands.SetGlobalFloat("_OceanSkyReflectionSize", skyReflection.width);
+                commands.SetGlobalFloat("_OceanSkyReflectionReady", 1f);
+            }
+            else
+            {
+                commands.SetGlobalTexture("_ClassroomWindowSky", skyReflection);
+                commands.SetGlobalFloat("_ClassroomWindowSkyReady", 1f);
+            }
             commands.SetGlobalFloat("_VoxelReflectionPass", 0f);
             context.ExecuteCommandBuffer(commands);
             CommandBufferPool.Release(commands);
             captureTime = now;
             captureOrigin = origin;
+            SkyCaptureRevision++;
         }
 
         private void CaptureFogCloudShadow(ScriptableRenderContext context, Camera camera)
@@ -330,19 +497,31 @@ namespace Water
 
         private void OnDisable()
         {
+            RenderPipelineManager.beginCameraRendering -= BindSceneAtmosphere;
+            RenderPipelineManager.endCameraRendering -= RestoreSceneSun;
+            RestoreSceneSun(default, sunlightCamera);
             RenderPipelineManager.beginCameraRendering -= BindOceanHorizon;
             RenderPipelineManager.beginCameraRendering -= CaptureSky;
             Shader.SetGlobalVector(OceanHorizonPlaneId, Vector4.zero);
+            Shader.SetGlobalVector(ShelterMin, Vector4.zero);
+            hasShelter = false;
             Shader.SetGlobalFloat("_VoxelCloudsEnabled", 0f);
             Shader.SetGlobalVector("_WorldFogLayer", Vector4.zero);
             fogCloudShadow.Release();
             Shader.SetGlobalFloat("_OceanSkyReflectionReady", 0f);
+            if (atmosphereOnly && Shader.GetGlobalTexture("_ClassroomWindowSky") == skyReflection)
+            {
+                Shader.SetGlobalFloat("_ClassroomWindowSkyReady", 0f);
+                Shader.SetGlobalTexture("_ClassroomWindowSky", null);
+            }
             if (skyReflection != null)
                 skyReflection.Release();
             CoreUtils.Destroy(skyReflection);
             CoreUtils.Destroy(captureMaterial);
             skyReflection = null;
             captureMaterial = null;
+            if (atmosphere != null && Shader.GetGlobalTexture("_AtmosphereScatteringLut") == atmosphere.Atmosphere)
+                Shader.SetGlobalTexture("_AtmosphereScatteringLut", null);
             atmosphere?.Dispose();
             atmosphere = null;
         }

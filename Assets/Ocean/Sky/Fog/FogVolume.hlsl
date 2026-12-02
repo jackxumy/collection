@@ -121,6 +121,9 @@ float4 MarchFog(float3 origin, float3 ray, float enter, float layerExit, float l
     // Use the same approach as the cloud march: fine near steps, then scale
     // the sampling and filtering with distance and the projected pixel size.
     float distance = enter;
+    #if defined(FOG_OUTDOOR_SHELTER)
+    float2 shelter = WeatherShelterInterval(origin, ray);
+    #endif
     float stepSize = FogStep(distance, enter, quality, pixelSpread);
     float2 startSource = FogSource(origin + ray * distance,
         max(stepSize * shadowSweep * 0.5, pixelProjection * distance), solarPhase, cloudShadows);
@@ -136,6 +139,10 @@ float4 MarchFog(float3 origin, float3 ray, float enter, float layerExit, float l
             max(nextStep * shadowSweep * 0.5, pixelProjection * end), solarPhase, cloudShadows);
         float nearDensity = FogDensity(origin.y + ray.y * ((distance + center) * 0.5));
         float farDensity = FogDensity(origin.y + ray.y * ((center + end) * 0.5));
+        #if defined(FOG_OUTDOOR_SHELTER)
+        nearDensity *= OutdoorFogFraction(distance, center, limit, shelter);
+        farDensity *= OutdoorFogFraction(center, end, limit, shelter);
+        #endif
         AccumulateFog(distance, center, limit, cloudDistance, nearDensity, startSource, centerSource, origin, ray, ambient, fog, front);
         AccumulateFog(center, end, limit, cloudDistance, farDensity, centerSource, endSource, origin, ray, ambient, fog, front);
         distance = end;

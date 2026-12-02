@@ -1,0 +1,60 @@
+Shader "Collection/Classroom Window Glass"
+{
+    Properties
+    {
+        _BaseColor("Glass tint and opacity", Color) = (0.95, 0.97, 1, 0.04)
+    }
+    SubShader
+    {
+        Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="Transparent" "Queue"="Transparent" }
+        Pass
+        {
+            Tags { "LightMode"="UniversalForwardOnly" }
+            Blend One OneMinusSrcAlpha
+            ZWrite Off
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma target 3.0
+            #pragma vertex Vert
+            #pragma fragment Frag
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+
+            CBUFFER_START(UnityPerMaterial)
+            half4 _BaseColor;
+            CBUFFER_END
+
+            TEXTURECUBE(_ClassroomWindowSky);
+            SAMPLER(sampler_ClassroomWindowSky);
+            float _ClassroomWindowSkyReady;
+
+            struct Attributes { float4 positionOS : POSITION; float3 normalOS : NORMAL; };
+            struct Varyings { float4 positionCS : SV_POSITION; float3 positionWS : TEXCOORD0; float3 normalWS : TEXCOORD1; };
+            Varyings Vert(Attributes input)
+            {
+                Varyings output;
+                output.positionWS = TransformObjectToWorld(input.positionOS.xyz);
+                output.positionCS = TransformWorldToHClip(output.positionWS);
+                output.normalWS = TransformObjectToWorldNormal(input.normalOS);
+                return output;
+            }
+
+            half4 Frag(Varyings input) : SV_Target
+            {
+                // The zero-opacity export portal has no physical glass.
+                if (_BaseColor.a <= 0.0 || _ClassroomWindowSkyReady < 0.5)
+                    return 0;
+                float3 view = GetWorldSpaceNormalizeViewDir(input.positionWS);
+                float3 normal = normalize(input.normalWS);
+                if (dot(normal, view) < 0.0)
+                    normal = -normal;
+                float edge = 1.0 - saturate(dot(normal, view));
+                float reflected = _BaseColor.a + (0.22 - _BaseColor.a) * edge * edge * edge * edge * edge;
+                float3 sky = SAMPLE_TEXTURECUBE_LOD(_ClassroomWindowSky, sampler_ClassroomWindowSky, reflect(-view, normal), 1).rgb;
+                return half4(sky * _BaseColor.rgb * reflected, reflected);
+            }
+            ENDHLSL
+        }
+    }
+}
+

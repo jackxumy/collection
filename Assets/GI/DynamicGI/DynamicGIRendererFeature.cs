@@ -1,0 +1,690 @@
+using UnityEngine;
+using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+
+namespace Collection.Lighting
+{
+    // Lumen-style ownership of indirect light in a forward renderer: the GI is traced after the depth/normals
+    // prepass and the opaque materials (LtcAreaLit) apply it with their own full-resolution BRDF, replacing
+    // URP's unoccluded SH ambient and reflection probes.
+    public sealed class DynamicGIRendererFeature : ScriptableRendererFeature
+    {
+        // Uniform, not a keyword: see LtcAreaLighting.hlsl.
+        internal static readonly int EnabledId = Shader.PropertyToID("_DynamicGIEnabled");
+        [SerializeField] private Shader shader;
+        private Material material;
+        private GiPass pass;
+        private KeywordPass disable;
+
+        public override void Create()
+        {
+            Dispose(true);
+            if (shader && shader.isSupported && SystemInfo.supports2DArrayTextures && SystemInfo.supportedRenderTargetCount >= 2 &&
+                SystemInfo.IsFormatSupported(GraphicsFormat.R16G16B16A16_SFloat, FormatUsage.Render))
+            {
+                material = CoreUtils.CreateEngineMaterial(shader);
+                pass = new GiPass(material);
+                disable = new KeywordPass();
+            }
+        }
+
+        private static bool GetSettings(in CameraData data, out DynamicGlobalIllumination settings)
+        {
+            settings = null;
+            return data.renderType == CameraRenderType.Base && data.camera.cameraType == CameraType.Game &&
+                !data.camera.stereoEnabled && data.camera.TryGetComponent(out settings) &&
+                settings.isActiveAndEnabled && (settings.intensity > 0f || settings.indirectOnly);
+        }
+
+        public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData renderingData)
+        {
+            if (pass != null && GetSettings(renderingData.cameraData, out var settings))
+            {
+                pass.Settings = settings;
+                renderer.EnqueuePass(pass);
+                renderer.EnqueuePass(disable);
+            }
+            else
+            {
+                Shader.SetGlobalFloat(EnabledId, 0f);
+                ClusterRenderer.ClearGiInputs(renderingData.cameraData.camera);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            pass?.Dispose();
+            pass = null;
+            disable = null;
+            CoreUtils.Destroy(material);
+            material = null;
+            Shader.SetGlobalFloat(EnabledId, 0f);
+        }
+
+        private sealed class KeywordPass : ScriptableRenderPass
+        {
+            internal KeywordPass() => renderPassEvent = RenderPassEvent.AfterRenderingOpaques;
+
+            public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData)
+            {
+                var commands = CommandBufferPool.Get("Dynamic GI disable");
+                commands.SetGlobalFloat(EnabledId, 0f);
+                context.ExecuteCommandBuffer(commands);
+                CommandBufferPool.Release(commands);
+            }
+        }
+
+        private sealed class GiPass : ScriptableRenderPass
+        {
+            private static readonly int Probe = Shader.PropertyToID("_DynamicGIProbe");
+            private static readonly int ProbeSpecular = Shader.PropertyToID("_DynamicGIProbeSpecular");
+            private static readonly int History = Shader.PropertyToID("_DynamicGIHistory");
+            private static readonly int HistorySpecular = Shader.PropertyToID("_DynamicGIHistorySpecular");
+            private static readonly int Resolved = Shader.PropertyToID("_DynamicGIResolved");
+            private static readonly int ResolvedSpecular = Shader.PropertyToID("_DynamicGIResolvedSpecular");
+            private static readonly int DiffuseFull = Shader.PropertyToID("_DynamicGIDiffuseFull");
+            private static readonly int SpecularFull = Shader.PropertyToID("_DynamicGISpecularFull");
+            private readonly Material material;
+            private readonly ProfilingSampler sampler = new ProfilingSampler("Dynamic diffuse GI");
+            private readonly RenderTargetIdentifier[] targets = new RenderTargetIdentifier[2];
+            private readonly RenderTargetIdentifier[] gatherTargets = new RenderTargetIdentifier[3];
+            private static readonly int SampleOffset = Shader.PropertyToID("_DynamicGISampleOffset");
+            private readonly bool supportsJitter = SystemInfo.supportedRenderTargetCount >= 3 &&
+                SystemInfo.IsFormatSupported(GraphicsFormat.R16G16_UNorm, FormatUsage.Render);
+            private RTHandle sampleOffset, objectMotion;
+            private ComputeShader gatherCompute;
+            private bool gatherComputeUnavailable;
+            private int gatherKernel, candidateKernel = -1, resampleKernel = -1, gatherDispatches;
+            private GraphicsBuffer candidates;
+            private readonly GraphicsBuffer[] reservoirs = new GraphicsBuffer[2];
+            private readonly RenderTargetIdentifier[] resolveTargets = new RenderTargetIdentifier[4];
+            private readonly RTHandle[] historyNormal = new RTHandle[2], historyMoments = new RTHandle[2];
+            private readonly RTHandle[] filteredDiffuse = new RTHandle[2], filteredVariance = new RTHandle[2];
+            private readonly bool supportsGeometryHistory = SystemInfo.supportedRenderTargetCount >= 4 &&
+                SystemInfo.IsFormatSupported(GraphicsFormat.R16G16_UNorm, FormatUsage.Render) &&
+                SystemInfo.IsFormatSupported(GraphicsFormat.R16G16_SFloat, FormatUsage.Render) &&
+                SystemInfo.IsFormatSupported(GraphicsFormat.R16_SFloat, FormatUsage.Render);
+            private RTHandle samples, samplesSpecular, fullDiffuse, fullSpecular;
+            private readonly RTHandle[] history = new RTHandle[2], historySpecular = new RTHandle[2];
+            private Camera historyCamera;
+            private Matrix4x4 historyVP, historyView;
+            private Vector3 historyPosition;
+            private int geometryRevision, frame, previousConfiguration;
+            private bool historyValid;
+            private int write;
+            private int motionDraws;
+            internal DynamicGlobalIllumination Settings { private get; set; }
+
+            private GiVolume volume;
+            private bool volumeFailed;
+            private GiScreenProbes probes;
+            private bool probesFailed;
+            private RTHandle geometryPosition, geometryNormal, upsampled, upsampledSpecular;
+            private readonly RTHandle[] fullHistory = new RTHandle[2], fullHistorySpecular = new RTHandle[2];
+            private int fullWrite;
+            private bool fullHistoryValid;
+
+            internal GiPass(Material material)
+            {
+                this.material = material;
+                // Depth, normals and smoothness exist; the opaque pass has not shaded anything yet.
+                renderPassEvent = RenderPassEvent.AfterRenderingPrePasses;
+                ConfigureInput(ScriptableRenderPassInput.Depth | ScriptableRenderPassInput.Normal);
+            }
+
+            private void Bind(CommandBuffer commands, RTHandle a, RTHandle b)
+            {
+                targets[0] = a.nameID;
+                targets[1] = b.nameID;
+                commands.SetRenderTarget(targets, a.nameID);
+            }
+
+            private static float RadicalInverse(int value, int radix)
+            {
+                float result = 0f;
+                float digitWeight = 1f / radix;
+                while (value > 0)
+                {
+                    result += (value % radix) * digitWeight;
+                    value /= radix;
+                    digitWeight /= radix;
+                }
+                return result;
+            }
+
+            public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData)
+            {
+                if (Settings == null)
+                    return;
+                var data = renderingData.cameraData;
+                var camera = data.camera;
+                var commands = CommandBufferPool.Get("Dynamic diffuse GI");
+                try
+                {
+                    commands.SetGlobalFloat(EnabledId, 0f);
+                    if (!Settings.Scene.Bind(commands, camera))
+                    {
+                        historyValid = false;
+                        fullHistoryValid = false;
+                        context.ExecuteCommandBuffer(commands);
+                        return;
+                    }
+
+                    var full = data.cameraTargetDescriptor;
+                    full.useDynamicScale = false;
+                    full.msaaSamples = 1;
+                    full.bindMS = false;
+                    full.depthBufferBits = 0;
+                    full.useMipMap = false;
+                    full.autoGenerateMips = false;
+                    full.graphicsFormat = SystemInfo.IsFormatSupported(GraphicsFormat.B10G11R11_UFloatPack32, FormatUsage.Render)
+                        ? GraphicsFormat.B10G11R11_UFloatPack32 : GraphicsFormat.R16G16B16A16_SFloat;
+                    var descriptor = full;
+                    int spacing = Settings.EffectiveSpacing(descriptor.width, descriptor.height);
+                    descriptor.width = Mathf.Max(1, (descriptor.width + spacing - 1) / spacing);
+                    descriptor.height = Mathf.Max(1, (descriptor.height + spacing - 1) / spacing);
+                    descriptor.graphicsFormat = GraphicsFormat.R16G16B16A16_SFloat;
+                    bool resized = false;
+                    for (int i = 0; i < 2; i++)
+                    {
+                        resized |= RenderingUtils.ReAllocateIfNeeded(ref history[i], descriptor, name: "Dynamic GI History " + i);
+                        resized |= RenderingUtils.ReAllocateIfNeeded(ref historySpecular[i], descriptor, name: "Dynamic GI Specular History " + i);
+                    }
+                    RenderingUtils.ReAllocateIfNeeded(ref upsampled, full, name: "_DynamicGIUpsampled");
+                    RenderingUtils.ReAllocateIfNeeded(ref upsampledSpecular, full, name: "_DynamicGIUpsampledSpecular");
+                    // Full-resolution temporal history: rgb + eye depth / history length.
+                    var fullHistoryDescriptor = full;
+                    fullHistoryDescriptor.graphicsFormat = GraphicsFormat.R16G16B16A16_SFloat;
+                    bool fullResized = false;
+                    for (int i = 0; i < 2; i++)
+                    {
+                        fullResized |= RenderingUtils.ReAllocateIfNeeded(ref fullHistory[i], fullHistoryDescriptor, name: "_DynamicGIDiffuseFull" + i);
+                        fullResized |= RenderingUtils.ReAllocateIfNeeded(ref fullHistorySpecular[i], fullHistoryDescriptor, name: "_DynamicGISpecularFull" + i);
+                    }
+                    int fullCurrent = fullWrite, fullPrevious = 1 - fullWrite;
+                    bool reference = Settings.referenceMode;
+                    int skip = reference ? 0 : Shader.GetGlobalInt("_DynamicGIDebugSkip");
+                    bool skipFullTemporal = (skip & 32) != 0;
+                    fullDiffuse = skipFullTemporal ? upsampled : fullHistory[fullCurrent];
+                    fullSpecular = skipFullTemporal ? upsampledSpecular : fullHistorySpecular[fullCurrent];
+                    ClusterRenderer.SetGiInputs(camera, fullDiffuse.rt, fullSpecular.rt, Mathf.Max(0f, Settings.intensity), Settings.indirectOnly);
+                    int current = write, previous = 1 - write;
+                    bool jitter = supportsJitter && !reference;
+                    bool geometryHistory = supportsGeometryHistory && !reference;
+                    if (geometryHistory)
+                    {
+                        var geometryDescriptor = descriptor;
+                        for (int i = 0; i < 2; i++)
+                        {
+                            geometryDescriptor.graphicsFormat = GraphicsFormat.R16G16_UNorm;
+                            resized |= RenderingUtils.ReAllocateIfNeeded(ref historyNormal[i], geometryDescriptor, name: "GI history normal " + i);
+                            geometryDescriptor.graphicsFormat = GraphicsFormat.R16G16_SFloat;
+                            resized |= RenderingUtils.ReAllocateIfNeeded(ref historyMoments[i], geometryDescriptor, name: "GI history moments " + i);
+                            geometryDescriptor.graphicsFormat = descriptor.graphicsFormat;
+                            RenderingUtils.ReAllocateIfNeeded(ref filteredDiffuse[i], geometryDescriptor, name: "GI atrous diffuse " + i);
+                            geometryDescriptor.graphicsFormat = GraphicsFormat.R16_SFloat;
+                            RenderingUtils.ReAllocateIfNeeded(ref filteredVariance[i], geometryDescriptor, name: "GI atrous variance " + i);
+                        }
+                    }
+                    int bounces = reference ? 8 : Mathf.Clamp(Settings.bounces, 1, 4);
+                    float traceDistance = Mathf.Max(1f, Settings.traceDistance);
+                    float reflections = Mathf.Clamp01(Settings.roughReflections);
+                    if (Settings.distanceFieldTracing && volume == null && !volumeFailed)
+                        volume = CreateVolume();
+                    bool distanceField = Settings.distanceFieldTracing && volume != null;
+                    bool screenProbes = Settings.screenProbes && distanceField && !reference;
+                    if (screenProbes && probes == null && !probesFailed)
+                        probes = CreateProbes();
+                    screenProbes &= probes != null;
+                    bool computeGather = jitter && distanceField && !screenProbes && !camera.orthographic &&
+                        Shader.GetGlobalInt("_GiForceFragmentGather") == 0 && CanGatherInCompute();
+                    bool reservoir = computeGather && Settings.reservoirSampling && candidateKernel >= 0 && resampleKernel >= 0;
+                    int reuse = Shader.GetGlobalInt("_GiDisableReservoirReuse") == 0 ? 1 : 0;
+                    if (reservoir)
+                        ResizeReservoirs(descriptor.width * descriptor.height);
+                    else
+                        ReleaseReservoirs();
+                    bool filterReflections = jitter && distanceField && (Settings.filterReflectionHitDistance || Shader.GetGlobalInt("_GiDebugReflectionFilter") != 0) &&
+                        SystemInfo.IsFormatSupported(GraphicsFormat.R16G16B16A16_SFloat, FormatUsage.Render);
+                    bool directionBuckets = Shader.GetGlobalInt("_GiEnableDirectionBuckets") != 0;
+                    var gatherDescriptor = descriptor;
+                    gatherDescriptor.enableRandomWrite = computeGather;
+                    resized |= RenderingUtils.ReAllocateIfNeeded(ref samples, gatherDescriptor, name: "_DynamicGIProbe");
+                    resized |= RenderingUtils.ReAllocateIfNeeded(ref samplesSpecular, gatherDescriptor, name: "_DynamicGIProbeSpecular");
+                    if (jitter)
+                    {
+                        gatherDescriptor.graphicsFormat = (computeGather || filterReflections) ? GraphicsFormat.R16G16B16A16_SFloat : GraphicsFormat.R16G16_UNorm;
+                        resized |= RenderingUtils.ReAllocateIfNeeded(ref sampleOffset, gatherDescriptor, name: "_DynamicGISampleOffset");
+                    }
+                    bool emitterCards = !reference && Shader.GetGlobalInt("_GiDisableEmitterCards") == 0;
+                    int cacheDebug = reference ? 0 : Shader.GetGlobalInt("_DynamicGIDebugCache");
+                    int worldDebug = screenProbes ? Shader.GetGlobalInt("_GiWorldDebug") : 0;
+                    int clampMode = reference ? 0 : Shader.GetGlobalInt("_GiDebugHistoryClamp");
+                    if (!reference && clampMode == 0 && Settings.toneMappedHistory)
+                        clampMode = 2;
+                    bool ignoreObjectMotion = Shader.GetGlobalInt("_GiIgnoreObjectMotion") != 0;
+                    int configuration = ((bounces, traceDistance, Settings.screenTraces, distanceField, reference, reflections),
+                        (jitter, computeGather, computeGather && directionBuckets, geometryHistory, ignoreObjectMotion, spacing,
+                            skip, Settings.EffectiveRayCount, Settings.quality, Settings.useQualityPreset, Settings.protectProbeResolution,
+                            cacheDebug, worldDebug, clampMode, reservoir, reservoir ? reuse : 0, filterReflections),
+                        (Settings.EffectiveVolumeResolution, Settings.volumeLevels, Settings.volumeExtent, Settings.nearTraceDistance, emitterCards),
+                        (screenProbes, Settings.screenProbeSpacing, Settings.importanceSampling, Settings.probeSpatialFilter, Settings.adaptiveProbes),
+                        (Settings.worldProbes, Settings.worldProbeSpacing, Settings.worldProbeResolution, Settings.worldProbeLevels)).GetHashCode();
+                    // Lighting edits keep the history: the variance clamp re-converges without a noise burst.
+                    bool useHistory = !resized && historyValid && historyCamera == camera && previousConfiguration == configuration &&
+                        geometryRevision == Settings.Scene.Revision;
+                    Matrix4x4 view = data.GetViewMatrix();
+                    Matrix4x4 viewProjection = data.GetGPUProjectionMatrix() * view;
+
+                    using (new ProfilingScope(commands, sampler))
+                    {
+                        if (distanceField)
+                            volume.Update(commands, Settings.Scene, camera, Settings.EffectiveVolumeResolution, Settings.volumeLevels,
+                                Settings.volumeExtent, frame, traceDistance, (skip & 1) != 0, emitterCards);
+                        commands.SetGlobalFloat("_DynamicGIVolumeEnabled", distanceField ? 1f : 0f);
+                        CoreUtils.SetKeyword(material, "DYNAMIC_GI_REFERENCE", reference);
+                        CoreUtils.SetKeyword(material, "DYNAMIC_GI_GEOMETRY_HISTORY", geometryHistory);
+                        bool staticView = viewProjection == historyVP;
+                        bool movingObjects = Settings.Scene.MovedMeshes.Count != 0;
+                        bool geometryFilter = geometryHistory && (!staticView || movingObjects);
+                        commands.SetGlobalFloat("_GiGeometryHistory", geometryFilter ? 1f : 0f);
+                        commands.SetGlobalInt("_GiSkipStage", skip);
+                        commands.SetGlobalInt("_GiHistoryClampMode", clampMode);
+                        commands.SetGlobalFloat("_GiReflectionFilter", filterReflections ? 1f : 0f);
+                        commands.SetGlobalFloat("_DynamicGINearDistance", Mathf.Max(0.1f, Settings.nearTraceDistance));
+                        int sequence = frame % 16 + 1;
+                        var jitterOffset = new Vector4(Mathf.Floor(RadicalInverse(sequence, 2) * spacing),
+                            Mathf.Floor(RadicalInverse(sequence, 3) * spacing), spacing, jitter ? 1f : 0f);
+                        commands.SetGlobalVector("_DynamicGIJitter", jitterOffset);
+                        commands.SetGlobalInt("_DynamicGIFrame", frame++);
+                        commands.SetGlobalInt("_DynamicGIBounces", bounces);
+                        commands.SetGlobalInt("_DynamicGIRays", Settings.EffectiveRayCount);
+                        commands.SetGlobalFloat("_DynamicGIDistance", traceDistance);
+                        commands.SetGlobalInt("_DynamicGIScreenTraces", Settings.screenTraces ? 1 : 0);
+                        commands.SetGlobalFloat("_DynamicGIIntensity", Mathf.Max(0f, Settings.intensity));
+                        commands.SetGlobalFloat("_DynamicGIRoughReflections", reflections);
+                        commands.SetGlobalFloat("_DynamicGIOnly", Settings.indirectOnly ? 1f : 0f);
+                        commands.SetGlobalVector("_DynamicGIProbeSize", new Vector4(descriptor.width, descriptor.height,
+                            1f / descriptor.width, 1f / descriptor.height));
+                        commands.SetGlobalMatrix("_DynamicGIPreviousVP", historyVP);
+                        commands.SetGlobalMatrix("_DynamicGIPreviousView", historyView);
+                        commands.SetGlobalVector("_DynamicGIPreviousCamera", historyPosition);
+                        commands.SetGlobalFloat("_DynamicGIUseHistory", useHistory ? 1f : 0f);
+                        commands.SetGlobalFloat("_DynamicGIStaticView", staticView ? 1f : 0f);
+                        commands.SetGlobalTexture(History, history[previous].nameID);
+                        commands.SetGlobalTexture(HistorySpecular, historySpecular[previous].nameID);
+                        commands.SetGlobalVector("_GiScreenSize", new Vector4(full.width, full.height, 1f / full.width, 1f / full.height));
+                        DrawObjectMotion(commands, full, useHistory && movingObjects && !reference && !ignoreObjectMotion);
+                        commands.SetGlobalInt("_DynamicGIScreenProbes", screenProbes ? 1 : 0);
+                        if (screenProbes || computeGather)
+                        {
+                            // URP owns the prepass textures. Copy their decoded geometry into explicitly bound resources.
+                            var geometry = full;
+                            geometry.graphicsFormat = GraphicsFormat.R32G32B32A32_SFloat;
+                            RenderingUtils.ReAllocateIfNeeded(ref geometryPosition, geometry, name: "_GiScreenPosition");
+                            geometry.graphicsFormat = GraphicsFormat.R16G16B16A16_SFloat;
+                            RenderingUtils.ReAllocateIfNeeded(ref geometryNormal, geometry, name: "_GiScreenNormal");
+                            Bind(commands, geometryPosition, geometryNormal);
+                            CoreUtils.DrawFullScreen(commands, material, shaderPassId: 3);
+                        }
+                        if (screenProbes)
+                        {
+                            probes.Execute(commands, new GiScreenProbes.Inputs
+                            {
+                                scene = Settings.Scene,
+                                volume = volume,
+                                position = geometryPosition.nameID,
+                                normal = geometryNormal.nameID,
+                                history = history[previous].nameID,
+                                width = full.width,
+                                height = full.height,
+                                tile = Settings.screenProbeSpacing,
+                                frame = frame,
+                                debugCache = cacheDebug,
+                                worldDebug = worldDebug,
+                                traceDistance = traceDistance,
+                                nearDistance = Mathf.Max(0.1f, Settings.nearTraceDistance),
+                                importanceThreshold = 0.1f,
+                                temporalWeight = viewProjection == historyVP ? 0.1f : 0.25f,
+                                useHistory = useHistory,
+                                importanceSampling = Settings.importanceSampling,
+                                spatialFilter = Settings.probeSpatialFilter,
+                                adaptive = Settings.adaptiveProbes,
+                                worldProbes = Settings.worldProbes,
+                                worldSpacing = Settings.worldProbeSpacing,
+                                worldResolution = Settings.worldProbeResolution,
+                                worldLevels = Settings.worldProbeLevels,
+                                cameraPosition = camera.transform.position,
+                                previousVP = historyVP,
+                                previousView = historyView,
+                                previousCamera = historyPosition
+                            });
+                        }
+
+                        if (computeGather)
+                        {
+                            DispatchGather(commands, camera, view, viewProjection, descriptor, full, jitterOffset, traceDistance,
+                                reflections, bounces, useHistory, previous, directionBuckets, skip, reservoir, reuse);
+                            commands.SetGlobalTexture(SampleOffset, sampleOffset.nameID);
+                        }
+                        else if (jitter)
+                        {
+                            gatherTargets[0] = samples.nameID;
+                            gatherTargets[1] = samplesSpecular.nameID;
+                            gatherTargets[2] = sampleOffset.nameID;
+                            commands.SetRenderTarget(gatherTargets, samples.nameID);
+                            CoreUtils.DrawFullScreen(commands, material, shaderPassId: 5);
+                            commands.SetGlobalTexture(SampleOffset, sampleOffset.nameID);
+                        }
+                        else
+                        {
+                            Bind(commands, samples, samplesSpecular);
+                            CoreUtils.DrawFullScreen(commands, material, shaderPassId: 0);
+                        }
+                        commands.SetGlobalTexture(Probe, samples.nameID);
+                        commands.SetGlobalTexture(ProbeSpecular, samplesSpecular.nameID);
+                        if (geometryHistory)
+                        {
+                            commands.SetGlobalTexture("_GiPreviousNormal", historyNormal[previous].nameID);
+                            commands.SetGlobalTexture("_GiPreviousMoments", historyMoments[previous].nameID);
+                            resolveTargets[0] = history[current].nameID;
+                            resolveTargets[1] = historySpecular[current].nameID;
+                            resolveTargets[2] = historyNormal[current].nameID;
+                            resolveTargets[3] = historyMoments[current].nameID;
+                            commands.SetRenderTarget(resolveTargets, history[current].nameID);
+                        }
+                        else
+                            Bind(commands, history[current], historySpecular[current]);
+                        CoreUtils.DrawFullScreen(commands, material, shaderPassId: 1);
+                        commands.SetGlobalTexture(ResolvedSpecular, historySpecular[current].nameID);
+                        bool filterDiffuse = geometryFilter && (skip & 16) == 0;
+                        commands.SetGlobalFloat("_GiHasFilteredVariance", filterDiffuse ? 1f : 0f);
+                        if (geometryFilter && !filterDiffuse)
+                        {
+                            commands.SetGlobalTexture("_GiCurrentNormal", historyNormal[current].nameID);
+                            commands.SetGlobalTexture("_GiCurrentMoments", historyMoments[current].nameID);
+                        }
+                        var resolvedDiffuse = filterDiffuse ? FilterDiffuse(commands, current) : history[current];
+                        commands.SetGlobalTexture(Resolved, resolvedDiffuse.nameID);
+                        Bind(commands, upsampled, upsampledSpecular);
+                        CoreUtils.DrawFullScreen(commands, material, shaderPassId: 2);
+                        commands.SetGlobalTexture("_DynamicGIUpsampled", upsampled.nameID);
+                        commands.SetGlobalTexture("_DynamicGIUpsampledSpecular", upsampledSpecular.nameID);
+                        commands.SetGlobalTexture("_DynamicGIFullHistory", fullHistory[fullPrevious].nameID);
+                        commands.SetGlobalTexture("_DynamicGIFullHistorySpecular", fullHistorySpecular[fullPrevious].nameID);
+                        commands.SetGlobalFloat("_DynamicGIFullHistoryValid", useHistory && fullHistoryValid && !fullResized ? 1f : 0f);
+                        if (!skipFullTemporal)
+                        {
+                            Bind(commands, fullDiffuse, fullSpecular);
+                            CoreUtils.DrawFullScreen(commands, material, shaderPassId: 4);
+                        }
+                        commands.SetGlobalTexture(DiffuseFull, fullDiffuse.nameID);
+                        commands.SetGlobalTexture(SpecularFull, fullSpecular.nameID);
+                        commands.SetGlobalFloat(EnabledId, 1f);
+                    }
+                    // Depth of this frame is final here: GPU-driven geometry builds its occlusion pyramid from it.
+                    ClusterRenderer.NotifyDepthReady(commands, camera, data.cameraTargetDescriptor.width,
+                        data.cameraTargetDescriptor.height, viewProjection);
+
+                    // Restore the camera targets for the opaque pass.
+                    CoreUtils.SetRenderTarget(commands, renderingData.cameraData.renderer.cameraColorTargetHandle,
+                        renderingData.cameraData.renderer.cameraDepthTargetHandle);
+                    context.ExecuteCommandBuffer(commands);
+                    write = previous;
+                    fullWrite = fullPrevious;
+                    fullHistoryValid = !skipFullTemporal;
+                    historyCamera = camera;
+                    historyView = view;
+                    historyVP = viewProjection;
+                    historyPosition = camera.transform.position;
+                    previousConfiguration = configuration;
+                    geometryRevision = Settings.Scene.Revision;
+                    historyValid = true;
+                }
+                finally
+                {
+                    CommandBufferPool.Release(commands);
+                }
+            }
+
+            private bool CanGatherInCompute()
+            {
+                if (gatherCompute)
+                    return true;
+                if (gatherComputeUnavailable)
+                    return false;
+                gatherComputeUnavailable = true;
+                if (!SystemInfo.supportsComputeShaders ||
+                    !SystemInfo.IsFormatSupported(GraphicsFormat.R16G16B16A16_SFloat, FormatUsage.LoadStore))
+                    return false;
+                gatherCompute = Resources.Load<ComputeShader>("GiGather");
+                if (!gatherCompute || !gatherCompute.HasKernel("Gather"))
+                {
+                    gatherCompute = null;
+                    return false;
+                }
+                gatherKernel = gatherCompute.FindKernel("Gather");
+                if (gatherCompute.IsSupported(gatherKernel))
+                {
+                    candidateKernel = FindSupportedKernel(gatherCompute, "GatherCandidates");
+                    resampleKernel = FindSupportedKernel(gatherCompute, "Resample");
+                    return true;
+                }
+                gatherCompute = null;
+                return false;
+            }
+
+            private static int FindSupportedKernel(ComputeShader compute, string kernel)
+            {
+                if (!compute.HasKernel(kernel))
+                    return -1;
+                int index = compute.FindKernel(kernel);
+                return compute.IsSupported(index) ? index : -1;
+            }
+
+            private void ResizeReservoirs(int count)
+            {
+                if (candidates != null && candidates.count == count)
+                    return;
+                ReleaseReservoirs();
+                const int stride = 6 * 4 * sizeof(float);
+                candidates = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, stride);
+                for (int i = 0; i < reservoirs.Length; i++)
+                    reservoirs[i] = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, stride);
+            }
+
+            private void ReleaseReservoirs()
+            {
+                candidates?.Dispose();
+                candidates = null;
+                for (int i = 0; i < reservoirs.Length; i++)
+                {
+                    reservoirs[i]?.Dispose();
+                    reservoirs[i] = null;
+                }
+            }
+
+            private void DispatchGather(CommandBuffer commands, Camera camera, Matrix4x4 view, Matrix4x4 viewProjection,
+                RenderTextureDescriptor probe, RenderTextureDescriptor full, Vector4 jitter, float traceDistance, float reflections,
+                int bounces, bool useHistory, int previous, bool directionBuckets, int skip, bool reservoir, int reuse)
+            {
+                var scene = Settings.Scene;
+                var compute = gatherCompute;
+                int kernel = reservoir ? candidateKernel : gatherKernel;
+                GiVolume.BindScene(commands, compute, scene, kernel);
+                volume.BindRead(commands, compute, kernel);
+                commands.SetComputeVectorArrayParam(compute, "_GiVolumeLevels", volume.Levels);
+                commands.SetComputeVectorArrayParam(compute, "_GiVolumeOrigins", volume.Origins);
+                commands.SetComputeIntParam(compute, "_GiVolumeLevelCount", volume.LevelCount);
+                commands.SetComputeIntParam(compute, "_GiVolumeResolution", volume.Resolution);
+                commands.SetComputeIntParam(compute, "_DynamicGILightCount", scene.ActiveLights);
+                commands.SetComputeIntParam(compute, "_DynamicGISurfaceCount", scene.Surfaces.count);
+                commands.SetComputeVectorParam(compute, "_DynamicGISky", scene.FlatSky);
+                commands.SetComputeVectorParam(compute, "_DynamicGISkyDecode", scene.SkyDecode);
+                commands.SetComputeFloatParam(compute, "_DynamicGISkyCubeWeight", scene.SkyWeight);
+                commands.SetComputeFloatParam(compute, "_DynamicGIDistance", traceDistance);
+                commands.SetComputeFloatParam(compute, "_DynamicGINearDistance", Mathf.Max(0.1f, Settings.nearTraceDistance));
+                commands.SetComputeFloatParam(compute, "_DynamicGIVolumeEnabled", 1f);
+                commands.SetComputeIntParam(compute, "_DynamicGIFrame", frame - 1);
+                commands.SetComputeIntParam(compute, "_DynamicGIBounces", bounces);
+                commands.SetComputeIntParam(compute, "_DynamicGIRays", Settings.EffectiveRayCount);
+                commands.SetComputeFloatParam(compute, "_DynamicGIRoughReflections", reflections);
+                commands.SetComputeIntParam(compute, "_DynamicGIScreenTraces", Settings.screenTraces ? 1 : 0);
+                commands.SetComputeIntParam(compute, "_DynamicGIDebugCache", Shader.GetGlobalInt("_DynamicGIDebugCache"));
+                commands.SetComputeFloatParam(compute, "_DynamicGIUseHistory", useHistory ? 1f : 0f);
+                commands.SetComputeMatrixParam(compute, "_DynamicGIPreviousView", historyView);
+                commands.SetComputeMatrixParam(compute, "_DynamicGIPreviousVP", historyVP);
+                commands.SetComputeVectorParam(compute, "_DynamicGIPreviousCamera", historyPosition);
+                commands.SetComputeTextureParam(compute, kernel, "_DynamicGIHistory", history[previous].nameID);
+                commands.SetComputeMatrixParam(compute, "_GiGatherView", view);
+                commands.SetComputeMatrixParam(compute, "_GiGatherViewProjection", viewProjection);
+                commands.SetComputeVectorParam(compute, "_GiGatherCamera", camera.transform.position);
+                commands.SetComputeVectorParam(compute, "_GiScreenSize", new Vector4(full.width, full.height, 1f / full.width, 1f / full.height));
+                commands.SetComputeVectorParam(compute, "_DynamicGIProbeSize", new Vector4(probe.width, probe.height, 1f / probe.width, 1f / probe.height));
+                commands.SetComputeVectorParam(compute, "_DynamicGIJitter", jitter);
+                commands.SetComputeIntParam(compute, "_GiGatherBuckets", directionBuckets ? 1 : 0);
+                commands.SetComputeIntParam(compute, "_GiSkipStage", skip);
+                commands.SetComputeTextureParam(compute, kernel, "_GiGatherPosition", geometryPosition.nameID);
+                commands.SetComputeTextureParam(compute, kernel, "_GiGatherNormals", geometryNormal.nameID);
+                commands.SetComputeTextureParam(compute, kernel, "_GiGatherDiffuse", samples.nameID);
+                commands.SetComputeTextureParam(compute, kernel, "_GiGatherSpecular", samplesSpecular.nameID);
+                commands.SetComputeTextureParam(compute, kernel, "_GiGatherSampleOffset", sampleOffset.nameID);
+                int x = (probe.width + 7) / 8, y = (probe.height + 7) / 8;
+                if (reservoir)
+                    commands.SetComputeBufferParam(compute, kernel, "_GiCandidatesWrite", candidates);
+                commands.DispatchCompute(compute, kernel, x, y, 1);
+                if (reservoir)
+                {
+                    commands.SetComputeIntParam(compute, "_GiReservoirReuse", reuse);
+                    float projection = 4f / (probe.height * Mathf.Max(0.001f, Mathf.Abs(camera.projectionMatrix.m11)));
+                    commands.SetComputeVectorParam(compute, "_GiReservoirProjection", new Vector4(projection, 0f, 0f, 0f));
+                    commands.SetComputeBufferParam(compute, resampleKernel, "_GiCandidates", candidates);
+                    commands.SetComputeBufferParam(compute, resampleKernel, "_GiPreviousReservoir", reservoirs[previous]);
+                    commands.SetComputeBufferParam(compute, resampleKernel, "_GiReservoirWrite", reservoirs[1 - previous]);
+                    commands.SetComputeBufferParam(compute, resampleKernel, "_DynamicGITriangles", scene.Triangles);
+                    commands.SetComputeBufferParam(compute, resampleKernel, "_DynamicGINodes", scene.Nodes);
+                    commands.SetComputeBufferParam(compute, resampleKernel, "_DynamicGIInstances", scene.Instances);
+                    commands.SetComputeBufferParam(compute, resampleKernel, "_DynamicGITlas", scene.Tlas);
+                    commands.SetComputeBufferParam(compute, resampleKernel, "_DynamicGIInstanceMaterials", scene.InstanceMaterials);
+                    commands.SetComputeBufferParam(compute, resampleKernel, "_DynamicGISurfaces", scene.Surfaces);
+                    commands.SetComputeTextureParam(compute, resampleKernel, "_DynamicGIAlbedo", scene.Albedo);
+                    commands.SetComputeTextureParam(compute, resampleKernel, "_GiGatherDiffuse", samples.nameID);
+                    commands.SetComputeTextureParam(compute, resampleKernel, "_GiGatherSpecular", samplesSpecular.nameID);
+                    commands.DispatchCompute(compute, resampleKernel, x, y, 1);
+                }
+                gatherDispatches++;
+            }
+
+            private void DrawObjectMotion(CommandBuffer commands, RenderTextureDescriptor descriptor, bool enabled)
+            {
+                commands.SetGlobalFloat("_GiObjectMotionAvailable", enabled ? 1f : 0f);
+                if (!enabled)
+                    return;
+                descriptor.graphicsFormat = GraphicsFormat.R16G16B16A16_SFloat;
+                RenderingUtils.ReAllocateIfNeeded(ref objectMotion, descriptor, name: "GI object motion");
+                CoreUtils.SetRenderTarget(commands, objectMotion, ClearFlag.Color, Color.clear);
+                foreach (var moved in Settings.Scene.MovedMeshes)
+                {
+                    commands.SetGlobalMatrix("_GiPreviousObjectToWorld", moved.PreviousMatrix);
+                    int subMeshes = Mathf.Min(moved.Materials.Length,
+                        moved.Renderer.GetComponent<MeshFilter>().sharedMesh.subMeshCount);
+                    for (int i = 0; i < subMeshes; i++)
+                    {
+                        if (!moved.Materials[i] || moved.Materials[i].renderQueue > (int)RenderQueue.GeometryLast)
+                            continue;
+                        commands.DrawRenderer(moved.Renderer, material, i, 7);
+                        motionDraws++;
+                    }
+                }
+                commands.SetGlobalTexture("_GiObjectMotion", objectMotion.nameID);
+            }
+
+            private RTHandle FilterDiffuse(CommandBuffer commands, int current)
+            {
+                commands.SetGlobalTexture("_GiCurrentNormal", historyNormal[current].nameID);
+                commands.SetGlobalTexture("_GiCurrentMoments", historyMoments[current].nameID);
+                var source = history[current];
+                for (int i = 0; i < 3; i++)
+                {
+                    int destination = i & 1;
+                    commands.SetGlobalInt("_GiAtrousStep", 1 << i);
+                    commands.SetGlobalTexture("_GiAtrousDiffuse", source.nameID);
+                    commands.SetGlobalTexture("_GiAtrousVariance", filteredVariance[1 - destination].nameID);
+                    Bind(commands, filteredDiffuse[destination], filteredVariance[destination]);
+                    CoreUtils.DrawFullScreen(commands, material, shaderPassId: 6);
+                    source = filteredDiffuse[destination];
+                }
+                commands.SetGlobalTexture("_GiAtrousVariance", filteredVariance[0].nameID);
+                return source;
+            }
+
+            // Created on first use so the compute shader is fully imported (scripts can reload before shaders).
+            private GiVolume CreateVolume()
+            {
+                var shader = SystemInfo.supportsComputeShaders && SystemInfo.supports3DRenderTextures
+                    ? Resources.Load<ComputeShader>("GiVolume") : null;
+                try
+                {
+                    return shader ? new GiVolume(shader) : null;
+                }
+                catch (System.ArgumentException exception)
+                {
+                    volumeFailed = true;
+                    Debug.LogError("Dynamic GI distance field disabled: " + exception.Message);
+                    return null;
+                }
+            }
+
+            private GiScreenProbes CreateProbes()
+            {
+                var shader = SystemInfo.supportsComputeShaders ? Resources.Load<ComputeShader>("GiScreenProbes") : null;
+                try
+                {
+                    return shader ? new GiScreenProbes(shader) : null;
+                }
+                catch (System.ArgumentException exception)
+                {
+                    probesFailed = true;
+                    Debug.LogError("Dynamic GI screen probes disabled: " + exception.Message);
+                    return null;
+                }
+            }
+
+            internal int VolumeRebuilds => volume?.RebuildCount ?? 0;
+            internal int MotionDraws => motionDraws;
+            internal int GatherDispatches => gatherDispatches;
+            internal int VolumeIncrementalRebuilds => volume?.IncrementalRebuildCount ?? 0;
+
+            internal void Dispose()
+            {
+                ReleaseReservoirs();
+                volume?.Dispose();
+                probes?.Dispose();
+                geometryPosition?.Release();
+                geometryNormal?.Release();
+                samples?.Release();
+                samplesSpecular?.Release();
+                sampleOffset?.Release();
+                objectMotion?.Release();
+                upsampled?.Release();
+                upsampledSpecular?.Release();
+                fullDiffuse = fullSpecular = null; // aliases of the full history pair
+                for (int i = 0; i < 2; i++)
+                {
+                    fullHistory[i]?.Release();
+                    fullHistorySpecular[i]?.Release();
+                }
+                for (int i = 0; i < 2; i++)
+                {
+                    history[i]?.Release();
+                    historySpecular[i]?.Release();
+                    historyNormal[i]?.Release();
+                    historyMoments[i]?.Release();
+                    filteredDiffuse[i]?.Release();
+                    filteredVariance[i]?.Release();
+                }
+            }
+        }
+    }
+}

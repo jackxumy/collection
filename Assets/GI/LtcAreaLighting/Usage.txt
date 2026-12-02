@@ -1,0 +1,13 @@
+# LTC 矩形面光
+
+在 URP 14 的材质光照流程中，用 64 × 64 GGX 拟合表计算镜面响应。漫反射使用单位变换。两个分量都从真实矩形的四个顶点裁剪到余弦半球，然后沿球面边积分。拟合脚本在 Tools 目录，使用 NumPy 和 SciPy 产生两张线性的 RGBAHalf 查找表。
+
+## 使用
+
+1. 给光源对象添加 **LTC Area Light**。本地 XY 为矩形，+Z 为照射方向，该组件受对象变换和缩放影响。
+2. 接收材质选择 **Collection/LTC Area Lit**。它沿用 URP Lit 的材质属性和其余光照。可以与 URP 的普通灯放在一起。
+3. 在 Inspector 修改尺寸、颜色、强度和范围。在 Game 或 Scene 视图移动、旋转或关闭组件，直接观察变化。每个相机最多绑定 8 盏 LTC 灯。
+
+ClassRoom FBX 导入时把原矩形灯接到该组件，使用 2.434 × 0.108 m 的发光面积。所需材质已经切换。LTC 在此用于直接漫反射及镜面反射，矩形灯自身的动态阴影、遮挡软阴影和间接反弹需要独立的可见性与 GI 方案。
+
+算法参考 Heitz、Dupuy、Hill 和 Neubelt 的论文 [Real-Time Polygonal-Light Shading with Linearly Transformed Cosines](https://eheitzresearch.wordpress.com/415-2/)。

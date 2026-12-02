@@ -11,6 +11,7 @@ Shader "Hidden/Sky/ReflectionCapture"
             #pragma editor_sync_compilation
             #pragma vertex ReflectionVert
             #pragma fragment ReflectionFrag
+            #include "../Fog/OutdoorWeather.hlsl"
             #include "../Fog/FogVolume.hlsl"
 
             float3 _OceanReflectionOrigin;

@@ -1,0 +1,147 @@
+#ifndef COLLECTION_LTC_AREA_LIGHTING_INCLUDED
+#define COLLECTION_LTC_AREA_LIGHTING_INCLUDED
+
+// GGX fit parameterization from Heitz, Dupuy, Hill and Neubelt, SIGGRAPH 2016.
+// https://eheitzresearch.wordpress.com/415-2/
+#define LTC_MAX_LIGHTS 8
+TEXTURE2D(_LtcMatrix);
+TEXTURE2D(_LtcAmplitude);
+SAMPLER(sampler_LtcMatrix);
+float4 _LtcCenters[LTC_MAX_LIGHTS];
+float4 _LtcRight[LTC_MAX_LIGHTS];
+float4 _LtcUp[LTC_MAX_LIGHTS];
+float4 _LtcRadiance[LTC_MAX_LIGHTS];
+int _LtcAreaCount;
+
+float LtcCosinePolygon(float3 vertices[4], float3x3 inverseLobe)
+{
+    float3 polygon[5];
+    int count = 0;
+    float3 previous = mul(inverseLobe, vertices[3]);
+    UNITY_UNROLL
+    for (int i = 0; i < 4; i++)
+    {
+        float3 current = mul(inverseLobe, vertices[i]);
+        bool inFront = current.z > 0.0;
+        if (inFront != (previous.z > 0.0))
+            polygon[count++] = lerp(previous, current, previous.z / (previous.z - current.z));
+        if (inFront)
+            polygon[count++] = current;
+        previous = current;
+    }
+    if (count < 3)
+        return 0.0;
+
+    float sum = 0.0;
+    float3 last = polygon[count - 1];
+    last *= rsqrt(max(dot(last, last), 1e-12));
+    UNITY_LOOP
+    for (int vertex = 0; vertex < count; vertex++)
+    {
+        float3 vertexDirection = polygon[vertex];
+        vertexDirection *= rsqrt(max(dot(vertexDirection, vertexDirection), 1e-12));
+        float3 edge = cross(last, vertexDirection);
+        float sine = length(edge);
+        sum += edge.z * atan2(sine, clamp(dot(last, vertexDirection), -1.0, 1.0)) / max(sine, 1e-6);
+        last = vertexDirection;
+    }
+    return saturate(abs(sum) * (0.5 * INV_PI));
+}
+
+float3 LtcDirectLight(InputData inputData, SurfaceData surface)
+{
+    float3 normal = normalize(inputData.normalWS);
+    float3 view = normalize(inputData.viewDirectionWS);
+    float nDotV = saturate(dot(normal, view));
+    float3 tangent = view - normal * dot(normal, view);
+    if (dot(tangent, tangent) < 1e-7)
+        tangent = cross(abs(normal.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), normal);
+    tangent = normalize(tangent);
+    float3x3 toSurface = float3x3(tangent, cross(normal, tangent), normal);
+
+    BRDFData brdf;
+    InitializeBRDFData(surface, brdf);
+    float2 uv = (float2(brdf.perceptualRoughness, sqrt(1.0 - nDotV)) * 63.0 + 0.5) / 64.0;
+    float4 fit = SAMPLE_TEXTURE2D_LOD(_LtcMatrix, sampler_LtcMatrix, uv, 0);
+    float2 amplitude = SAMPLE_TEXTURE2D_LOD(_LtcAmplitude, sampler_LtcMatrix, uv, 0).rg;
+    float d = exp(fit.y);
+    float a = exp(fit.x) + fit.z * fit.w / d;
+    float3x3 inverseLobe = float3x3(a, 0, fit.z, 0, 1, 0, fit.w, 0, d);
+    float3 fresnel = brdf.specular * amplitude.x + (1.0 - brdf.specular) * amplitude.y;
+    const float3x3 identity = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
+
+    float3 result = 0.0;
+    UNITY_LOOP
+    for (int i = 0; i < _LtcAreaCount; i++)
+    {
+        float3 offset = _LtcCenters[i].xyz - inputData.positionWS;
+        float range = _LtcCenters[i].w;
+        float distanceSquared = dot(offset, offset);
+        if (distanceSquared >= range * range)
+            continue;
+        float3 right = _LtcRight[i].xyz;
+        float3 up = _LtcUp[i].xyz;
+        if (dot(cross(right, up), offset) >= 0.0)
+            continue;
+
+        float3 vertices[4];
+        vertices[0] = mul(toSurface, offset - right - up);
+        vertices[1] = mul(toSurface, offset + right - up);
+        vertices[2] = mul(toSurface, offset + right + up);
+        vertices[3] = mul(toSurface, offset - right + up);
+        float3 response = brdf.diffuse * LtcCosinePolygon(vertices, identity);
+        #if !defined(_SPECULARHIGHLIGHTS_OFF)
+        response += fresnel * LtcCosinePolygon(vertices, inverseLobe);
+        #endif
+        float attenuation = 1.0 - distanceSquared / (range * range);
+        result += response * _LtcRadiance[i].rgb * attenuation * attenuation;
+    }
+    return result;
+}
+
+// Full-resolution demodulated lighting produced by the dynamic GI before the opaque pass.
+// _DynamicGIEnabled is a uniform branch, not a keyword: a keyword toggled inside the frame changed the shader
+// variant (and its resource layout) between the submission of indirect draws and their execution.
+// Diffuse holds irradiance / PI (multiply by diffuse albedo); specular holds the GGX-prefiltered incident radiance.
+TEXTURE2D(_DynamicGIDiffuseFull);
+TEXTURE2D(_DynamicGISpecularFull);
+float _DynamicGIIntensity;
+float _DynamicGIOnly;
+float _DynamicGIEnabled;
+float _GiReflectionOnly;
+
+half3 DynamicGIIndirect(InputData inputData, SurfaceData surfaceData)
+{
+    BRDFData brdf;
+    InitializeBRDFData(surfaceData, brdf);
+    float2 uv = inputData.normalizedScreenSpaceUV;
+    half3 diffuse = SAMPLE_TEXTURE2D_LOD(_DynamicGIDiffuseFull, sampler_PointClamp, uv, 0).rgb;
+    half3 specular = SAMPLE_TEXTURE2D_LOD(_DynamicGISpecularFull, sampler_PointClamp, uv, 0).rgb;
+    if (_GiReflectionOnly > 0.5)
+        diffuse = 0;
+    half nv = saturate(dot(normalize(inputData.normalWS), normalize(inputData.viewDirectionWS)));
+    #if defined(_ENVIRONMENTREFLECTIONS_OFF)
+    specular = 0;
+    #endif
+    AmbientOcclusionFactor ao = CreateAmbientOcclusionFactor(uv, surfaceData.occlusion);
+    return EnvironmentBRDF(brdf, diffuse, specular, Pow4(1.0 - nv)) * (ao.indirectAmbientOcclusion * _DynamicGIIntensity);
+}
+
+half4 LtcUniversalFragmentPBR(InputData inputData, SurfaceData surfaceData)
+{
+    if (_DynamicGIEnabled > 0.5)
+    {
+        // The traced GI replaces URP's unoccluded SH ambient and reflection probes (Lumen-style ownership of indirect light).
+        half3 indirect = DynamicGIIndirect(inputData, surfaceData);
+        if (_DynamicGIOnly > 0.5)
+            return half4(indirect, 1.0);
+        inputData.bakedGI = 0;
+        surfaceData.occlusion = 0;
+        surfaceData.emission += indirect;
+    }
+    if (_LtcAreaCount > 0)
+        surfaceData.emission += LtcDirectLight(inputData, surfaceData);
+    return UniversalFragmentPBR(inputData, surfaceData);
+}
+
+#endif

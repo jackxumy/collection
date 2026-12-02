@@ -15,6 +15,7 @@ Shader "Hidden/Sky/WorldCloudComposite"
             #pragma fragment Frag
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
             #define FOG_SCENE_SHADOWS
+            #include "../Fog/OutdoorWeather.hlsl"
             #include "../Fog/FogVolume.hlsl"
             #include "../../Water/Shore/UnderwaterLight.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"

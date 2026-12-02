@@ -1,0 +1,248 @@
+#pragma kernel Gather
+#pragma kernel GatherCandidates GI_GATHER_RESERVOIR
+#pragma kernel Resample GI_GATHER_RESERVOIR
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
+
+TEXTURE2D(_GiGatherPosition);
+TEXTURE2D(_GiGatherNormals);
+float4x4 _GiGatherView, _GiGatherViewProjection;
+float3 _GiGatherCamera;
+float4 _GiScreenSize;
+float4 _DynamicGIProbeSize;
+float4 _DynamicGIJitter;
+float _DynamicGIRoughReflections;
+int _GiSkipStage, _GiGatherBuckets;
+RWTexture2D<float4> _GiGatherDiffuse;
+RWTexture2D<float4> _GiGatherSpecular;
+RWTexture2D<float4> _GiGatherSampleOffset;
+
+bool GiReceiver(float2 uv, out float3 position, out float3 normal, out float depth, out float smoothness)
+{
+    float4 receiver = SAMPLE_TEXTURE2D_LOD(_GiGatherPosition, sampler_PointClamp, uv, 0);
+    float4 packed = SAMPLE_TEXTURE2D_LOD(_GiGatherNormals, sampler_PointClamp, uv, 0);
+    position = receiver.xyz;
+    depth = receiver.w;
+    normal = packed.xyz;
+    smoothness = saturate(packed.a);
+    return depth > 0.0;
+}
+
+bool GiReceiver(float2 uv, out float3 position, out float3 normal, out float depth)
+{
+    float smoothness;
+    return GiReceiver(uv, position, normal, depth, smoothness);
+}
+
+#include "../GiTrace.hlsl"
+Texture3D<uint> _GiNormal;
+#define GI_LOAD_NORMAL(voxel) _GiNormal[voxel]
+#include "../GiVolume.hlsl"
+#define GI_CURRENT_VP _GiGatherViewProjection
+#define GI_CURRENT_VIEW _GiGatherView
+#include "../GiHybrid.hlsl"
+#define GI_GATHER_NO_SCREEN_PROBES
+#define GI_GATHER_DIRECTION_BUCKETS
+#include "../GiGatherLighting.hlsl"
+
+#if defined(GI_GATHER_RESERVOIR)
+struct GiReservoir
+{
+    float3 receiver;
+    float weight;
+    float3 receiverNormal;
+    float count;
+    float3 endpoint; // world-space position for a hit, direction for an environment candidateSample
+    float target;
+    float3 hitNormal; // zero for environment samples
+    float pdf;
+    float3 radiance;
+    float depth;
+    float4 reflection;
+};
+
+RWStructuredBuffer<GiReservoir> _GiCandidatesWrite;
+StructuredBuffer<GiReservoir> _GiCandidates;
+StructuredBuffer<GiReservoir> _GiPreviousReservoir;
+RWStructuredBuffer<GiReservoir> _GiReservoirWrite;
+int _GiReservoirReuse;
+float4 _GiReservoirProjection;
+
+uint GiReservoirIndex(uint2 xy)
+{
+    return xy.x + xy.y * (uint)_DynamicGIProbeSize.x;
+}
+
+float GiReservoirTarget(float3 radiance, float cosine)
+{
+    return max(0.0, dot(radiance, float3(0.2126, 0.7152, 0.0722))) * cosine * INV_PI;
+}
+
+float3 GiReservoirDirection(GiReservoir candidateSample, float3 receiver)
+{
+    return dot(candidateSample.hitNormal, candidateSample.hitNormal) > 0.5 ? normalize(candidateSample.endpoint - receiver) : candidateSample.endpoint;
+}
+
+[numthreads(8, 8, 1)]
+void GatherCandidates(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_DynamicGIProbeSize.xy))
+        return;
+    float2 centerUv = (id.xy + 0.5) * _DynamicGIProbeSize.zw;
+    float2 offset;
+    float2 uv = GiSelectGatherSample(id.xy, centerUv, offset);
+    float reflectionDistance = 0.0;
+
+    float3 position, normal;
+    float depth, smoothness;
+    GiReservoir candidateSample = (GiReservoir)0;
+    if (GiReceiver(uv, position, normal, depth, smoothness))
+    {
+        float3 origin = position + normal * (0.006 + depth * 0.0015);
+        uint state = GiHash(id.x + id.y * 65537u + (uint)_DynamicGIFrame * 14243u);
+        float3 direction = GiHemisphere(normal, state);
+        float cone = clamp(1.3 * rsqrt((float)_DynamicGIRays), 0.3, 0.9);
+        if ((_GiSkipStage & 2) == 0)
+        {
+            float hitDistance;
+            float3 hitNormal;
+            candidateSample.radiance = max(0.0, GiHybridSample(origin, direction, cone, 1.0, false, state, hitDistance, hitNormal));
+            candidateSample.receiver = origin;
+            candidateSample.receiverNormal = normal;
+            candidateSample.hitNormal = hitNormal;
+            candidateSample.endpoint = dot(hitNormal, hitNormal) > 0.5 ? origin + hitDistance * direction : direction;
+            candidateSample.pdf = max(1e-6, saturate(dot(normal, direction)) * INV_PI);
+            candidateSample.target = GiReservoirTarget(candidateSample.radiance, saturate(dot(normal, direction)));
+            candidateSample.weight = rcp(candidateSample.pdf);
+            candidateSample.count = 1.0;
+        }
+        // Keep the same reflection estimator as the per-pixel gather. The diffuse fallback is filled after reuse.
+        float roughness = 1.0 - smoothness;
+        float3 traced = 0.0;
+        if (roughness < 0.85 && _DynamicGIRoughReflections > 0.0 && (_GiSkipStage & 4) == 0)
+        {
+            float3 reflection = GiSampleGgx(normal, normalize(_GiGatherCamera - position), roughness, state);
+            traced = GiTraceReflection(origin, reflection, roughness, state, reflectionDistance);
+        }
+        candidateSample.depth = depth;
+        candidateSample.reflection = float4(traced, roughness);
+    }
+    uint index = GiReservoirIndex(id.xy);
+    _GiCandidatesWrite[index] = candidateSample;
+    _GiGatherSampleOffset[id.xy] = float4(offset, reflectionDistance / _DynamicGIDistance, 0.0);
+}
+
+void GiMergeReservoir(GiReservoir candidate, GiReservoir receiver, inout GiReservoir selected,
+    inout float sumWeights, inout float count, inout uint state, float limit)
+{
+    if (candidate.count <= 0.0 || dot(receiver.receiverNormal, candidate.receiverNormal) < 0.9 ||
+        abs(dot(candidate.receiver - receiver.receiver, receiver.receiverNormal)) > 0.04)
+        return;
+    float3 direction = GiReservoirDirection(candidate, receiver.receiver);
+    float cosine = dot(receiver.receiverNormal, direction);
+    float target = GiReservoirTarget(candidate.radiance, saturate(cosine));
+    float measure = 1.0;
+    if (dot(candidate.hitNormal, candidate.hitNormal) > 0.5)
+    {
+        float3 oldOffset = candidate.endpoint - candidate.receiver;
+        float3 newOffset = candidate.endpoint - receiver.receiver;
+        float oldArea = abs(dot(candidate.hitNormal, normalize(oldOffset))) / max(1e-6, dot(oldOffset, oldOffset));
+        float newArea = abs(dot(candidate.hitNormal, direction)) / max(1e-6, dot(newOffset, newOffset));
+        measure = newArea / max(1e-6, oldArea);
+        if (measure < 0.2 || measure > 5.0 || dot(candidate.hitNormal, direction) >= 0.0)
+            return;
+    }
+    float entries = min(candidate.count, limit);
+    float weight = target * candidate.weight * entries * measure;
+    count += entries;
+    sumWeights += weight;
+    if (weight > 0.0 && GiRandom(state) * sumWeights < weight)
+    {
+        selected = candidate;
+        selected.target = target;
+    }
+}
+
+[numthreads(8, 8, 1)]
+void Resample(uint3 id : SV_DispatchThreadID)
+{
+    int2 size = (int2)_DynamicGIProbeSize.xy;
+    if (any((int2)id.xy >= size))
+        return;
+    uint index = GiReservoirIndex(id.xy);
+    GiReservoir initial = _GiCandidates[index];
+    GiReservoir selected = initial;
+    float sumWeights = initial.target * initial.weight;
+    float count = initial.count;
+    float3 irradiance = initial.radiance;
+    if (count > 0.0 && _GiReservoirReuse != 0)
+    {
+        uint state = GiHash(index ^ ((uint)_DynamicGIFrame * 19391u));
+        if (_DynamicGIUseHistory > 0.5)
+        {
+            float2 previousUv = ComputeNormalizedDeviceCoordinates(initial.receiver, _DynamicGIPreviousVP);
+            int2 previousPixel = (int2)floor(previousUv * size);
+            if (all(previousPixel >= 0) && all(previousPixel < size))
+            {
+                GiReservoir previous = _GiPreviousReservoir[GiReservoirIndex((uint2)previousPixel)];
+                float viewDepth = -mul(_DynamicGIPreviousView, float4(initial.receiver, 1.0)).z;
+                float threshold = max(0.08, viewDepth * _GiReservoirProjection.x);
+                if (distance(previous.receiver, initial.receiver) < threshold)
+                    GiMergeReservoir(previous, initial, selected, sumWeights, count, state, 15.0);
+            }
+        }
+        int2 offsets[4] = { int2(-1, -1), int2(-1, 1), int2(1, -1), int2(1, 1) };
+        int radius = 1 + (int)(GiRandom(state) * 3.0);
+        [unroll] for (int tap = 0; tap < 4; tap++)
+        {
+            int2 neighbor = (int2)id.xy + offsets[tap] * radius;
+            if (all(neighbor >= 0) && all(neighbor < size))
+                GiMergeReservoir(_GiCandidates[GiReservoirIndex((uint2)neighbor)], initial, selected,
+                    sumWeights, count, state, 1.0);
+        }
+        selected.weight = sumWeights / max(1e-6, count * selected.target);
+        float3 direction = GiReservoirDirection(selected, initial.receiver);
+        float cosine = max(0.0, dot(initial.receiverNormal, direction));
+        bool hit = dot(selected.hitNormal, selected.hitNormal) > 0.5;
+        float rayLength = hit ? distance(selected.endpoint, initial.receiver) : _DynamicGINearDistance;
+        float visibility = 1.0;
+        if (dot(selected.receiver - initial.receiver, selected.receiver - initial.receiver) > 1e-8)
+        {
+            float limit = min(_DynamicGINearDistance, max(0.0, rayLength - 0.04));
+            if (limit > 0.0)
+                visibility = GiTrace(initial.receiver, direction, limit, true).tri < 0 ? 1.0 : 0.0;
+        }
+        irradiance = selected.radiance * (visibility * cosine * INV_PI * selected.weight);
+        selected.receiver = initial.receiver;
+        selected.receiverNormal = initial.receiverNormal;
+        selected.count = min(count, 20.0);
+    }
+    _GiReservoirWrite[index] = selected;
+    float4 specular = initial.reflection;
+    float4 diffuse = float4(min(64.0, irradiance), initial.depth);
+    float reflectionWeight = specular.a < 0.85 && (_GiSkipStage & 4) == 0 ? _DynamicGIRoughReflections : 0.0;
+    specular.rgb = min(64.0, lerp(irradiance, specular.rgb, reflectionWeight));
+    _GiGatherDiffuse[id.xy] = diffuse;
+    _GiGatherSpecular[id.xy] = specular;
+}
+#endif
+
+[numthreads(8, 8, 1)]
+void Gather(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_DynamicGIProbeSize.xy))
+        return;
+    float2 centerUv = (id.xy + 0.5) * _DynamicGIProbeSize.zw;
+    float2 offset;
+    float2 uv = GiSelectGatherSample(id.xy, centerUv, offset);
+
+    float3 position, normal;
+    float depth, smoothness;
+    GiLightingSamples samples = (GiLightingSamples)0;
+    if (GiReceiver(uv, position, normal, depth, smoothness))
+        samples = GiGatherLighting(id.xy, uv, position, normal, depth, smoothness, normalize(_GiGatherCamera - position));
+    _GiGatherSampleOffset[id.xy] = float4(offset, samples.reflectionDistance / _DynamicGIDistance, 0.0);
+    _GiGatherDiffuse[id.xy] = samples.diffuse;
+    _GiGatherSpecular[id.xy] = samples.specular;
+}

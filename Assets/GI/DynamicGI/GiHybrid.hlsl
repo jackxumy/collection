@@ -1,0 +1,187 @@
+#ifndef COLLECTION_GI_HYBRID
+#define COLLECTION_GI_HYBRID
+
+// Hybrid ray shared by the fragment gather and the screen probe compute pass (Lumen's trace chain):
+// near field = exact BVH (optionally screen-assisted), hits shaded from the radiance caches; far field = global
+// distance field ray into the voxel surface cache; misses = sky with distance field cone occlusion.
+//
+// The includer provides GiTrace.hlsl, GiVolume.hlsl (with GI_LOAD_NORMAL) and, unless GI_NO_SCREEN_TRACE is
+// defined, bool GiReceiver(float2 uv, out float3 position, out float3 normal, out float eyeDepth).
+
+#ifndef GI_CURRENT_VP
+    #define GI_CURRENT_VP UNITY_MATRIX_VP
+    #define GI_CURRENT_VIEW UNITY_MATRIX_V
+#endif
+
+#ifndef GI_REFERENCE
+    #define GI_REFERENCE 0
+#endif
+
+TEXTURE2D(_DynamicGIHistory);
+float4x4 _DynamicGIPreviousVP;
+float4x4 _DynamicGIPreviousView;
+float3 _DynamicGIPreviousCamera;
+float _DynamicGIUseHistory;
+int _DynamicGIScreenTraces;
+float _DynamicGIVolumeEnabled;
+float _DynamicGINearDistance;
+int _DynamicGIDebugCache;
+
+// Previous-frame resolved irradiance as a radiance cache for secondary hits that are visible on screen.
+bool GiScreenIrradiance(float3 position, float3 normal, out float3 irradiance)
+{
+    irradiance = 0.0;
+    if (_DynamicGIUseHistory < 0.5 || dot(normal, _DynamicGIPreviousCamera - position) <= 0.0)
+        return false;
+    float4 clip = mul(_DynamicGIPreviousVP, float4(position, 1.0));
+    if (clip.w <= 0.0)
+        return false;
+    float2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    #if UNITY_UV_STARTS_AT_TOP
+        uv.y = 1.0 - uv.y;
+    #endif
+    if (any(uv <= 0.0) || any(uv >= 1.0))
+        return false;
+    float4 history = SAMPLE_TEXTURE2D_LOD(_DynamicGIHistory, sampler_PointClamp, uv, 0);
+    float expected = -mul(_DynamicGIPreviousView, float4(position, 1.0)).z;
+    if (history.a <= 0.0 || abs(history.a - expected) > 0.03 + expected * 0.02)
+        return false;
+    irradiance = history.rgb;
+    return true;
+}
+
+// Off-screen hits: one cosine ray through the voxel surface cache (Lumen voxel lighting).
+bool GiVolumeIrradiance(float3 position, float3 normal, out float3 irradiance)
+{
+    irradiance = 0.0;
+    if (_DynamicGIVolumeEnabled < 0.5)
+        return false;
+    int level = GiFinestLevel(position, 1.0);
+    if (level < 0)
+        return false;
+    float voxel = _GiVolumeLevels[level].w;
+    // One cosine-distributed ray per lookup; temporal accumulation integrates the hemisphere.
+    uint state = GiHash(asuint(position.x) ^ GiHash(asuint(position.y) ^ GiHash(asuint(position.z) + (uint)_DynamicGIFrame)));
+    float3 direction = GiHemisphere(normal, state);
+    float visibility;
+    float4 hit = GiVolumeTrace(position, direction, 1.5 * voxel, _DynamicGIDistance, 4.0, visibility);
+    irradiance = hit.a > 0.5 ? hit.rgb : visibility * GiSky(direction);
+    return true;
+}
+
+bool GiCachedIrradiance(float3 position, float3 normal, out float3 irradiance)
+{
+    irradiance = 0.0;
+    #if GI_REFERENCE
+    return false;
+    #endif
+    // Diagnostics: bit 0 disables the screen cache, bit 1 the volume cache.
+    if ((_DynamicGIDebugCache & 1) == 0 && GiScreenIrradiance(position, normal, irradiance))
+        return true;
+    return (_DynamicGIDebugCache & 2) == 0 && GiVolumeIrradiance(position, normal, irradiance);
+}
+
+GiHit GiTraceScreenBvh(float3 origin, float3 direction, float limit)
+{
+    GiHit result = (GiHit)0;
+    result.tri = -1;
+    #ifndef GI_NO_SCREEN_TRACE
+    if (_DynamicGIScreenTraces != 0)
+    {
+        float distance = 0.04;
+        [loop] for (int i = 0; i < 8; ++i)
+        {
+            float3 rayPoint = origin + distance * direction;
+            float4 clip = mul(GI_CURRENT_VP, float4(rayPoint, 1.0));
+            if (clip.w <= 0.0)
+                break;
+            float2 uv = ComputeNormalizedDeviceCoordinates(rayPoint, GI_CURRENT_VP);
+            if (any(uv <= 0.0) || any(uv >= 1.0))
+                break;
+            float3 visiblePoint, visibleNormal;
+            float sceneDepth;
+            if (GiReceiver(uv, visiblePoint, visibleNormal, sceneDepth))
+            {
+                float gap = -mul(GI_CURRENT_VIEW, float4(rayPoint, 1.0)).z - sceneDepth;
+                if (gap >= 0.0 && gap < distance * 0.6 + 0.05)
+                {
+                    // Short BVH segment around the screen-space crossing recovers the hit material.
+                    result = GiTrace(origin, direction, min(limit, distance * 1.2 + 0.03), false);
+                    break;
+                }
+            }
+            distance *= 1.9;
+            if (distance >= limit)
+                break;
+        }
+    }
+    #endif
+    if (result.tri < 0)
+        result = GiTrace(origin, direction, limit, false);
+    return result;
+}
+
+GiHit GiTraceGather(float3 origin, float3 direction) { return GiTraceScreenBvh(origin, direction, _DynamicGIDistance); }
+
+// Lumen-style hybrid ray: exact screen/BVH trace in the near field, distance-field soft cone beyond it.
+// exact: trace the BVH over the full range (reflections) instead of switching to the distance field.
+// hitDistance: distance to the surface that supplied the radiance (the trace range on a sky miss).
+float3 GiHybridSample(float3 origin, float3 direction, float tanHalfAngle, float skyMip, bool exact, inout uint state,
+    out float hitDistance, out float3 surfaceNormal)
+{
+    float near = exact ? _DynamicGIDistance : _DynamicGINearDistance;
+    GiHit hit = GiTraceScreenBvh(origin, direction, near);
+    hitDistance = _DynamicGIDistance;
+    surfaceNormal = 0.0;
+    float3 radiance;
+    if (hit.tri >= 0)
+    {
+        hitDistance = hit.distance;
+        float3 hitPosition, reflectance;
+        bool cached;
+        radiance = GiHitRadiance(hit, origin, direction, state, hitPosition, surfaceNormal, reflectance, cached);
+    }
+    else if (exact)
+    {
+        radiance = GiSkyLod(direction, skyMip);
+    }
+    else
+    {
+        // The far-field cone aperture only softens sky occlusion.
+        float visibility;
+        float4 farHit = GiVolumeTrace(origin, direction, near, _DynamicGIDistance,
+            1.0 / max(tanHalfAngle, 0.05), visibility, hitDistance);
+        if (farHit.a > 0.5)
+        {
+            float3 position = origin + hitDistance * direction;
+            int level = GiFinestLevel(position, 1.0);
+            surfaceNormal = -direction;
+            if (level >= 0)
+            {
+                float3 packed = GiUnpackUnorm4(GI_LOAD_NORMAL(GiVoxelIndex(level, position))).xyz * 2.0 - 1.0;
+                if (dot(packed, packed) > 0.25)
+                    surfaceNormal = normalize(packed) * (dot(packed, direction) < 0.0 ? 1.0 : -1.0);
+            }
+            radiance = farHit.rgb;
+        }
+        else
+        {
+            radiance = visibility * GiSkyLod(direction, skyMip);
+        }
+    }
+    return radiance;
+}
+
+float3 GiHybridRay(float3 origin, float3 direction, float tanHalfAngle, float skyMip, bool exact, inout uint state,
+    out float hitDistance)
+{
+    float3 surfaceNormal;
+    return GiHybridSample(origin, direction, tanHalfAngle, skyMip, exact, state, hitDistance, surfaceNormal);
+}
+
+float3 GiHybridRay(float3 origin, float3 direction, float tanHalfAngle, float skyMip, bool exact, inout uint state)
+{
+    float hitDistance;
+    return GiHybridRay(origin, direction, tanHalfAngle, skyMip, exact, state, hitDistance);
+}
+#endif
