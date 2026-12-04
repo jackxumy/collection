@@ -26,7 +26,6 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
         float4 _DynamicGIProbeSize;
         float _DynamicGIStaticView;
         float _DynamicGIRoughReflections;
-        TEXTURE2D(_GiPreviousNormal);
         TEXTURE2D(_GiPreviousMoments);
         TEXTURE2D(_GiCurrentNormal);
         TEXTURE2D(_GiCurrentMoments);
@@ -34,7 +33,11 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
         TEXTURE2D(_GiAtrousVariance);
         int _GiAtrousStep;
         float _GiGeometryHistory;
+        float _GiSpecularUpsample;
+        float _GiFireflyRejection;
+        float _GiTemporalFireflies, _GiMotionSpike;
         int _GiSkipStage;
+        int _GiStratifiedGather;
         int _GiHistoryClampMode;
         float _GiReflectionFilter;
         float _GiHasFilteredVariance;
@@ -223,6 +226,7 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
             return LOAD_TEXTURE2D(_GiAtrousVariance, tap).r;
         }
 
+        int _GiInspectSupport;
         Pair Atrous(Varyings input)
         {
             float2 index = floor(input.uv * _DynamicGIProbeSize.xy);
@@ -234,7 +238,10 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
             output.specular = centerVariance.xxxx;
             float dz = max(abs(ddx(center.a)), abs(ddy(center.a)));
             float count = LOAD_TEXTURE2D(_DynamicGIResolvedSpecular, pixel).a;
+            float support = 0.0;
             float strength = 1.0 - smoothstep(_GiAtrousStep == 1 ? 12.0 : 8.0, 20.0, count);
+            if (_GiInspectSupport != 0)
+                output.diffuse = 0.0;
             if (center.a <= 0.0 || strength <= 0.0)
                 return output;
 
@@ -264,16 +271,20 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
                     * exp(-abs(other.a - center.a) / depthScale)
                     * pow(saturate(dot(normal, otherNormal)), 128.0)
                     * exp(-abs(dot(other.rgb, Luma) - centerLuma) / lumaScale);
+                if (_GiInspectSupport != 0 && any(tap != index))
+                    support = max(support, weight);
                 sum += other.rgb * weight;
                 sumVariance += GiReadVariance(tap) * weight * weight;
                 total += weight;
             }
             output.diffuse = float4(lerp(center.rgb, sum / max(total, 1e-5), strength), center.a);
+            if (_GiInspectSupport != 0)
+                output.diffuse = float4(ResolveSampleUv(input.uv), support / 0.140625, count);
             output.specular = lerp(centerVariance, sumVariance / max(total * total, 1e-6), strength).xxxx;
             return output;
         }
 
-        void GiLowHistoryBox(float2 uv, float3 normal, float depth, float3 current, float gamma,
+        float GiLowHistoryBox(float2 uv, float3 normal, float depth, float3 current, float gamma,
             out float3 lo, out float3 hi)
         {
             float2 basePixel = floor(uv * _DynamicGIProbeSize.xy - 0.5);
@@ -300,6 +311,7 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
                 sigma /= 1.0 + dot(max(0.0, current), Luma);
             lo -= gamma * sigma;
             hi += gamma * sigma;
+            return count;
         }
 
         struct ResolveOutput
@@ -452,6 +464,29 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
             float historyLength = 1.0;
             float2 updatedMoments = lumaMoments / moments;
 
+            // A single bright gather sample can move the mean and the clipping box together. Estimate
+            // the diffuse cap from the other samples on this surface, leaving the center out.
+            if (_GiFireflyRejection > 0.5 && total >= 3.0)
+            {
+                float2 centerMoments = float2(centerLuma, centerLuma * centerLuma);
+                float2 nearby = (lumaMoments - centerMoments) / (total - 1.0);
+                float deviation = sqrt(max(0.0, nearby.y - nearby.x * nearby.x));
+                float cap = max(3.0 * nearby.x, nearby.x + 4.0 * deviation + 0.015);
+                float scale = min(1.0, cap / max(centerLuma, 1e-5));
+                if (scale < 1.0)
+                {
+                    float3 bounded = center.rgb * scale;
+                    diffuse = (sum - center.rgb + bounded) / total;
+                    float3 original = GiClampColorSpace(center.rgb);
+                    float3 replacement = GiClampColorSpace(bounded);
+                    mean = (m1 - original + replacement) / moments;
+                    sigma = sqrt(max(0.0, (m2 - original * original + replacement * replacement) / moments - mean * mean));
+                    centerLuma *= scale;
+                    lumaMoments = lumaMoments - centerMoments + float2(centerLuma, centerLuma * centerLuma);
+                    updatedMoments = lumaMoments / moments;
+                }
+            }
+
             float2 previousUv;
             float expectedDepth;
             if (_DynamicGIUseHistory > 0.5 && GiReproject(sampleUv, input.uv, position, previousUv, expectedDepth))
@@ -510,6 +545,7 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
                     0.0, _DynamicGIProbeSize.xy - 1.0));
             float3 diffuse = 0.0, specular = 0.0, bestDiffuse = 0.0, bestSpecular = 0.0;
             float total = 0.0, best = -1.0;
+            float specularTotal = 0.0, bestSpecularMatch = -1.0;
             [unroll] for (int y = -1; y <= 2; ++y)
             [unroll] for (int x = -1; x <= 2; ++x)
             {
@@ -518,20 +554,26 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
                 float4 probe = SAMPLE_TEXTURE2D_LOD(_DynamicGIResolved, sampler_PointClamp, uv, 0);
                 if (probe.a <= 0.0)
                     continue;
-                float3 probeSpecular = SAMPLE_TEXTURE2D_LOD(_DynamicGIResolvedSpecular, sampler_PointClamp, uv, 0).rgb;
-                float3 otherPosition, otherNormal;
-                float otherDepth;
                 float2 sampleUv = ResolveSampleUv(uv);
-                if (!GiReceiver(sampleUv, otherPosition, otherNormal, otherDepth))
-                    continue;
                 float2 d = _DynamicGIJitter.w > 0.5 ? abs(sampleUv - input.uv) * _GiScreenSize.xy / _DynamicGIJitter.z
                     : abs(tap - coord);
                 float spatial = saturate(1.5 - d.x) * saturate(1.5 - d.y);
+                float3 otherPosition, otherNormal;
+                float otherDepth, otherSmoothness;
+                if (!GiReceiver(sampleUv, otherPosition, otherNormal, otherDepth, otherSmoothness))
+                    continue;
+                float3 probeSpecular = SAMPLE_TEXTURE2D_LOD(_DynamicGIResolvedSpecular, sampler_PointClamp, uv, 0).rgb;
                 float geometry = pow(saturate(dot(normal, otherNormal)), 10.0) *
                     exp(-abs(dot(otherPosition - position, normal)) / (0.01 + depth * 0.006));
-                diffuse += probe.rgb * spatial * geometry;
-                specular += probeSpecular * spatial * geometry;
-                total += spatial * geometry;
+                float weight = spatial * geometry;
+                diffuse += probe.rgb * weight;
+                total += weight;
+                // Glossy and rough surfaces can share a depth plane. Keep their reflection lobes separate.
+                float materialWeight = _GiSpecularUpsample > 0.5
+                    ? 1.0 - smoothstep(0.035, 0.18, abs(smoothness - otherSmoothness)) : 1.0;
+                float specularWeight = weight * materialWeight;
+                specular += probeSpecular * specularWeight;
+                specularTotal += specularWeight;
                 // Best geometric match (plane distance first, normal second), used where no tap matches well.
                 float match = exp(-abs(dot(otherPosition - position, normal)) / (0.02 + depth * 0.02)) *
                     (0.25 + saturate(dot(normal, otherNormal))) * (0.5 + spatial);
@@ -539,6 +581,11 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
                 {
                     best = match;
                     bestDiffuse = probe.rgb;
+                }
+                float specularMatch = match * materialWeight;
+                if (specularMatch > bestSpecularMatch)
+                {
+                    bestSpecularMatch = specularMatch;
                     bestSpecular = probeSpecular;
                 }
             }
@@ -547,12 +594,15 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
             if (total > 0.02)
             {
                 output.diffuse = float4(diffuse / total, 1.0);
-                output.specular = float4(specular / total, 1.0);
+                float3 reflection = _GiSpecularUpsample > 0.5
+                    ? lerp(output.diffuse.rgb, specular / max(1e-5, specularTotal), smoothstep(0.02, 0.12, specularTotal))
+                    : specular / total;
+                output.specular = float4(reflection, 1.0);
             }
             else if (best >= 0.0)
             {
                 output.diffuse = float4(bestDiffuse, 1.0);
-                output.specular = float4(bestSpecular, 1.0);
+                output.specular = float4(_GiSpecularUpsample > 0.5 && bestSpecularMatch < 0.001 ? bestDiffuse : bestSpecular, 1.0);
             }
             return output;
         }
@@ -588,6 +638,16 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
             return sum / max(weightSum, 1e-4);
         }
 
+        float3 GiLimitTemporalSpike(float3 radiance, float3 history)
+        {
+            float currentLuma = dot(radiance, Luma);
+            // The bake carries stable diffuse sky, so only the smaller realtime component needs headroom.
+            float limit = _GiBakedDiffuseSky != 0 ? 1.45 * dot(history, Luma) + 0.009
+                : 1.75 * dot(history, Luma) + 0.015;
+            return radiance * min(1.0, limit / max(1e-5, currentLuma));
+        }
+
+        int _GiInspectHistory, _GiFallbackBox;
         Pair FullTemporal(Varyings input)
         {
             Pair output;
@@ -619,12 +679,14 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
             m1 /= 9.0; m2 /= 9.0; s1 /= 9.0; s2 /= 9.0;
             float3 sigma = sqrt(max(0.0, m2 - m1 * m1)), sigmaSpecular = sqrt(max(0.0, s2 - s1 * s1));
             float historyLength = 1.0;
+            float accepted = 0.0, taps = -1.0;
             float2 previousUv;
             float expectedDepth;
             if (_DynamicGIFullHistoryValid > 0.5 && GiReproject(input.uv, input.uv, position, previousUv, expectedDepth))
             {
                 float valid;
                 float4 history = FetchFullHistory(TEXTURE2D_ARGS(_DynamicGIFullHistory, sampler_PointClamp), previousUv, expectedDepth, valid);
+                accepted = valid;
                 float unused;
                 float4 historySpecular = FetchFullHistory(TEXTURE2D_ARGS(_DynamicGIFullHistorySpecular, sampler_PointClamp), previousUv, expectedDepth, unused);
                 if (valid > 0.05)
@@ -635,7 +697,16 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
                     float3 lo = m1 - gamma * sigma;
                     float3 hi = m1 + gamma * sigma;
                     if (_GiGeometryHistory > 0.5)
-                        GiLowHistoryBox(input.uv, normal, depth, diffuse, lerp(1.0, 2.5, saturate(valid)), lo, hi);
+                    {
+                        float3 probeLo, probeHi;
+                        taps = GiLowHistoryBox(input.uv, normal, depth, diffuse, lerp(1.0, 2.5, saturate(valid)), probeLo, probeHi);
+                        // Keep the upsampled 3x3 moments when no compatible probe survives.
+                        if (taps > 0.0 || _GiFallbackBox == 0)
+                        {
+                            lo = probeLo;
+                            hi = probeHi;
+                        }
+                    }
                     float3 clamped = GiClampHistory(history.rgb, lo, hi);
                     float3 clampedSpecular = GiClampHistory(historySpecular.rgb,
                         s1 - gamma * sigmaSpecular, s1 + gamma * sigmaSpecular);
@@ -644,12 +715,33 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
                     historyLength = min(historySpecular.a * saturate(valid) + 1.0, maximumLength);
                     float alpha = 1.0 / historyLength;
                     float alphaSpecular = max(alpha, lerp(0.25, 0.04, saturate((1.0 - smoothness) * 2.0)));
+                    float3 previousDiffuse = history.rgb;
+                    float3 previousSpecular = historySpecular.rgb;
                     diffuse = lerp(clamped, diffuse, alpha);
                     specular = lerp(clampedSpecular, specular, alphaSpecular);
+                    // A new bright spike can shift both the incoming estimate and the current clamp box.
+                    // Limit the resolved change only when the camera, scene, and receiving surface agree.
+                    if (_GiTemporalFireflies > 0.5 && valid > 0.95 && historyLength >= 8.0)
+                    {
+                        diffuse = GiLimitTemporalSpike(diffuse, previousDiffuse);
+                        specular = GiLimitTemporalSpike(specular, previousSpecular);
+                    }
+                    #if defined(DYNAMIC_GI_GEOMETRY_HISTORY)
+                    if (_GiMotionSpike > 0.5)
+                    {
+                        float2 encoded = SAMPLE_TEXTURE2D_LOD(_GiPreviousNormal, sampler_PointClamp, previousUv, 0).rg;
+                        float agreement = dot(normal, DecodeHistoryNormal(encoded));
+                        float strength = smoothstep(0.9, 0.99, agreement) * saturate(valid) * saturate((historyLength - 1.0) / 7.0);
+                        diffuse = lerp(diffuse, GiLimitTemporalSpike(diffuse, previousDiffuse), strength);
+                        specular = lerp(specular, GiLimitTemporalSpike(specular, previousSpecular), strength);
+                    }
+                    #endif
                 }
             }
             output.diffuse = float4(diffuse, depth);
             output.specular = float4(specular, historyLength);
+            if (_GiInspectHistory != 0)
+                output.diffuse = float4(accepted, historyLength, taps, 1.0);
             return output;
         }
         struct ObjectMotionVaryings
@@ -730,6 +822,7 @@ Shader "Hidden/Collection/Dynamic Global Illumination"
             #pragma target 5.0
             #pragma vertex Vert
             #pragma fragment FullTemporal
+            #pragma multi_compile_local_fragment _ DYNAMIC_GI_GEOMETRY_HISTORY
             #pragma multi_compile_local_fragment _ DYNAMIC_GI_REFERENCE
             ENDHLSL
         }

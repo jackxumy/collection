@@ -75,6 +75,15 @@ namespace Water
         internal int SkyCaptureRevision { get; private set; }
         internal bool IsAtmosphereOnly => atmosphereOnly;
 
+        internal Color DiffuseSkyIrradiance()
+        {
+            if (atmosphere == null)
+                return RenderSettings.ambientSkyColor.linear;
+            Vector3 direction = sun ? -sun.transform.forward : sunDirection;
+            atmosphere.Lighting(0f, direction, out _, out _, out Color sky);
+            return sky;
+        }
+
         internal RenderTexture CapturedAtmosphere => atmosphereOnly && isActiveAndEnabled &&
             skyReflection != null && skyReflection.IsCreated() && !double.IsNegativeInfinity(captureTime)
             ? skyReflection : null;

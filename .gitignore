@@ -34,6 +34,8 @@
 !/Assets/GI/LtcAreaLighting.meta
 !/Assets/GI/LtcAreaLighting/**/*.meta
 !/Assets/Scenes/GIScene.unity.meta
+!/Assets/Scenes/GIScene.meta
+!/Assets/Scenes/GIScene/**/*.meta
 !/Assets/Ocean/Sky/SkyShaders/ProceduralSky.mat.meta
 !/Assets/Ocean/Sky/SkyShaders/ProceduralSky.shader.meta
 !/Assets/Ocean/Sky/SkyShaders/SkyEnvironment.cs.meta

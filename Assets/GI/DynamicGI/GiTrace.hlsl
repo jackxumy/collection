@@ -29,11 +29,16 @@ SAMPLER(sampler_DynamicGISkyCube);
 float3 _DynamicGISky;
 float4 _DynamicGISkyDecode;
 float _DynamicGISkyCubeWeight;
+float _GiBakedDiffuseSky;
 int _DynamicGILightCount;
 int _DynamicGISurfaceCount;
 int _DynamicGIBounces;
 int _DynamicGIRays;
 int _DynamicGIFrame;
+int _GiSeedOffset;
+
+// Only RNG initialization uses this value. Sampling placement and update phases use the frame.
+uint GiRandomFrame() { return (uint)_DynamicGIFrame + (uint)_GiSeedOffset; }
 float _DynamicGIDistance;
 
 // Implemented by the including file: the first-bounce tracer (screen + BVH) and an optional radiance cache
@@ -238,6 +243,11 @@ float3 GiSkyLod(float3 direction, float mip)
 
 float3 GiSky(float3 direction) { return GiSkyLod(direction, 1.0); }
 
+float3 GiDiffuseSky(float3 direction)
+{
+    return _GiBakedDiffuseSky >= 1.0 ? 0.0 : GiSky(direction) * (1.0 - _GiBakedDiffuseSky);
+}
+
 // Unshadowed contribution of one light; returns the shadow ray through direction/limit.
 float3 GiLightContribution(GiLight light, float3 position, float3 normal, inout uint state,
     out float3 direction, out float limit)
@@ -246,6 +256,7 @@ float3 GiLightContribution(GiLight light, float3 position, float3 normal, inout 
     limit = 0.0;
     bool area = light.right.w > 0.5;
     float3 toLight = light.position.xyz - position;
+    float rangeDistanceSquared = dot(toLight, toLight);
     if (area)
         toLight += light.right.xyz * (2.0 * GiRandom(state) - 1.0) + light.up.xyz * (2.0 * GiRandom(state) - 1.0);
     bool directional = light.position.w <= 0.0;
@@ -253,12 +264,12 @@ float3 GiLightContribution(GiLight light, float3 position, float3 normal, inout 
     float distanceToLight = sqrt(distanceSquared);
     direction = directional ? -light.direction.xyz : toLight / max(0.001, distanceToLight);
     float cosine = max(0.0, dot(normal, direction));
-    if (cosine <= 0.0 || (!directional && distanceToLight >= light.position.w))
+    if (cosine <= 0.0 || (!directional && rangeDistanceSquared >= light.position.w * light.position.w))
         return 0.0;
     float attenuation = 1.0;
     if (!directional)
     {
-        float fade = saturate(1.0 - distanceSquared / (light.position.w * light.position.w));
+        float fade = saturate(1.0 - rangeDistanceSquared / (light.position.w * light.position.w));
         attenuation = fade * fade / max(0.015, distanceSquared);
         float facing = dot(-direction, light.direction.xyz);
         if (area)
@@ -338,7 +349,7 @@ float3 GiIntegrate(float3 position, float3 normal, inout uint state)
             hit = GiTrace(origin, direction, _DynamicGIDistance, false);
         if (hit.tri < 0)
         {
-            radiance += throughput * GiSky(direction);
+            radiance += throughput * GiDiffuseSky(direction);
             break;
         }
         float3 reflectance;

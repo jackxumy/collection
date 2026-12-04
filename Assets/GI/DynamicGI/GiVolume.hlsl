@@ -172,8 +172,38 @@ float3 GiSampleSurface(int level, float3 position, float3 direction)
     return result;
 }
 
+// Reuse the finest surface cache only when the exact hit agrees with the voxel face.
+bool GiCachedSurfaceRadiance(float3 position, float3 hitNormal, out float3 radiance)
+{
+    radiance = 0.0;
+    int level = GiFinestLevel(position, 1.0);
+    if (level != 0)
+        return false;
+    uint packed = GI_LOAD_NORMAL(GiVoxelIndex(level, position));
+    if (packed == 0u)
+        return false;
+    float3 voxelNormal = GiUnpackUnorm4(packed).xyz * 2.0 - 1.0;
+    float agreement = dot(hitNormal, voxelNormal);
+    if (abs(agreement) < 0.9)
+        return false;
+    float3 local = GiVolumeLocalPosition(level, position);
+    float3 origin = _GiVolumeOrigins[level].xyz;
+    float4 surface;
+    [branch] if (agreement > 0.0)
+        surface = GiSampleLevel(TEXTURE3D_ARGS(_GiRadianceFront, sampler_GiLinearRepeat), level, local, origin);
+    else
+        surface = GiSampleLevel(TEXTURE3D_ARGS(_GiRadianceBack, sampler_GiLinearRepeat), level, local, origin);
+    if (surface.a < 0.5)
+        return false;
+    radiance = surface.rgb / surface.a;
+    return true;
+}
+
 // Sphere trace through the distance field. Returns radiance of the hit in rgb and 1 in a on a hit; on a miss
 // a = 0 and skyVisibility holds the soft cone occlusion (UE distance field AO style, k = cone softness).
+#if defined(GI_INSPECT_SDF)
+RWStructuredBuffer<uint> _GiHitCounts;
+#endif
 float4 GiVolumeTrace(float3 origin, float3 direction, float startDistance, float maxDistance, float softness,
     out float skyVisibility, out float hitDistance)
 {
@@ -206,6 +236,11 @@ float4 GiVolumeTrace(float3 origin, float3 direction, float startDistance, float
             float3 surfaceNormal = GiUnpackUnorm4(GI_LOAD_NORMAL(GiVoxelIndex(level, p))).xyz * 2.0 - 1.0;
             if (abs(dot(surfaceNormal, direction)) > 0.25)
             {
+                #if defined(GI_INSPECT_SDF)
+                    InterlockedAdd(_GiHitCounts[0], 1u);
+                    if (GI_LOAD_NORMAL(GiVoxelIndex(level, p)) == 0u)
+                        InterlockedAdd(_GiHitCounts[1], 1u);
+                #endif
                 hitDistance = t;
                 return float4(GiSampleSurface(level, p, direction), 1.0);
             }
@@ -218,6 +253,9 @@ float4 GiVolumeTrace(float3 origin, float3 direction, float startDistance, float
     // Step budget exhausted (grazing rays along walls or down corridors): the ray is still inside the scene,
     // so it must not see the sky. Use the nearest surface it was creeping along.
     skyVisibility = 0.0;
+    #if defined(GI_INSPECT_SDF)
+        InterlockedAdd(_GiHitCounts[2], 1u);
+    #endif
     hitDistance = t;
     return float4(GiSampleSurface(lastLevel, p, direction), 1.0);
 }

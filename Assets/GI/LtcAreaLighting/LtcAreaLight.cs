@@ -33,9 +33,8 @@ namespace Collection.Lighting
         internal float Intensity => intensity;
         internal float Range => range;
 
-        // The LTC diffuse integral includes 1/pi. Along the emitter axis in the far field,
-        // it produces the same diffuse response as a point light of radiance * area / pi.
-        internal float PointEquivalentIntensity => intensity * WorldArea(size) / Mathf.PI;
+        // Compare both fixtures against a diffuse receiver facing the source, one metre from its centre.
+        internal float PointEquivalentIntensity => intensity * DiffuseResponseAtOneMetre(size);
 
         private void GetHalfAxes(Vector2 dimensions, out Vector3 right, out Vector3 up)
         {
@@ -43,19 +42,37 @@ namespace Collection.Lighting
             up = transform.TransformVector(Vector3.up * (Mathf.Max(0.001f, dimensions.y) * 0.5f));
         }
 
-        private float WorldArea(Vector2 dimensions)
+        private float DiffuseResponseAtOneMetre(Vector2 dimensions)
         {
             GetHalfAxes(dimensions, out var right, out var up);
-            return 4f * Vector3.Cross(right, up).magnitude;
+            Vector3 normal = Vector3.Cross(right, up);
+            float areaSquared = normal.sqrMagnitude;
+            if (areaSquared < 1e-12f)
+                return 0f;
+            normal /= Mathf.Sqrt(areaSquared);
+
+            // All four directions are above the receiver horizon. Use the same cosine polygon
+            // integral as LtcCosinePolygon, with a unit diffuse lobe and one metre of separation.
+            Vector3 a = (normal - right - up).normalized;
+            Vector3 b = (normal + right - up).normalized;
+            Vector3 c = (normal + right + up).normalized;
+            Vector3 d = (normal - right + up).normalized;
+            float sum = ProjectedEdge(a, b, normal) + ProjectedEdge(b, c, normal) +
+                ProjectedEdge(c, d, normal) + ProjectedEdge(d, a, normal);
+            return Mathf.Abs(sum) / (2f * Mathf.PI);
+        }
+
+        private static float ProjectedEdge(Vector3 from, Vector3 to, Vector3 normal)
+        {
+            Vector3 edge = Vector3.Cross(from, to);
+            float sine = edge.magnitude;
+            return sine > 0f ? Vector3.Dot(edge, normal) * (Mathf.Atan2(sine, Vector3.Dot(from, to)) / sine) : 0f;
         }
 
         internal void ConfigurePointEquivalent(Vector2 dimensions, Color tint, float pointIntensity, float influenceRange)
         {
-            float area = WorldArea(dimensions);
-            if (area > 1e-6f)
-                Configure(dimensions, tint, pointIntensity * Mathf.PI / area, influenceRange);
-            else
-                Configure(dimensions, tint, intensity, influenceRange);
+            float response = DiffuseResponseAtOneMetre(dimensions);
+            Configure(dimensions, tint, response > 0f ? pointIntensity / response : intensity, influenceRange);
         }
 
         internal void GetHalfAxes(out Vector3 right, out Vector3 up) => GetHalfAxes(size, out right, out up);

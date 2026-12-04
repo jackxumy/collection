@@ -48,7 +48,7 @@ internal static partial class GiGapValidation
         var gatherCompute = Resources.Load<ComputeShader>("GiGather");
         if (!gatherCompute || !gatherCompute.HasKernel("Gather") || !gatherCompute.IsSupported(gatherCompute.FindKernel("Gather")))
             throw new Exception("GiGather compute kernel is unsupported.");
-        foreach (string kernel in new[] { "GatherCandidates", "Resample" })
+        foreach (string kernel in new[] { "GatherDirect", "GatherCandidates", "Resample" })
             if (!gatherCompute.HasKernel(kernel) || !gatherCompute.IsSupported(gatherCompute.FindKernel(kernel)))
                 throw new Exception($"GiGather compute kernel '{kernel}' is unsupported.");
         foreach (var message in UnityEditor.ShaderUtil.GetComputeShaderMessages(gatherCompute))
@@ -264,26 +264,53 @@ internal static partial class GiGapValidation
 
     // Fast entry: -executeMethod GiGapValidation.RunFlicker. Temporal flicker / firefly census on the saved view,
     // attributed by switching GI parts off. Report: Artifacts/GiFlicker/report.txt, marker GI_FLICKER_OK.
-    public static void RunFlicker()
+    public static void RunFlicker() => RunFlickerAtResolution(Width, Height, "Artifacts/GiFlicker");
+
+    public static void RunFlicker1080() => RunFlickerAtResolution(1920, 1080, "Artifacts/GiFlicker1080");
+
+    private static void RunFlickerAtResolution(int width, int height, string folder)
     {
         Report.Clear();
-        const string folder = "Artifacts/GiFlicker";
         Directory.CreateDirectory(folder);
         var camera = PrepareStaticValidationCamera();
         var gi = camera.GetComponent<DynamicGlobalIllumination>();
-        target = new RenderTexture(Width, Height, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
-        readback = new Texture2D(Width, Height, TextureFormat.RGBAHalf, false, true);
+        target = new RenderTexture(width, height, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+        readback = new Texture2D(width, height, TextureFormat.RGBAHalf, false, true);
         camera.targetTexture = target;
-        geometry = Enumerable.Repeat(true, Width * Height).ToArray();
+        geometry = Enumerable.Repeat(true, width * height).ToArray();
         geometryCount = geometry.Length;
-        Line($"GIScene {Width}x{Height}, static saved view, clouds frozen; 48 frames to converge, then 32 measured frames. {DescribeQuality(gi)}");
+        Line($"GIScene {width}x{height}, static saved view, clouds frozen; 48 frames to converge, then 32 measured frames. {DescribeQuality(gi)}");
         Line("flicker = mean over pixels of temporal std / mean; unstable = pixels with std/mean > 10%; fireflies = pixels whose " +
              "brightest frame exceeds 2x their mean (and 0.02 absolute)");
         float reflections = gi.roughReflections;
         bool probes = gi.screenProbes;
+        int savedStratification = Shader.GetGlobalInt("_GiDebugStratifiedGather");
+        int savedCache = Shader.GetGlobalInt("_DynamicGIDebugCache");
+        int savedTemporalFireflies = Shader.GetGlobalInt("_GiDebugTemporalFireflies");
+        int savedJitter = Shader.GetGlobalInt("_GiDebugFreezeJitter");
+        int savedUpsample = Shader.GetGlobalInt("_GiDebugSpecularUpsample");
+        int savedFireflies = Shader.GetGlobalInt("_GiDebugRejectFireflies");
         try
         {
             FlickerCensus("full image (default settings)", camera, folder, true);
+            Shader.SetGlobalInt("_GiDebugTemporalFireflies", -1);
+            FlickerCensus("full image, temporal spike rejection off", camera, folder, true, "-without-temporal");
+            Shader.SetGlobalInt("_GiDebugTemporalFireflies", savedTemporalFireflies);
+            Shader.SetGlobalInt("_GiDebugSpecularUpsample", 1);
+            FlickerCensus("full image, material-aware reflection upsample", camera, folder, false);
+            Shader.SetGlobalInt("_GiDebugSpecularUpsample", savedUpsample);
+            Shader.SetGlobalInt("_GiDebugRejectFireflies", 1);
+            FlickerCensus("full image, diffuse outlier rejection", camera, folder, false);
+            Shader.SetGlobalInt("_GiDebugRejectFireflies", savedFireflies);
+            Shader.SetGlobalInt("_DynamicGIDebugCache", savedCache | 16);
+            FlickerCensus("full image, secondary cache normal validation", camera, folder, false);
+            Shader.SetGlobalInt("_DynamicGIDebugCache", savedCache);
+            Shader.SetGlobalInt("_GiDebugStratifiedGather", 1);
+            FlickerCensus("full image, stratified diffuse directions", camera, folder, false);
+            Shader.SetGlobalInt("_GiDebugStratifiedGather", savedStratification);
+            Shader.SetGlobalInt("_GiDebugFreezeJitter", 1);
+            FlickerCensus("full image, fixed sample offset", camera, folder, false);
+            Shader.SetGlobalInt("_GiDebugFreezeJitter", savedJitter);
             gi.roughReflections = 0f;
             FlickerCensus("GI reflections off (diffuse GI only)", camera, folder, false);
             gi.roughReflections = reflections;
@@ -299,6 +326,12 @@ internal static partial class GiGapValidation
         }
         finally
         {
+            Shader.SetGlobalInt("_GiDebugStratifiedGather", savedStratification);
+            Shader.SetGlobalInt("_DynamicGIDebugCache", savedCache);
+            Shader.SetGlobalInt("_GiDebugTemporalFireflies", savedTemporalFireflies);
+            Shader.SetGlobalInt("_GiDebugFreezeJitter", savedJitter);
+            Shader.SetGlobalInt("_GiDebugSpecularUpsample", savedUpsample);
+            Shader.SetGlobalInt("_GiDebugRejectFireflies", savedFireflies);
             gi.roughReflections = reflections;
             gi.screenProbes = probes;
             gi.indirectOnly = false;
@@ -332,11 +365,15 @@ internal static partial class GiGapValidation
         return camera;
     }
 
-    private static void FlickerCensus(string label, Camera camera, string folder, bool save)
+    private static void FlickerCensus(string label, Camera camera, string folder, bool save, string suffix = "")
     {
         const int frames = 32;
-        Converge(camera, Converged);
-        int n = Width * Height;
+        // Every profile starts with the same clipmap, temporal history and random sequence.
+        GetMotionRendererFeatures().OfType<DynamicGIRendererFeature>().Single().Create();
+        int width = target.width, height = target.height;
+        for (int frame = 0; frame < Converged; frame++)
+            ReadMotionFrame(camera, width, height, false);
+        int n = width * height;
         var sum = new double[n];
         var squares = new double[n];
         var peak = new float[n];
@@ -344,7 +381,7 @@ internal static partial class GiGapValidation
         var watch = Stopwatch.StartNew();
         for (int f = 0; f < frames; f++)
         {
-            last = Render(camera);
+            last = ReadMotionFrame(camera, width, height, true);
             for (int i = 0; i < n; i++)
             {
                 float l = Lum(last[i]);
@@ -377,8 +414,8 @@ internal static partial class GiGapValidation
         if (save)
         {
             exposure = 0.8f / Mathf.Max(1e-4f, Percentile(last, 0.95f));
-            Write("flicker-heat", heat, false, folder);
-            Write("frame", last.Select(c => new Color(c.r * exposure, c.g * exposure, c.b * exposure)).ToArray(), true, folder);
+            Write("flicker-heat" + suffix, heat, false, folder, width, height);
+            Write("frame" + suffix, last.Select(c => new Color(c.r * exposure, c.g * exposure, c.b * exposure)).ToArray(), true, folder, width, height);
         }
     }
 
@@ -539,23 +576,7 @@ internal static partial class GiGapValidation
                      $"({burst / Mathf.Max(1e-6f, steadyNoise):F1}x)");
             }
 
-            // 7. Moving one small object rebuilds the whole BVH and atlas on the CPU.
-            var mover = scene.GetRootGameObjects().SelectMany(r => r.GetComponentsInChildren<MeshRenderer>())
-                .Where(r => r.enabled && r.gameObject.activeInHierarchy && r.TryGetComponent(out MeshFilter f) &&
-                            f.sharedMesh && f.sharedMesh.isReadable && r.bounds.size.magnitude > 0.2f)
-                .OrderBy(r => r.bounds.size.magnitude).FirstOrDefault();
-            if (mover)
-            {
-                double steady = TimeFrames(camera, 6);
-                var position = mover.transform.position;
-                mover.transform.position = position + Vector3.right * 0.001f;
-                double moved = TimeFrames(camera, 1);
-                float movedNoise = TemporalNoise(camera, 3);
-                mover.transform.position = position;
-                double restored = TimeFrames(camera, 1);
-                Line($"[Dynamic] moving '{mover.name}' by 1 mm: frame {moved:F1} ms, restore {restored:F1} ms vs steady {steady:F1} ms; " +
-                     $"following frame-to-frame |dL|/L = {movedNoise:P2}");
-            }
+            MeasureDynamicTlas(scene, camera, gi);
             MeasureClusters(scene, camera);
             MeasureReference(gi, camera);
             MeasureEmissiveCards(gi, camera);
@@ -566,6 +587,86 @@ internal static partial class GiGapValidation
             gi.intensity = giIntensity;
             gi.roughReflections = roughReflections;
             gi.indirectOnly = indirectOnly;
+        }
+    }
+
+    public static void RunDynamicTlas()
+    {
+        Report.Clear();
+        const string folder = "Artifacts/GiDynamicTlas";
+        Directory.CreateDirectory(folder);
+        var camera = PrepareStaticValidationCamera();
+        var gi = camera.GetComponent<DynamicGlobalIllumination>();
+        var previousTarget = camera.targetTexture;
+        target = new RenderTexture(Width, Height, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+        readback = new Texture2D(Width, Height, TextureFormat.RGBAHalf, false, true);
+        camera.targetTexture = target;
+        try
+        {
+            Converge(camera, Converged);
+            MeasureDynamicTlas(camera.gameObject.scene, camera, gi);
+        }
+        finally
+        {
+            camera.targetTexture = previousTarget;
+            Object.DestroyImmediate(target);
+            Object.DestroyImmediate(readback);
+            File.WriteAllText(Path.Combine(folder, "report.txt"), Report.ToString());
+        }
+        Debug.Log("GI_DYNAMIC_TLAS_OK " + Report);
+    }
+
+    private static void MeasureDynamicTlas(Scene scene, Camera camera, DynamicGlobalIllumination gi)
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var giScene = typeof(DynamicGlobalIllumination).GetField("Scene", flags).GetValue(gi);
+        object Get(string property) => giScene.GetType().GetProperty(property, flags).GetValue(giScene);
+        // Compare TLAS refitting with a full TLAS rebuild while moving the same geometry.
+        var mover = scene.GetRootGameObjects().SelectMany(r => r.GetComponentsInChildren<MeshRenderer>())
+            .Where(r => r.enabled && r.gameObject.activeInHierarchy && r.TryGetComponent(out MeshFilter f) &&
+                        f.sharedMesh && f.sharedMesh.isReadable && r.bounds.size.magnitude > 0.2f)
+            .OrderBy(r => r.bounds.size.magnitude).FirstOrDefault();
+        if (mover)
+        {
+            var position = mover.transform.position;
+            int savedTlasMode = Shader.GetGlobalInt("_GiDebugRebuildTlas");
+            var frameTimes = new double[2, 5];
+            var cpuTimes = new double[2, 5];
+            var steadyTimes = new double[2, 5];
+            try
+            {
+                for (int round = 0; round < frameTimes.GetLength(1); round++)
+                {
+                    for (int variant = 0; variant < frameTimes.GetLength(0); variant++)
+                    {
+                        int mode = (variant + round) & 1;
+                        Shader.SetGlobalInt("_GiDebugRebuildTlas", mode);
+                        steadyTimes[mode, round] = TimeFrames(camera, 6);
+                        mover.transform.position = position + Vector3.right * 0.001f;
+                        frameTimes[mode, round] = TimeFrames(camera, 1);
+                        cpuTimes[mode, round] = Convert.ToDouble(Get("InstanceUpdateMilliseconds"));
+                        if ((Get("LastInstanceUpdateRefit") is true) != (mode == 0))
+                            throw new InvalidOperationException("The TLAS update mode did not match the requested comparison.");
+                        mover.transform.position = position;
+                        Converge(camera, 8);
+                    }
+                }
+            }
+            finally
+            {
+                mover.transform.position = position;
+                Shader.SetGlobalInt("_GiDebugRebuildTlas", savedTlasMode);
+            }
+            double Median(double[,] values, int mode) =>
+                Enumerable.Range(0, values.GetLength(1)).Select(round => values[mode, round]).OrderBy(value => value)
+                    .ElementAt(values.GetLength(1) / 2);
+            for (int mode = 0; mode < frameTimes.GetLength(0); mode++)
+            {
+                double first = Median(frameTimes, mode), steady = Median(steadyTimes, mode);
+                Line($"[Dynamic] moving '{mover.name}' by 1 mm ({(mode == 0 ? "refit" : "rebuild")}): " +
+                     $"median first frame {first:F2} ms, steady {steady:F2} ms ({first / steady:F2}x), " +
+                     $"CPU instance/TLAS update {Median(cpuTimes, mode):F3} ms");
+            }
         }
     }
 
@@ -621,13 +722,17 @@ internal static partial class GiGapValidation
         float reflections = gi.roughReflections;
         int rays = gi.raysPerProbe;
         bool distanceField = gi.distanceFieldTracing;
+        int savedStratification = Shader.GetGlobalInt("_GiDebugStratifiedGather");
         int savedClamp = Shader.GetGlobalInt("_GiDebugHistoryClamp");
+        int savedTemporalFireflies = Shader.GetGlobalInt("_GiDebugTemporalFireflies");
         int savedCache = Shader.GetGlobalInt("_DynamicGIDebugCache");
         float savedNear = gi.nearTraceDistance;
         bool savedIndirect = gi.indirectOnly;
         bool savedReference = gi.referenceMode;
         bool savedReservoir = gi.reservoirSampling;
         int savedReflectionFilter = Shader.GetGlobalInt("_GiDebugReflectionFilter");
+        int savedUpsample = Shader.GetGlobalInt("_GiDebugSpecularUpsample");
+        int savedFireflies = Shader.GetGlobalInt("_GiDebugRejectFireflies");
         float savedReflectionOnly = Shader.GetGlobalFloat("_GiReflectionOnly");
         int savedReuse = Shader.GetGlobalInt("_GiDisableReservoirReuse");
         try
@@ -635,6 +740,15 @@ internal static partial class GiGapValidation
             gi.indirectOnly = true;
             gi.roughReflections = 0f;
             var hybrid = Converge(camera, Converged);
+            Shader.SetGlobalInt("_GiDebugStratifiedGather", 1);
+            var stratifiedHybrid = Converge(camera, Converged);
+            Shader.SetGlobalInt("_GiDebugStratifiedGather", savedStratification);
+            Shader.SetGlobalInt("_GiDebugTemporalFireflies", -1);
+            var hybridWithoutTemporalRejection = Converge(camera, Converged);
+            Shader.SetGlobalInt("_GiDebugTemporalFireflies", savedTemporalFireflies);
+            Shader.SetGlobalInt("_GiDebugRejectFireflies", 1);
+            var diffuseWithoutOutliers = Converge(camera, Converged);
+            Shader.SetGlobalInt("_GiDebugRejectFireflies", savedFireflies);
             Shader.SetGlobalInt("_GiDebugHistoryClamp", 3);
             var linearClamp = Converge(camera, Converged);
             float linearClampNoise = TemporalNoise(camera, 6);
@@ -661,6 +775,9 @@ internal static partial class GiGapValidation
                  $"residual noise between 320 and 480 frames: {noise:P2}");
             reference = half;
             Report2("hybrid", hybrid, reference);
+            Report2("hybrid with stratified diffuse directions", stratifiedHybrid, reference);
+            Report2("hybrid without temporal spike rejection", hybridWithoutTemporalRejection, reference);
+            Report2("hybrid with diffuse outlier rejection", diffuseWithoutOutliers, reference);
             Report2($"hybrid with linear history clamp (temporal {linearClampNoise:P2})", linearClamp, reference);
             Report2($"hybrid without history clamp (temporal {noClampNoise:P2})", noClamp, reference);
             Report2($"hybrid with tone-mapped history clamp (temporal {mappedClampNoise:P2})", mappedClamp, reference);
@@ -685,6 +802,9 @@ internal static partial class GiGapValidation
             gi.raysPerProbe = rays;
             gi.roughReflections = 1f;
             var hybridSpecular = Converge(camera, Converged);
+            Shader.SetGlobalInt("_GiDebugSpecularUpsample", 1);
+            var materialAwareSpecular = Converge(camera, Converged);
+            Shader.SetGlobalInt("_GiDebugSpecularUpsample", savedUpsample);
             Shader.SetGlobalInt("_GiDebugReflectionFilter", 1);
             var filteredSpecular = Converge(camera, Converged);
             Shader.SetGlobalInt("_GiDebugReflectionFilter", savedReflectionFilter);
@@ -695,6 +815,7 @@ internal static partial class GiGapValidation
             gi.raysPerProbe = rays;
             Save("23-reference-with-reflections", referenceSpecular, exposure);
             Report2("hybrid with reflections", hybridSpecular, referenceSpecular);
+            Report2("hybrid with material-aware reflection upsample", materialAwareSpecular, referenceSpecular);
             Report2("hybrid with hit-distance reflection filter", filteredSpecular, referenceSpecular);
             var specularOnly = Difference(referenceSpecular, reference);
             var hybridSpecularOnly = Difference(hybridSpecular, hybrid);
@@ -738,7 +859,9 @@ internal static partial class GiGapValidation
             foreach (var (label, nearDistance, flags) in new[] {
                 ("BVH-only rays, screen+volume cache", 45f, 0), ("BVH-only rays, no cache", 45f, 3),
                 ("BVH-only rays, screen cache only", 45f, 2), ("BVH-only rays, volume cache only", 45f, 1),
-                ("default cones, no cache", near, 3) })
+                ("default cones, no cache", near, 3),
+                ("default cones, cached near-hit shading", near, 4),
+                ("default cones, secondary cache normal validation", near, 16) })
             {
                 gi.nearTraceDistance = nearDistance;
                 Shader.SetGlobalInt("_DynamicGIDebugCache", flags);
@@ -766,11 +889,15 @@ internal static partial class GiGapValidation
         }
         finally
         {
+            Shader.SetGlobalInt("_GiDebugStratifiedGather", savedStratification);
             Shader.SetGlobalInt("_GiDebugHistoryClamp", savedClamp);
+            Shader.SetGlobalInt("_GiDebugTemporalFireflies", savedTemporalFireflies);
             Shader.SetGlobalInt("_GiDisableReservoirReuse", savedReuse);
             Shader.SetGlobalInt("_GiDebugReflectionFilter", savedReflectionFilter);
             Shader.SetGlobalFloat("_GiReflectionOnly", savedReflectionOnly);
             gi.reservoirSampling = savedReservoir;
+            Shader.SetGlobalInt("_GiDebugRejectFireflies", savedFireflies);
+            Shader.SetGlobalInt("_GiDebugSpecularUpsample", savedUpsample);
             Shader.SetGlobalInt("_DynamicGIDebugCache", savedCache);
             gi.nearTraceDistance = savedNear;
             gi.referenceMode = savedReference;
@@ -1221,9 +1348,10 @@ internal static partial class GiGapValidation
         Write(name, pixels, false);
     }
 
-    private static void Write(string name, Color[] pixels, bool gamma = true, string folder = Folder)
+    private static void Write(string name, Color[] pixels, bool gamma = true, string folder = Folder,
+        int width = Width, int height = Height)
     {
-        var output = new Texture2D(Width, Height, TextureFormat.RGB24, false);
+        var output = new Texture2D(width, height, TextureFormat.RGB24, false);
         try
         {
             output.SetPixels32(pixels.Select(c => (Color32)(gamma
@@ -1242,7 +1370,8 @@ internal static partial class GiGapValidation
     private static string DescribeQuality(DynamicGlobalIllumination gi) =>
         $"quality={(gi.useQualityPreset ? gi.quality.ToString() : "Custom")} rays={gi.EffectiveRayCount} " +
         $"spacing540={gi.EffectiveSpacing(960, 540)} spacing1080={gi.EffectiveSpacing(1920, 1080)} " +
-        $"protect={gi.protectProbeResolution} volume={gi.EffectiveVolumeResolution}x{gi.volumeLevels}";
+        $"protect={gi.protectProbeResolution} volume={gi.EffectiveVolumeResolution}x{gi.volumeLevels} " +
+        $"bakedSky={(gi.useBakedDiffuseSky ? gi.bakedSkyBlend.ToString("P0") : "off")}";
 
     private static void Line(string text) => Report.AppendLine(text);
 }

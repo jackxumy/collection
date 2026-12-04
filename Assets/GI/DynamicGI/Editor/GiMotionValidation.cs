@@ -22,7 +22,22 @@ internal static partial class GiGapValidation
 
     public static void RunQualityMotion() => RunMotionCore(true, false);
 
-    private static void RunMotionCore(bool qualitySweep, bool useSavedPose)
+    public static void RunWorldCacheMotion()
+    {
+        int previous = Shader.GetGlobalInt("_DynamicGIDebugCache");
+        try
+        {
+            // Keep the secondary radiance cache independent of the camera's previous visible region.
+            Shader.SetGlobalInt("_DynamicGIDebugCache", previous | 1);
+            RunMotionCore(false, true, "Artifacts/GiMotion/world-cache.txt");
+        }
+        finally
+        {
+            Shader.SetGlobalInt("_DynamicGIDebugCache", previous);
+        }
+    }
+
+    private static void RunMotionCore(bool qualitySweep, bool useSavedPose, string reportPath = null)
     {
         Report.Clear();
         string folder = Path.Combine("Artifacts/GiMotion", DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
@@ -53,11 +68,12 @@ internal static partial class GiGapValidation
                     gi.protectProbeResolution = false;
                 }
                 Line($"GI settings: {DescribeQuality(gi)} intensity={gi.intensity} bounces={gi.bounces} " +
-                     $"near={gi.nearTraceDistance} roughReflections={gi.roughReflections} screenProbes={gi.screenProbes}");
+                     $"near={gi.nearTraceDistance} roughReflections={gi.roughReflections} screenProbes={gi.screenProbes} " +
+                     $"cacheDebug={Shader.GetGlobalInt("_DynamicGIDebugCache")}");
                 MeasureMotionResolution(camera, gi, feature, clouds, start, 960, 540, qualitySweep ? null : folder);
                 MeasureMotionResolution(camera, gi, feature, clouds, start, 1920, 1080, qualitySweep ? null : folder);
             }
-            File.WriteAllText(qualitySweep ? "Artifacts/GiMotion/qualities.txt" : useSavedPose ? "Artifacts/GiMotion/report.txt" : "Artifacts/GiMotion/interior.txt", Report.ToString());
+            File.WriteAllText(reportPath ?? (qualitySweep ? "Artifacts/GiMotion/qualities.txt" : useSavedPose ? "Artifacts/GiMotion/report.txt" : "Artifacts/GiMotion/interior.txt"), Report.ToString());
         }
         finally
         {
@@ -152,12 +168,8 @@ internal static partial class GiGapValidation
                 Line($"  incremental recenterings={incremental}, mean luminance change on rebuilds: {string.Join(", ", rebuildFrames)}");
                 for (int i = 0; i < MotionCheckpoints.Length; i++)
                 {
-                    feature.Create();
                     int frame = MotionCheckpoints[i];
-                    SetMotionPose(camera, start, frame);
-                    for (int f = 0; f < 63; f++)
-                        ReadMotionFrame(camera, width, height, false);
-                    var reference = ReadMotionFrame(camera, width, height, true);
+                    var reference = CaptureMotionReference(camera, feature, start, frame, width, height);
                     var next = ReadMotionFrame(camera, width, height, true);
                     geometry = indirect ? surfaces[i] : Enumerable.Repeat(true, width * height).ToArray();
                     geometryCount = geometry.Count(value => value);
@@ -194,6 +206,16 @@ internal static partial class GiGapValidation
             target = null;
             readback = null;
         }
+    }
+
+    private static Color[] CaptureMotionReference(Camera camera, DynamicGIRendererFeature feature, Pose start,
+        int frame, int width, int height)
+    {
+        feature.Create();
+        SetMotionPose(camera, start, frame);
+        for (int f = 0; f < 63; f++)
+            ReadMotionFrame(camera, width, height, false);
+        return ReadMotionFrame(camera, width, height, true);
     }
 
     private static Color[] MakeBlockinessControl(Color[] image, int width, int height, int spacing)

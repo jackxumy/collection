@@ -58,6 +58,34 @@ namespace Collection.Lighting
             return nodes;
         }
 
+        internal static void Refit(Node[] nodes, int[] order, IReadOnlyList<Vector3> minimum, IReadOnlyList<Vector3> maximum)
+        {
+            Vector3 padding = Vector3.one * 1e-4f;
+            for (int index = nodes.Length - 1; index >= 0; index--)
+            {
+                ref Node node = ref nodes[index];
+                if (node.count >= 0)
+                {
+                    Box bounds = Box.Empty;
+                    for (int item = node.first; item < node.first + node.count; item++)
+                    {
+                        int primitive = order[item];
+                        bounds.min = Vector3.Min(bounds.min, minimum[primitive]);
+                        bounds.max = Vector3.Max(bounds.max, maximum[primitive]);
+                    }
+                    node.min = bounds.min - padding;
+                    node.max = bounds.max + padding;
+                }
+                else
+                {
+                    Node left = nodes[index + 1];
+                    Node right = nodes[left.count < 0 ? -left.count : index + 2];
+                    node.min = Vector3.Min(left.min, right.min);
+                    node.max = Vector3.Max(left.max, right.max);
+                }
+            }
+        }
+
         private static void BuildRange(Vector3[] lo, Vector3[] hi, Vector3[] centers, int[] order, List<Node> nodes,
             int start, int count, Box[] binBoxes, int[] binCounts, float[] rightAreas, int depth)
         {

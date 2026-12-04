@@ -308,7 +308,7 @@ float3 PreviousIrradiance(float3 position, float3 normal, float voxel, inout uin
         float3 direction = GiHemisphere(normal, state);
         float visibility;
         float4 hit = GiVolumeTrace(position, direction, 1.5 * voxel, _DynamicGIDistance, 4.0, visibility);
-        sum += hit.a > 0.5 ? hit.rgb : visibility * GiSky(direction);
+        sum += hit.a > 0.5 ? hit.rgb : visibility * GiDiffuseSky(direction);
     }
     return sum * 0.25;
 }
@@ -466,7 +466,7 @@ void Inject(uint3 id : SV_DispatchThreadID)
         return;
     }
     float voxel = _GiVolumeLevels[level].w;
-    uint state = GiHash(entry.voxel * 2654435761u ^ (uint)_DynamicGIFrame * 0x9e3779b9u);
+    uint state = GiHash(entry.voxel * 2654435761u ^ GiRandomFrame() * 0x9e3779b9u);
     // Low blend: far-field rays read this cache, so its noise would otherwise survive the screen filters.
     float blend = _GiHasPrevious != 0 ? 0.15 : 1.0;
     float4 front = 0.0, back = 0.0;

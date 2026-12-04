@@ -56,11 +56,19 @@ struct GiLightingSamples
 float3 GiTraceReflection(float3 origin, float3 direction, float roughness, inout uint state, out float distanceToHit)
 {
     float alpha = roughness * roughness;
-    return GiHybridRay(origin, direction, max(0.03, 0.6 * alpha), roughness * 6.0, alpha < 0.05, state, distanceToHit);
+    return GiHybridRay(origin, direction, max(0.03, 0.6 * alpha), roughness * 6.0, alpha < 0.05, state, distanceToHit, true);
 }
 
-float3 GiGatherHemisphere(float3 normal, inout uint state, int ray)
+float3 GiGatherHemisphere(float3 normal, inout uint state, int ray, float2 rotation)
 {
+    if (_GiStratifiedGather != 0)
+    {
+        // Stratify the azimuth and decorrelate its pairing with the radial coordinate.
+        float u = frac(rotation.x + ray * 0.61803399);
+        float phi = frac(rotation.y + (ray + GiRandom(state)) / _DynamicGIRays) * TWO_PI;
+        float3x3 basis = GiBasis(normal);
+        return sqrt(u) * (basis[0] * cos(phi) + basis[1] * sin(phi)) + sqrt(1.0 - u) * normal;
+    }
     #if defined(GI_GATHER_DIRECTION_BUCKETS)
     if (_GiGatherBuckets != 0)
     {
@@ -92,7 +100,7 @@ GiLightingSamples GiGatherLighting(uint2 pixel, float2 sampleUv, float3 position
         irradiance = 0.0;
     // Lift the depth-reconstructed point off its surface; reconstruction error grows with distance.
     position += normal * (0.002 + depth * 0.0015);
-    uint state = GiHash(pixel.x + pixel.y * 65537u + (uint)_DynamicGIFrame * 14243u);
+    uint state = GiHash(pixel.x + pixel.y * 65537u + GiRandomFrame() * 14243u);
     float roughness = 1.0 - smoothness;
     float3 specular;
     if (!GI_REFERENCE && _DynamicGIVolumeEnabled > 0.5)
@@ -102,8 +110,11 @@ GiLightingSamples GiGatherLighting(uint2 pixel, float2 sampleUv, float3 position
         {
             // Per-pixel fallback: each cosine-distributed cone covers 1/N of the hemisphere.
             float tanHalfAngle = clamp(1.3 * rsqrt((float)_DynamicGIRays), 0.3, 0.9);
+            float2 rotation = 0.0;
+            if (_GiStratifiedGather != 0)
+                rotation = float2(GiRandom(state), GiRandom(state));
             [loop] for (int i = 0; i < _DynamicGIRays; ++i)
-                irradiance += GiHybridRay(origin, GiGatherHemisphere(normal, state, i), tanHalfAngle, 1.0, false, state);
+                irradiance += GiHybridRay(origin, GiGatherHemisphere(normal, state, i, rotation), tanHalfAngle, 1.0, false, state);
             irradiance /= _DynamicGIRays;
         }
         specular = irradiance;

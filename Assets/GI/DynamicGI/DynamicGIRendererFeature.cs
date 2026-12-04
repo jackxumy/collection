@@ -13,6 +13,11 @@ namespace Collection.Lighting
         // Uniform, not a keyword: see LtcAreaLighting.hlsl.
         internal static readonly int EnabledId = Shader.PropertyToID("_DynamicGIEnabled");
         [SerializeField] private Shader shader;
+#if UNITY_EDITOR
+        public static RenderTexture HistoryInspection;
+        public static RenderTexture[] SupportInspection;
+        public static ComputeBuffer HitCounts;
+#endif
         private Material material;
         private GiPass pass;
         private KeywordPass disable;
@@ -39,9 +44,26 @@ namespace Collection.Lighting
 
         public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData renderingData)
         {
+            var camera = renderingData.cameraData.camera;
+            camera.TryGetComponent(out DynamicGlobalIllumination bakeSettings);
+            if (!bakeSettings && camera.cameraType == CameraType.SceneView)
+            {
+                var mainCamera = Camera.main;
+                if (mainCamera && mainCamera.gameObject.scene == UnityEngine.SceneManagement.SceneManager.GetActiveScene())
+                    mainCamera.TryGetComponent(out bakeSettings);
+            }
+            bool hasBakedDiffuse = bakeSettings && bakeSettings.HasBakedDiffuseSky;
+            Shader.SetGlobalInt("_GiApplyBakedSky", hasBakedDiffuse ? 1 : 0);
+            if (hasBakedDiffuse)
+            {
+                Shader.SetGlobalVector("_GiBakedSkyColor", (Vector4)bakeSettings.GetBakedSkyColor());
+                Shader.SetGlobalFloat("_GiBakedSkyIntensity", bakeSettings.bakedSkyIntensity);
+                Shader.SetGlobalFloat("_GiBakedSkyBlend", Mathf.Clamp01(bakeSettings.bakedSkyBlend));
+            }
             if (pass != null && GetSettings(renderingData.cameraData, out var settings))
             {
                 pass.Settings = settings;
+                pass.BakedDiffuseSky = hasBakedDiffuse;
                 renderer.EnqueuePass(pass);
                 renderer.EnqueuePass(disable);
             }
@@ -95,7 +117,7 @@ namespace Collection.Lighting
             private RTHandle sampleOffset, objectMotion;
             private ComputeShader gatherCompute;
             private bool gatherComputeUnavailable;
-            private int gatherKernel, candidateKernel = -1, resampleKernel = -1, gatherDispatches;
+            private int gatherKernel, gatherDirectKernel = -1, candidateKernel = -1, resampleKernel = -1, gatherDispatches;
             private GraphicsBuffer candidates;
             private readonly GraphicsBuffer[] reservoirs = new GraphicsBuffer[2];
             private readonly RenderTargetIdentifier[] resolveTargets = new RenderTargetIdentifier[4];
@@ -110,11 +132,12 @@ namespace Collection.Lighting
             private Camera historyCamera;
             private Matrix4x4 historyVP, historyView;
             private Vector3 historyPosition;
-            private int geometryRevision, frame, previousConfiguration;
+            private int geometryRevision, lightingRevision, lastLightingChange, frame, previousConfiguration;
             private bool historyValid;
             private int write;
             private int motionDraws;
             internal DynamicGlobalIllumination Settings { private get; set; }
+            internal bool BakedDiffuseSky { private get; set; }
 
             private GiVolume volume;
             private bool volumeFailed;
@@ -163,7 +186,7 @@ namespace Collection.Lighting
                 try
                 {
                     commands.SetGlobalFloat(EnabledId, 0f);
-                    if (!Settings.Scene.Bind(commands, camera))
+                    if (!Settings.Scene.Bind(commands, camera, Settings.referenceMode))
                     {
                         historyValid = false;
                         fullHistoryValid = false;
@@ -247,6 +270,7 @@ namespace Collection.Lighting
                         ReleaseReservoirs();
                     bool filterReflections = jitter && distanceField && (Settings.filterReflectionHitDistance || Shader.GetGlobalInt("_GiDebugReflectionFilter") != 0) &&
                         SystemInfo.IsFormatSupported(GraphicsFormat.R16G16B16A16_SFloat, FormatUsage.Render);
+                    bool stratifiedGather = !reference && Shader.GetGlobalInt("_GiDebugStratifiedGather") != 0;
                     bool directionBuckets = Shader.GetGlobalInt("_GiEnableDirectionBuckets") != 0;
                     var gatherDescriptor = descriptor;
                     gatherDescriptor.enableRandomWrite = computeGather;
@@ -257,20 +281,29 @@ namespace Collection.Lighting
                         gatherDescriptor.graphicsFormat = (computeGather || filterReflections) ? GraphicsFormat.R16G16B16A16_SFloat : GraphicsFormat.R16G16_UNorm;
                         resized |= RenderingUtils.ReAllocateIfNeeded(ref sampleOffset, gatherDescriptor, name: "_DynamicGISampleOffset");
                     }
+                    float bakedDiffuseSky = BakedDiffuseSky ? Mathf.Clamp01(Settings.bakedSkyBlend) : 0f;
                     bool emitterCards = !reference && Shader.GetGlobalInt("_GiDisableEmitterCards") == 0;
                     int cacheDebug = reference ? 0 : Shader.GetGlobalInt("_DynamicGIDebugCache");
                     int worldDebug = screenProbes ? Shader.GetGlobalInt("_GiWorldDebug") : 0;
                     int clampMode = reference ? 0 : Shader.GetGlobalInt("_GiDebugHistoryClamp");
                     if (!reference && clampMode == 0 && Settings.toneMappedHistory)
                         clampMode = 2;
+                    bool validateCacheNormal = geometryHistory && (cacheDebug & 16) != 0;
+                    bool temporalFireflies = !reference && Shader.GetGlobalInt("_GiDebugTemporalFireflies") >= 0;
+                    bool freezeJitter = jitter && Shader.GetGlobalInt("_GiDebugFreezeJitter") != 0;
+                    bool rejectFireflies = !reference && Shader.GetGlobalInt("_GiDebugRejectFireflies") != 0;
+                    bool specularUpsample = !reference && Shader.GetGlobalInt("_GiDebugSpecularUpsample") != 0;
                     bool ignoreObjectMotion = Shader.GetGlobalInt("_GiIgnoreObjectMotion") != 0;
+                    bool motionSpike = !reference && Shader.GetGlobalInt("_GiDebugMotionSpike") != 0;
+                    bool fallbackBox = !reference && Shader.GetGlobalInt("_GiDebugFallbackBox") != 0;
+                    int seedOffset = reference ? 0 : Shader.GetGlobalInt("_GiDebugSeedOffset");
                     int configuration = ((bounces, traceDistance, Settings.screenTraces, distanceField, reference, reflections),
                         (jitter, computeGather, computeGather && directionBuckets, geometryHistory, ignoreObjectMotion, spacing,
                             skip, Settings.EffectiveRayCount, Settings.quality, Settings.useQualityPreset, Settings.protectProbeResolution,
-                            cacheDebug, worldDebug, clampMode, reservoir, reservoir ? reuse : 0, filterReflections),
-                        (Settings.EffectiveVolumeResolution, Settings.volumeLevels, Settings.volumeExtent, Settings.nearTraceDistance, emitterCards),
+                            cacheDebug, worldDebug, clampMode, reservoir, reservoir ? reuse : 0, filterReflections, specularUpsample, rejectFireflies, freezeJitter, temporalFireflies, stratifiedGather),
+                        (Settings.EffectiveVolumeResolution, Settings.volumeLevels, Settings.volumeExtent, Settings.nearTraceDistance, emitterCards, bakedDiffuseSky),
                         (screenProbes, Settings.screenProbeSpacing, Settings.importanceSampling, Settings.probeSpatialFilter, Settings.adaptiveProbes),
-                        (Settings.worldProbes, Settings.worldProbeSpacing, Settings.worldProbeResolution, Settings.worldProbeLevels)).GetHashCode();
+                        (Settings.worldProbes, Settings.worldProbeSpacing, Settings.worldProbeResolution, Settings.worldProbeLevels), seedOffset, fallbackBox, motionSpike).GetHashCode();
                     // Lighting edits keep the history: the variance clamp re-converges without a noise burst.
                     bool useHistory = !resized && historyValid && historyCamera == camera && previousConfiguration == configuration &&
                         geometryRevision == Settings.Scene.Revision;
@@ -281,23 +314,40 @@ namespace Collection.Lighting
                     {
                         if (distanceField)
                             volume.Update(commands, Settings.Scene, camera, Settings.EffectiveVolumeResolution, Settings.volumeLevels,
-                                Settings.volumeExtent, frame, traceDistance, (skip & 1) != 0, emitterCards);
+                                Settings.volumeExtent, frame, seedOffset, traceDistance, (skip & 1) != 0, emitterCards, bakedDiffuseSky);
                         commands.SetGlobalFloat("_DynamicGIVolumeEnabled", distanceField ? 1f : 0f);
                         CoreUtils.SetKeyword(material, "DYNAMIC_GI_REFERENCE", reference);
                         CoreUtils.SetKeyword(material, "DYNAMIC_GI_GEOMETRY_HISTORY", geometryHistory);
                         bool staticView = viewProjection == historyVP;
                         bool movingObjects = Settings.Scene.MovedMeshes.Count != 0;
+                        bool stableLighting = lightingRevision == Settings.Scene.LightingRevision;
+                        if (bakedDiffuseSky > 0f)
+                        {
+                            if (!stableLighting)
+                                lastLightingChange = frame;
+                            stableLighting = frame - lastLightingChange >= 8;
+                        }
+                        commands.SetGlobalFloat("_GiMotionSpike", motionSpike && !staticView && geometryHistory &&
+                            temporalFireflies && useHistory && stableLighting && !movingObjects ? 1f : 0f);
+                        commands.SetGlobalFloat("_GiTemporalFireflies",
+                            temporalFireflies && useHistory && staticView && stableLighting && !movingObjects ? 1f : 0f);
                         bool geometryFilter = geometryHistory && (!staticView || movingObjects);
                         commands.SetGlobalFloat("_GiGeometryHistory", geometryFilter ? 1f : 0f);
+                        commands.SetGlobalFloat("_GiSpecularUpsample", specularUpsample ? 1f : 0f);
+                        commands.SetGlobalFloat("_GiFireflyRejection", rejectFireflies ? 1f : 0f);
                         commands.SetGlobalInt("_GiSkipStage", skip);
+                        commands.SetGlobalFloat("_GiBakedDiffuseSky", bakedDiffuseSky);
+                        commands.SetGlobalInt("_GiStratifiedGather", stratifiedGather ? 1 : 0);
                         commands.SetGlobalInt("_GiHistoryClampMode", clampMode);
                         commands.SetGlobalFloat("_GiReflectionFilter", filterReflections ? 1f : 0f);
                         commands.SetGlobalFloat("_DynamicGINearDistance", Mathf.Max(0.1f, Settings.nearTraceDistance));
-                        int sequence = frame % 16 + 1;
+                        int sequence = freezeJitter ? 1 : frame % 16 + 1;
                         var jitterOffset = new Vector4(Mathf.Floor(RadicalInverse(sequence, 2) * spacing),
                             Mathf.Floor(RadicalInverse(sequence, 3) * spacing), spacing, jitter ? 1f : 0f);
                         commands.SetGlobalVector("_DynamicGIJitter", jitterOffset);
                         commands.SetGlobalInt("_DynamicGIFrame", frame++);
+                        commands.SetGlobalInt("_GiSeedOffset", seedOffset);
+                        commands.SetGlobalInt("_GiFallbackBox", fallbackBox ? 1 : 0);
                         commands.SetGlobalInt("_DynamicGIBounces", bounces);
                         commands.SetGlobalInt("_DynamicGIRays", Settings.EffectiveRayCount);
                         commands.SetGlobalFloat("_DynamicGIDistance", traceDistance);
@@ -311,6 +361,8 @@ namespace Collection.Lighting
                         commands.SetGlobalMatrix("_DynamicGIPreviousView", historyView);
                         commands.SetGlobalVector("_DynamicGIPreviousCamera", historyPosition);
                         commands.SetGlobalFloat("_DynamicGIUseHistory", useHistory ? 1f : 0f);
+                        commands.SetGlobalInt("_GiValidateCacheNormal", validateCacheNormal ? 1 : 0);
+                        commands.SetGlobalTexture("_GiPreviousNormal", (geometryHistory ? historyNormal[previous] : history[previous]).nameID);
                         commands.SetGlobalFloat("_DynamicGIStaticView", staticView ? 1f : 0f);
                         commands.SetGlobalTexture(History, history[previous].nameID);
                         commands.SetGlobalTexture(HistorySpecular, historySpecular[previous].nameID);
@@ -337,10 +389,14 @@ namespace Collection.Lighting
                                 position = geometryPosition.nameID,
                                 normal = geometryNormal.nameID,
                                 history = history[previous].nameID,
+                                historyNormal = (geometryHistory ? historyNormal[previous] : history[previous]).nameID,
+                                validateCacheNormal = validateCacheNormal,
+                                bakedDiffuseSky = bakedDiffuseSky,
                                 width = full.width,
                                 height = full.height,
                                 tile = Settings.screenProbeSpacing,
                                 frame = frame,
+                                seedOffset = seedOffset,
                                 debugCache = cacheDebug,
                                 worldDebug = worldDebug,
                                 traceDistance = traceDistance,
@@ -365,7 +421,7 @@ namespace Collection.Lighting
                         if (computeGather)
                         {
                             DispatchGather(commands, camera, view, viewProjection, descriptor, full, jitterOffset, traceDistance,
-                                reflections, bounces, useHistory, previous, directionBuckets, skip, reservoir, reuse);
+                                reflections, bounces, useHistory, previous, directionBuckets, skip, reservoir, reuse, validateCacheNormal, stratifiedGather, bakedDiffuseSky, seedOffset);
                             commands.SetGlobalTexture(SampleOffset, sampleOffset.nameID);
                         }
                         else if (jitter)
@@ -386,7 +442,6 @@ namespace Collection.Lighting
                         commands.SetGlobalTexture(ProbeSpecular, samplesSpecular.nameID);
                         if (geometryHistory)
                         {
-                            commands.SetGlobalTexture("_GiPreviousNormal", historyNormal[previous].nameID);
                             commands.SetGlobalTexture("_GiPreviousMoments", historyMoments[previous].nameID);
                             resolveTargets[0] = history[current].nameID;
                             resolveTargets[1] = historySpecular[current].nameID;
@@ -418,6 +473,15 @@ namespace Collection.Lighting
                         {
                             Bind(commands, fullDiffuse, fullSpecular);
                             CoreUtils.DrawFullScreen(commands, material, shaderPassId: 4);
+#if UNITY_EDITOR
+                            if (!reference && HistoryInspection)
+                            {
+                                commands.SetRenderTarget(HistoryInspection);
+                                commands.SetGlobalInt("_GiInspectHistory", 1);
+                                CoreUtils.DrawFullScreen(commands, material, shaderPassId: 4);
+                                commands.SetGlobalInt("_GiInspectHistory", 0);
+                            }
+#endif
                         }
                         commands.SetGlobalTexture(DiffuseFull, fullDiffuse.nameID);
                         commands.SetGlobalTexture(SpecularFull, fullSpecular.nameID);
@@ -440,6 +504,7 @@ namespace Collection.Lighting
                     historyPosition = camera.transform.position;
                     previousConfiguration = configuration;
                     geometryRevision = Settings.Scene.Revision;
+                    lightingRevision = Settings.Scene.LightingRevision;
                     historyValid = true;
                 }
                 finally
@@ -467,6 +532,7 @@ namespace Collection.Lighting
                 gatherKernel = gatherCompute.FindKernel("Gather");
                 if (gatherCompute.IsSupported(gatherKernel))
                 {
+                    gatherDirectKernel = FindSupportedKernel(gatherCompute, "GatherDirect");
                     candidateKernel = FindSupportedKernel(gatherCompute, "GatherCandidates");
                     resampleKernel = FindSupportedKernel(gatherCompute, "Resample");
                     return true;
@@ -507,11 +573,12 @@ namespace Collection.Lighting
 
             private void DispatchGather(CommandBuffer commands, Camera camera, Matrix4x4 view, Matrix4x4 viewProjection,
                 RenderTextureDescriptor probe, RenderTextureDescriptor full, Vector4 jitter, float traceDistance, float reflections,
-                int bounces, bool useHistory, int previous, bool directionBuckets, int skip, bool reservoir, int reuse)
+                int bounces, bool useHistory, int previous, bool directionBuckets, int skip, bool reservoir, int reuse, bool validateCacheNormal, bool stratifiedGather, float bakedDiffuseSky, int seedOffset)
             {
                 var scene = Settings.Scene;
                 var compute = gatherCompute;
-                int kernel = reservoir ? candidateKernel : gatherKernel;
+                int kernel = reservoir ? candidateKernel :
+                    !Settings.screenTraces && gatherDirectKernel >= 0 ? gatherDirectKernel : gatherKernel;
                 GiVolume.BindScene(commands, compute, scene, kernel);
                 volume.BindRead(commands, compute, kernel);
                 commands.SetComputeVectorArrayParam(compute, "_GiVolumeLevels", volume.Levels);
@@ -527,6 +594,7 @@ namespace Collection.Lighting
                 commands.SetComputeFloatParam(compute, "_DynamicGINearDistance", Mathf.Max(0.1f, Settings.nearTraceDistance));
                 commands.SetComputeFloatParam(compute, "_DynamicGIVolumeEnabled", 1f);
                 commands.SetComputeIntParam(compute, "_DynamicGIFrame", frame - 1);
+                commands.SetComputeIntParam(compute, "_GiSeedOffset", seedOffset);
                 commands.SetComputeIntParam(compute, "_DynamicGIBounces", bounces);
                 commands.SetComputeIntParam(compute, "_DynamicGIRays", Settings.EffectiveRayCount);
                 commands.SetComputeFloatParam(compute, "_DynamicGIRoughReflections", reflections);
@@ -537,6 +605,9 @@ namespace Collection.Lighting
                 commands.SetComputeMatrixParam(compute, "_DynamicGIPreviousVP", historyVP);
                 commands.SetComputeVectorParam(compute, "_DynamicGIPreviousCamera", historyPosition);
                 commands.SetComputeTextureParam(compute, kernel, "_DynamicGIHistory", history[previous].nameID);
+                commands.SetComputeIntParam(compute, "_GiValidateCacheNormal", validateCacheNormal ? 1 : 0);
+                commands.SetComputeTextureParam(compute, kernel, "_GiPreviousNormal",
+                    (supportsGeometryHistory ? historyNormal[previous] : history[previous]).nameID);
                 commands.SetComputeMatrixParam(compute, "_GiGatherView", view);
                 commands.SetComputeMatrixParam(compute, "_GiGatherViewProjection", viewProjection);
                 commands.SetComputeVectorParam(compute, "_GiGatherCamera", camera.transform.position);
@@ -545,6 +616,8 @@ namespace Collection.Lighting
                 commands.SetComputeVectorParam(compute, "_DynamicGIJitter", jitter);
                 commands.SetComputeIntParam(compute, "_GiGatherBuckets", directionBuckets ? 1 : 0);
                 commands.SetComputeIntParam(compute, "_GiSkipStage", skip);
+                commands.SetComputeIntParam(compute, "_GiStratifiedGather", stratifiedGather ? 1 : 0);
+                commands.SetComputeFloatParam(compute, "_GiBakedDiffuseSky", bakedDiffuseSky);
                 commands.SetComputeTextureParam(compute, kernel, "_GiGatherPosition", geometryPosition.nameID);
                 commands.SetComputeTextureParam(compute, kernel, "_GiGatherNormals", geometryNormal.nameID);
                 commands.SetComputeTextureParam(compute, kernel, "_GiGatherDiffuse", samples.nameID);
@@ -553,7 +626,18 @@ namespace Collection.Lighting
                 int x = (probe.width + 7) / 8, y = (probe.height + 7) / 8;
                 if (reservoir)
                     commands.SetComputeBufferParam(compute, kernel, "_GiCandidatesWrite", candidates);
+#if UNITY_EDITOR
+                if (HitCounts != null)
+                {
+                    commands.EnableShaderKeyword("GI_INSPECT_SDF");
+                    commands.SetComputeBufferParam(compute, kernel, "_GiHitCounts", HitCounts);
+                }
+#endif
                 commands.DispatchCompute(compute, kernel, x, y, 1);
+#if UNITY_EDITOR
+                if (HitCounts != null)
+                    commands.DisableShaderKeyword("GI_INSPECT_SDF");
+#endif
                 if (reservoir)
                 {
                     commands.SetComputeIntParam(compute, "_GiReservoirReuse", reuse);
@@ -613,6 +697,15 @@ namespace Collection.Lighting
                     commands.SetGlobalTexture("_GiAtrousVariance", filteredVariance[1 - destination].nameID);
                     Bind(commands, filteredDiffuse[destination], filteredVariance[destination]);
                     CoreUtils.DrawFullScreen(commands, material, shaderPassId: 6);
+#if UNITY_EDITOR
+                    if (SupportInspection != null)
+                    {
+                        commands.SetRenderTarget(SupportInspection[i]);
+                        commands.SetGlobalInt("_GiInspectSupport", 1);
+                        CoreUtils.DrawFullScreen(commands, material, shaderPassId: 6);
+                        commands.SetGlobalInt("_GiInspectSupport", 0);
+                    }
+#endif
                     source = filteredDiffuse[destination];
                 }
                 commands.SetGlobalTexture("_GiAtrousVariance", filteredVariance[0].nameID);

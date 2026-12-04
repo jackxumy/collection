@@ -303,7 +303,7 @@ namespace Collection.Lighting
                 var area = lamp.Area;
                 area.enabled = GUILayout.Toggle(area.enabled, "启用面光源");
                 float currentIntensity = area.PointEquivalentIntensity;
-                float intensity = Slider("灯光强度", currentIntensity, 0f, Mathf.Max(24f, currentIntensity));
+                float intensity = Slider("灯光强度（1 米基准）", currentIntensity, 0f, Mathf.Max(24f, currentIntensity));
                 float range = Slider("照射范围（米）", area.Range, 0.1f, 30f);
                 float width = Slider("面光源宽度（米）", area.Size.x, 0.02f, 5f);
                 float height = Slider("面光源高度（米）", area.Size.y, 0.02f, 5f);
@@ -318,7 +318,7 @@ namespace Collection.Lighting
             if (!light)
                 return;
             light.enabled = GUILayout.Toggle(light.enabled, "启用灯具");
-            light.intensity = Slider("灯光强度", light.intensity, 0f, 24f);
+            light.intensity = Slider("灯光强度（1 米基准）", light.intensity, 0f, 24f);
             light.range = Slider("照射范围（米）", light.range, 0.1f, 50f);
             light.bounceIntensity = Slider("反弹强度", light.bounceIntensity, 0f, 3f);
             if (light.type == LightType.Spot)

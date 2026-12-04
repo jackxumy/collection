@@ -1,4 +1,6 @@
+#pragma multi_compile _ GI_INSPECT_SDF
 #pragma kernel Gather
+#pragma kernel GatherDirect GI_NO_SCREEN_TRACE
 #pragma kernel GatherCandidates GI_GATHER_RESERVOIR
 #pragma kernel Resample GI_GATHER_RESERVOIR
 
@@ -13,7 +15,7 @@ float4 _GiScreenSize;
 float4 _DynamicGIProbeSize;
 float4 _DynamicGIJitter;
 float _DynamicGIRoughReflections;
-int _GiSkipStage, _GiGatherBuckets;
+int _GiSkipStage, _GiGatherBuckets, _GiStratifiedGather;
 RWTexture2D<float4> _GiGatherDiffuse;
 RWTexture2D<float4> _GiGatherSpecular;
 RWTexture2D<float4> _GiGatherSampleOffset;
@@ -100,7 +102,7 @@ void GatherCandidates(uint3 id : SV_DispatchThreadID)
     if (GiReceiver(uv, position, normal, depth, smoothness))
     {
         float3 origin = position + normal * (0.006 + depth * 0.0015);
-        uint state = GiHash(id.x + id.y * 65537u + (uint)_DynamicGIFrame * 14243u);
+        uint state = GiHash(id.x + id.y * 65537u + GiRandomFrame() * 14243u);
         float3 direction = GiHemisphere(normal, state);
         float cone = clamp(1.3 * rsqrt((float)_DynamicGIRays), 0.3, 0.9);
         if ((_GiSkipStage & 2) == 0)
@@ -178,7 +180,7 @@ void Resample(uint3 id : SV_DispatchThreadID)
     float3 irradiance = initial.radiance;
     if (count > 0.0 && _GiReservoirReuse != 0)
     {
-        uint state = GiHash(index ^ ((uint)_DynamicGIFrame * 19391u));
+        uint state = GiHash(index ^ (GiRandomFrame() * 19391u));
         if (_DynamicGIUseHistory > 0.5)
         {
             float2 previousUv = ComputeNormalizedDeviceCoordinates(initial.receiver, _DynamicGIPreviousVP);
@@ -228,8 +230,7 @@ void Resample(uint3 id : SV_DispatchThreadID)
 }
 #endif
 
-[numthreads(8, 8, 1)]
-void Gather(uint3 id : SV_DispatchThreadID)
+void GatherPixel(uint3 id)
 {
     if (any(id.xy >= (uint2)_DynamicGIProbeSize.xy))
         return;
@@ -245,4 +246,16 @@ void Gather(uint3 id : SV_DispatchThreadID)
     _GiGatherSampleOffset[id.xy] = float4(offset, samples.reflectionDistance / _DynamicGIDistance, 0.0);
     _GiGatherDiffuse[id.xy] = samples.diffuse;
     _GiGatherSpecular[id.xy] = samples.specular;
+}
+
+[numthreads(8, 8, 1)]
+void Gather(uint3 id : SV_DispatchThreadID)
+{
+    GatherPixel(id);
+}
+
+[numthreads(8, 8, 1)]
+void GatherDirect(uint3 id : SV_DispatchThreadID)
+{
+    GatherPixel(id);
 }

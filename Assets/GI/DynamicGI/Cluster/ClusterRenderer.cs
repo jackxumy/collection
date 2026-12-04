@@ -181,7 +181,8 @@ namespace Collection.Lighting
 
             foreach (var renderer in scope.GetComponentsInChildren<MeshRenderer>())
             {
-                if (!renderer.enabled || renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly ||
+                if (!renderer.enabled || (renderer.lightmapIndex >= 0 && renderer.lightmapIndex < 0xFFFE) ||
+                    renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly ||
                     !renderer.TryGetComponent(out MeshFilter filter) || !filter.sharedMesh || !filter.sharedMesh.isReadable)
                     continue;
                 var mesh = filter.sharedMesh;

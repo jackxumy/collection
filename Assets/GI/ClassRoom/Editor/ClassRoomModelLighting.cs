@@ -8,7 +8,7 @@ internal sealed class ClassRoomModelLighting : AssetPostprocessor
 {
     private const string ModelPath = "Assets/GI/ClassRoom/ClassRoom.fbx";
 
-    public override uint GetVersion() => 13;
+    public override uint GetVersion() => 14;
 
     private void OnPostprocessModel(GameObject root)
     {
@@ -53,6 +53,8 @@ internal sealed class ClassRoomModelLighting : AssetPostprocessor
         light.type = LightType.Point;
         light.lightmapBakeType = LightmapBakeType.Realtime;
         light.intensity = 0.22f;
+        // Increase the vestibule wall and floor bounce independently of the direct light.
+        light.bounceIntensity = 3f;
         light.range = 3.2f;
         light.shadows = LightShadows.Soft;
     }

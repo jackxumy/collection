@@ -99,6 +99,15 @@ namespace Collection.Lighting
         private readonly List<Blas> instanceBlas = new List<Blas>();
         private readonly List<int> instanceMaterialBase = new List<int>();
         private GraphicsBuffer triangles, nodes, materials, sources, instanceBuffer, tlasBuffer, instanceMaterials, instanceOffsets;
+        private readonly List<Vector3> instanceMins = new List<Vector3>(), instanceMaxes = new List<Vector3>();
+        private readonly List<Vector3> instanceCenters = new List<Vector3>();
+        private readonly List<int> activeInstanceIds = new List<int>();
+        private readonly List<Instance> instanceRecords = new List<Instance>();
+        private int[] builtInstanceIds, topLevelOrder;
+        private Vector3[] builtInstanceCenters, builtInstanceSizes;
+        private GiBvhBuilder.Node[] topLevelNodes;
+        private Instance[] orderedInstances;
+
         private RenderTexture albedoAtlas;
         private GraphicsBuffer emitterBuffer;
         internal GraphicsBuffer Emitters => emitterBuffer;
@@ -111,6 +120,7 @@ namespace Collection.Lighting
         internal int LightingRevision { get; private set; }
         internal float BuildMilliseconds { get; private set; }
         internal float InstanceUpdateMilliseconds { get; private set; }
+        internal bool LastInstanceUpdateRefit { get; private set; }
         internal int TriangleCount { get; private set; }      // sum over instances (what the voxelizer walks)
         internal int UniqueTriangleCount { get; private set; } // stored once per mesh
         internal int InstanceCount { get; private set; }
@@ -148,7 +158,7 @@ namespace Collection.Lighting
             commands.SetGlobalInt("_DynamicGISurfaceCount", materials.count);
         }
 
-        internal bool Bind(CommandBuffer commands, Camera camera)
+        internal bool Bind(CommandBuffer commands, Camera camera, bool reference)
         {
             if (!camera.gameObject.scene.IsValid())
                 return false;
@@ -157,7 +167,7 @@ namespace Collection.Lighting
             if (dirty || StructureChanged())
                 RebuildStructure();
             else if (TransformsChanged())
-                UpdateInstances();
+                UpdateInstances(!reference);
             if (tlasBuffer == null)
                 return false;
 
@@ -443,12 +453,12 @@ namespace Collection.Lighting
             sources = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxLights, Marshal.SizeOf<Source>());
             textures.AddRange(metallicMaps);
             BuildAtlas(textures);
-            UpdateInstances();
+            UpdateInstances(false);
             BuildMilliseconds = (float)timer.Elapsed.TotalMilliseconds;
         }
 
-        // Transforms changed: rebuild the instance table and top-level BVH only.
-        private void UpdateInstances()
+        // Transform edits may reuse the top-level topology while leaves and ancestors move.
+        private void UpdateInstances(bool allowRefit)
         {
             var timer = System.Diagnostics.Stopwatch.StartNew();
             TransformRevision++;
@@ -462,10 +472,11 @@ namespace Collection.Lighting
                 instances[i] = updated;
             }
             UpdateEmissiveTriangles();
-            var lo = new List<Vector3>();
-            var hi = new List<Vector3>();
-            var centers = new List<Vector3>();
-            var records = new List<Instance>();
+            instanceMins.Clear();
+            instanceMaxes.Clear();
+            instanceCenters.Clear();
+            instanceRecords.Clear();
+            activeInstanceIds.Clear();
             for (int i = 0; i < instances.Count; i++)
             {
                 var blas = instanceBlas[i];
@@ -475,19 +486,17 @@ namespace Collection.Lighting
                 if (Mathf.Abs(m.determinant) < 1e-12f)
                     continue;
                 var inverse = m.inverse;
-                Vector3 min = Vector3.one * float.PositiveInfinity, max = -min;
-                Vector3 c = blas.bounds.center, e = blas.bounds.extents;
-                for (int corner = 0; corner < 8; corner++)
-                {
-                    var p = m.MultiplyPoint3x4(c + Vector3.Scale(e, new Vector3(
-                        (corner & 1) != 0 ? 1 : -1, (corner & 2) != 0 ? 1 : -1, (corner & 4) != 0 ? 1 : -1)));
-                    min = Vector3.Min(min, p);
-                    max = Vector3.Max(max, p);
-                }
-                lo.Add(min);
-                hi.Add(max);
-                centers.Add((min + max) * 0.5f);
-                records.Add(new Instance
+                Vector3 center = m.MultiplyPoint3x4(blas.bounds.center);
+                Vector3 e = blas.bounds.extents;
+                Vector3 extent = new Vector3(
+                    Mathf.Abs(m.m00) * e.x + Mathf.Abs(m.m01) * e.y + Mathf.Abs(m.m02) * e.z,
+                    Mathf.Abs(m.m10) * e.x + Mathf.Abs(m.m11) * e.y + Mathf.Abs(m.m12) * e.z,
+                    Mathf.Abs(m.m20) * e.x + Mathf.Abs(m.m21) * e.y + Mathf.Abs(m.m22) * e.z);
+                instanceMins.Add(center - extent);
+                instanceMaxes.Add(center + extent);
+                instanceCenters.Add(center);
+                activeInstanceIds.Add(i);
+                instanceRecords.Add(new Instance
                 {
                     worldToLocal0 = inverse.GetRow(0),
                     worldToLocal1 = inverse.GetRow(1),
@@ -503,23 +512,62 @@ namespace Collection.Lighting
                     volumeExcluded = IsVolumeGeometry(instances[i].bounds) ? 0 : 1
                 });
             }
-            if (records.Count == 0)
-                return;
-            // One instance per TLAS leaf: instance entry (transform + BLAS root) is the expensive step.
-            var tlas = GiBvhBuilder.Build(lo.ToArray(), hi.ToArray(), centers.ToArray(), out int[] order, 1, 1);
-            var sorted = new Instance[order.Length];
-            var offsets = new int[order.Length + 1];
-            for (int i = 0; i < order.Length; i++)
+            LastInstanceUpdateRefit = false;
+            if (instanceRecords.Count == 0)
             {
-                sorted[i] = records[order[i]];
-                offsets[i + 1] = offsets[i] + sorted[i].triangleCount;
+                ReleaseInstanceBuffers();
+                InstanceUpdateMilliseconds = (float)timer.Elapsed.TotalMilliseconds;
+                return;
             }
-            TriangleCount = offsets[order.Length];
-            InstanceCount = sorted.Length;
-            Replace(ref instanceBuffer, sorted);
-            Replace(ref tlasBuffer, tlas.ToArray());
-            Replace(ref instanceOffsets, offsets);
+
+            LastInstanceUpdateRefit = allowRefit && CanRefitTopLevel();
+            if (LastInstanceUpdateRefit)
+            {
+                GiBvhBuilder.Refit(topLevelNodes, topLevelOrder, instanceMins, instanceMaxes);
+            }
+            else
+            {
+                // One instance per TLAS leaf: opening an instance is the expensive step during traversal.
+                builtInstanceIds = activeInstanceIds.ToArray();
+                builtInstanceCenters = instanceCenters.ToArray();
+                builtInstanceSizes = new Vector3[instanceCenters.Count];
+                for (int index = 0; index < builtInstanceSizes.Length; index++)
+                    builtInstanceSizes[index] = instanceMaxes[index] - instanceMins[index];
+                topLevelNodes = GiBvhBuilder.Build(instanceMins.ToArray(), instanceMaxes.ToArray(), builtInstanceCenters,
+                    out topLevelOrder, 1, 1).ToArray();
+                orderedInstances = new Instance[topLevelOrder.Length];
+                var offsets = new int[topLevelOrder.Length + 1];
+                for (int i = 0; i < topLevelOrder.Length; i++)
+                    offsets[i + 1] = offsets[i] + instanceRecords[topLevelOrder[i]].triangleCount;
+                TriangleCount = offsets[topLevelOrder.Length];
+                InstanceCount = orderedInstances.Length;
+                Replace(ref instanceOffsets, offsets);
+            }
+            for (int i = 0; i < orderedInstances.Length; i++)
+                orderedInstances[i] = instanceRecords[topLevelOrder[i]];
+            Replace(ref instanceBuffer, orderedInstances);
+            Replace(ref tlasBuffer, topLevelNodes);
             InstanceUpdateMilliseconds = (float)timer.Elapsed.TotalMilliseconds;
+        }
+
+        private bool CanRefitTopLevel()
+        {
+            if (topLevelNodes == null || builtInstanceIds.Length != activeInstanceIds.Count ||
+                Shader.GetGlobalInt("_GiDebugRebuildTlas") != 0)
+                return false;
+            for (int i = 0; i < activeInstanceIds.Count; i++)
+            {
+                if (builtInstanceIds[i] != activeInstanceIds[i])
+                    return false;
+                // Rebuild when the accumulated motion can produce substantially overlapping branches.
+                // The threshold is measured from the last build, so small repeated steps cannot evade it.
+                Vector3 size = instanceMaxes[i] - instanceMins[i];
+                float travel = Mathf.Max(0.25f, 0.5f * builtInstanceSizes[i].magnitude);
+                if ((instanceCenters[i] - builtInstanceCenters[i]).sqrMagnitude > travel * travel ||
+                    (size - builtInstanceSizes[i]).sqrMagnitude > travel * travel)
+                    return false;
+            }
+            return true;
         }
 
         internal static bool IsVolumeGeometry(Bounds bounds) =>
@@ -717,14 +765,25 @@ namespace Collection.Lighting
             nodes?.Dispose();
             materials?.Dispose();
             sources?.Dispose();
-            instanceBuffer?.Dispose();
-            tlasBuffer?.Dispose();
+            ReleaseInstanceBuffers();
             instanceMaterials?.Dispose();
-            instanceOffsets?.Dispose();
-            triangles = nodes = materials = sources = instanceBuffer = tlasBuffer = instanceMaterials = instanceOffsets = null;
+            triangles = nodes = materials = sources = instanceMaterials = null;
             if (albedoAtlas)
                 CoreUtils.Destroy(albedoAtlas);
             albedoAtlas = null;
+        }
+
+        private void ReleaseInstanceBuffers()
+        {
+            instanceBuffer?.Dispose();
+            tlasBuffer?.Dispose();
+            instanceOffsets?.Dispose();
+            instanceBuffer = tlasBuffer = instanceOffsets = null;
+            topLevelNodes = null;
+            topLevelOrder = builtInstanceIds = null;
+            builtInstanceCenters = builtInstanceSizes = null;
+            orderedInstances = null;
+            TriangleCount = InstanceCount = 0;
         }
 
         public void Dispose()

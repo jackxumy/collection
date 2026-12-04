@@ -96,8 +96,10 @@ LightmapSettings:
     m_ExportTrainingData: 0
     m_TrainingDataDestination: TrainingData
     m_LightProbeSampleCountMultiplier: 4
-  m_LightingDataAsset: {fileID: 0}
-  m_LightingSettings: {fileID: 0}
+  m_LightingDataAsset: {fileID: 112000000, guid: 35e3be01c79bcc64facdc06ffbc17d87,
+    type: 2}
+  m_LightingSettings: {fileID: 4890085278179872738, guid: 243cf0ba3192d6543bf24caa9a1b016d,
+    type: 2}
 --- !u!196 &4
 NavMeshSettings:
   serializedVersion: 2
@@ -452,7 +454,7 @@ MonoBehaviour:
   traceDistance: 45
   surfaceUpdatesPerFrame: 1024
   roughReflections: 1
-  screenTraces: 1
+  screenTraces: 0
   distanceFieldTracing: 1
   nearTraceDistance: 3
   volumeResolution: 128
@@ -467,8 +469,17 @@ MonoBehaviour:
   worldProbeSpacing: 0.5
   worldProbeResolution: 32
   worldProbeLevels: 2
+  useBakedDiffuseSky: 1
+  bakedSkyIntensity: 0.115
+  bakedSkyBlend: 0.25
   indirectOnly: 0
   referenceMode: 0
+  quality: 1
+  useQualityPreset: 0
+  protectProbeResolution: 0
+  reservoirSampling: 0
+  toneMappedHistory: 1
+  filterReflectionHitDistance: 0
 --- !u!114 &961739755
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -651,6 +662,21 @@ PrefabInstance:
       propertyPath: m_LocalEulerAnglesHint.z
       value: 0
       objectReference: {fileID: 0}
+    - target: {fileID: -8574189598699071317, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -8491786023415117364, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -8321124769289648683, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
     - target: {fileID: -8264422922223142195, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_Enabled
@@ -686,6 +712,26 @@ PrefabInstance:
       propertyPath: m_BounceIntensity
       value: 0.85
       objectReference: {fileID: 0}
+    - target: {fileID: -7096172966040580919, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -6659789993477767823, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -5635403996499653762, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -5607127607858779876, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
     - target: {fileID: -4581026798865858565, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_Color.b
@@ -710,6 +756,56 @@ PrefabInstance:
         type: 3}
       propertyPath: m_BounceIntensity
       value: 0.85
+      objectReference: {fileID: 0}
+    - target: {fileID: -4034547649616145495, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -3263581110349516696, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -3242065364978004263, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -3214781648959468606, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -2471430461901420776, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -1016871273540631939, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -730373216815545068, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -519694108194845751, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -348308059896532511, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: -269350474560813194, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
       objectReference: {fileID: 0}
     - target: {fileID: 919132149155446097, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
@@ -746,6 +842,16 @@ PrefabInstance:
       propertyPath: m_BounceIntensity
       value: 0.85
       objectReference: {fileID: 0}
+    - target: {fileID: 2299066085645564780, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 2389041041770743418, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
     - target: {fileID: 3316946121195461547, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_Color.b
@@ -771,6 +877,36 @@ PrefabInstance:
       propertyPath: m_BounceIntensity
       value: 0.85
       objectReference: {fileID: 0}
+    - target: {fileID: 3488285611364300956, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 3996022513937220346, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 4060080862901351555, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 4983311566602282728, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 6712651548157263649, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 7718725134888417057, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
     - target: {fileID: 7933122186264621964, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_Color.b
@@ -795,6 +931,16 @@ PrefabInstance:
         type: 3}
       propertyPath: m_BounceIntensity
       value: 0.85
+      objectReference: {fileID: 0}
+    - target: {fileID: 8458647230154194006, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 9046582061229286361, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_StaticEditorFlags
+      value: 1
       objectReference: {fileID: 0}
     m_RemovedComponents: []
     m_RemovedGameObjects: []

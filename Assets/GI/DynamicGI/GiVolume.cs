@@ -24,6 +24,7 @@ namespace Collection.Lighting
         private int resolution, levelCount, sceneRevision = -1, current, injectPhase;
         private float baseExtent;
         private bool hasPrevious;
+        private float previousBakedDiffuseSky;
         private readonly int clear, clearRadiance, voxelize, floodInit, floodStep, buildDistance, buildSurfaces, reuseSurfaces, prepareInject, inject;
         private readonly GraphicsBuffer[] surfaceLists = new GraphicsBuffer[2], injectionArgs = new GraphicsBuffer[2];
         private int surfaceIndex;
@@ -204,12 +205,13 @@ namespace Collection.Lighting
         }
 
         internal void Update(CommandBuffer commands, GiScene scene, Camera camera, int size, int count, float extent,
-            int frame, float traceDistance, bool skipInjection, bool useEmitterCards)
+            int frame, int seedOffset, float traceDistance, bool skipInjection, bool useEmitterCards, float bakedDiffuseSky)
         {
             size = Mathf.Clamp(size, 32, 256);
             count = Mathf.Clamp(count, 1, MaximumLevels);
-            if (size != resolution || count != levelCount || albedo == null)
+            if (size != resolution || count != levelCount || albedo == null || !Mathf.Approximately(previousBakedDiffuseSky, bakedDiffuseSky))
                 Allocate(size, count);
+            previousBakedDiffuseSky = bakedDiffuseSky;
             bool extentChanged = !Mathf.Approximately(extent, baseExtent);
             baseExtent = extent;
             bool scrolled = (!hasPrevious || extentChanged || Shader.GetGlobalInt("_GiDebugFreezePlacement") == 0) &&
@@ -222,10 +224,12 @@ namespace Collection.Lighting
             commands.SetComputeIntParam(shader, "_DynamicGILightCount", scene.ActiveLights);
             commands.SetComputeIntParam(shader, "_DynamicGISurfaceCount", scene.Surfaces.count);
             commands.SetComputeIntParam(shader, "_DynamicGIFrame", frame);
+            commands.SetComputeIntParam(shader, "_GiSeedOffset", seedOffset);
             commands.SetComputeFloatParam(shader, "_DynamicGIDistance", traceDistance);
             commands.SetComputeVectorParam(shader, "_DynamicGISky", scene.FlatSky);
             commands.SetComputeVectorParam(shader, "_DynamicGISkyDecode", scene.SkyDecode);
             commands.SetComputeFloatParam(shader, "_DynamicGISkyCubeWeight", scene.SkyWeight);
+            commands.SetComputeFloatParam(shader, "_GiBakedDiffuseSky", bakedDiffuseSky);
 
             bool structureChanged = scene.Revision != sceneRevision;
             int dirtyBounds = structureChanged ? 0 : CollectDirtyBounds(scene);

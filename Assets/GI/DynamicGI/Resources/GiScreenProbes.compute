@@ -190,7 +190,7 @@ float3 GiScreenProbeRay(float3 origin, float3 direction, float coneTan, uint vis
             float visibility;
             float4 farHit = GiVolumeTrace(origin, direction, range, _DynamicGIDistance,
                 1.0 / max(coneTan, 0.05), visibility, hitDistance);
-            radiance = farHit.a > 0.5 ? farHit.rgb : visibility * GiSkyLod(direction, 1.0);
+            radiance = farHit.a > 0.5 ? farHit.rgb : visibility * GiDiffuseSky(direction);
             resolved = true;
         }
         else if (GiWorldRadianceLookup(level, local, origin, direction, range, visibleMask, radiance))
@@ -414,7 +414,7 @@ void Trace(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     uint refined = min(gsBelow / 3u, GI_PROBE_TEXELS / 4u);
     uint culled = refined * 3u;
     uint kept = GI_PROBE_TEXELS - refined - culled;
-    uint state = GiHash(probe * 9781u + thread * 6271u + (uint)_DynamicGIFrame * 26699u);
+    uint state = GiHash(probe * 9781u + thread * 6271u + GiRandomFrame() * 26699u);
     float2 jitter = float2(GiRandom(state), GiRandom(state));
     float2 octUv;
     float coneTan;
@@ -633,14 +633,14 @@ void WorldTrace(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     float spacing = _GiWorldLevels[level].w;
     float3 position = (float3)meta.xyz * spacing;
-    uint state = GiHash(slot * 7919u + thread * 6271u + (uint)_DynamicGIFrame * 26699u);
+    uint state = GiHash(slot * 7919u + thread * 6271u + GiRandomFrame() * 26699u);
     float2 octUv = (float2(thread % GI_PROBE_OCT, thread / GI_PROBE_OCT) + float2(GiRandom(state), GiRandom(state))) / GI_PROBE_OCT;
     float3 direction = GiOctDecode(octUv);
     float visibility, hitDistance;
     int volumeLevel = GiFinestLevel(position, 1.0);
     float start = volumeLevel >= 0 ? 0.5 * _GiVolumeLevels[volumeLevel].w : 0.05;
     float4 hit = GiVolumeTrace(position, direction, start, _DynamicGIDistance, 1.0 / GI_FAR_CONE_TAN, visibility, hitDistance);
-    float3 radiance = min(64.0, hit.a > 0.5 ? hit.rgb : visibility * GiSky(direction));
+    float3 radiance = min(64.0, hit.a > 0.5 ? hit.rgb : visibility * GiDiffuseSky(direction));
     uint texel = slot * GI_PROBE_TEXELS + thread;
     if (meta.w != 0)
         radiance = lerp(GiUnpackHalf4(_GiWorldRadiance[texel]).rgb, radiance, _GiWorldTemporalWeight);

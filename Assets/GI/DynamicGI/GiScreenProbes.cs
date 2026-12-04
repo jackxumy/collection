@@ -102,8 +102,10 @@ namespace Collection.Lighting
         {
             public GiScene scene;
             public GiVolume volume;
-            public RenderTargetIdentifier position, normal, history;
-            public int width, height, tile, frame, debugCache, worldDebug;
+            public RenderTargetIdentifier position, normal, history, historyNormal;
+            public bool validateCacheNormal;
+            public float bakedDiffuseSky;
+            public int width, height, tile, frame, seedOffset, debugCache, worldDebug;
             public float traceDistance, nearDistance, importanceThreshold, temporalWeight;
             public bool useHistory, importanceSampling, spatialFilter, adaptive, worldProbes;
             public int worldResolution, worldLevels;
@@ -153,6 +155,7 @@ namespace Collection.Lighting
             commands.SetComputeIntParam(shader, "_DynamicGILightCount", scene.ActiveLights);
             commands.SetComputeIntParam(shader, "_DynamicGISurfaceCount", scene.Surfaces.count);
             commands.SetComputeIntParam(shader, "_DynamicGIFrame", inputs.frame);
+            commands.SetComputeIntParam(shader, "_GiSeedOffset", inputs.seedOffset);
             commands.SetComputeFloatParam(shader, "_DynamicGIDistance", inputs.traceDistance);
             commands.SetComputeFloatParam(shader, "_DynamicGINearDistance", inputs.nearDistance);
             commands.SetComputeFloatParam(shader, "_DynamicGIVolumeEnabled", 1f);
@@ -171,6 +174,7 @@ namespace Collection.Lighting
             commands.SetComputeFloatParam(shader, "_GiWorldTemporalWeight", 0.25f);
             commands.SetComputeIntParam(shader, "_GiWorldCapacity", worldCapacity);
             commands.SetComputeIntParam(shader, "_GiWorldDebug", inputs.worldDebug);
+            commands.SetComputeFloatParam(shader, "_GiBakedDiffuseSky", inputs.bakedDiffuseSky);
             int windowCount = 0;
             if (inputs.worldDebug == 2 || inputs.worldDebug == 3)
             {
@@ -224,6 +228,8 @@ namespace Collection.Lighting
             GiVolume.BindScene(commands, shader, scene, trace);
             volume.BindRead(commands, shader, trace);
             commands.SetComputeTextureParam(shader, trace, "_DynamicGIHistory", inputs.history);
+            commands.SetComputeIntParam(shader, "_GiValidateCacheNormal", inputs.validateCacheNormal ? 1 : 0);
+            commands.SetComputeTextureParam(shader, trace, "_GiPreviousNormal", inputs.historyNormal);
             commands.SetComputeTextureParam(shader, trace, "_GiScreenPosition", inputs.position);
             commands.SetComputeTextureParam(shader, trace, "_GiScreenNormal", inputs.normal);
             commands.SetComputeBufferParam(shader, trace, "_GiProbeHeadersWrite", headers[current]);

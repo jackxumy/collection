@@ -18,6 +18,8 @@
 #endif
 
 TEXTURE2D(_DynamicGIHistory);
+TEXTURE2D(_GiPreviousNormal);
+int _GiValidateCacheNormal;
 float4x4 _DynamicGIPreviousVP;
 float4x4 _DynamicGIPreviousView;
 float3 _DynamicGIPreviousCamera;
@@ -46,6 +48,13 @@ bool GiScreenIrradiance(float3 position, float3 normal, out float3 irradiance)
     float expected = -mul(_DynamicGIPreviousView, float4(position, 1.0)).z;
     if (history.a <= 0.0 || abs(history.a - expected) > 0.03 + expected * 0.02)
         return false;
+    if (_GiValidateCacheNormal != 0)
+    {
+        float2 encoded = SAMPLE_TEXTURE2D_LOD(_GiPreviousNormal, sampler_PointClamp, uv, 0).rg;
+        float3 previousNormal = UnpackNormalOctQuadEncode(encoded * 2.0 - 1.0);
+        if (dot(normal, previousNormal) < 0.9)
+            return false;
+    }
     irradiance = history.rgb;
     return true;
 }
@@ -61,24 +70,27 @@ bool GiVolumeIrradiance(float3 position, float3 normal, out float3 irradiance)
         return false;
     float voxel = _GiVolumeLevels[level].w;
     // One cosine-distributed ray per lookup; temporal accumulation integrates the hemisphere.
-    uint state = GiHash(asuint(position.x) ^ GiHash(asuint(position.y) ^ GiHash(asuint(position.z) + (uint)_DynamicGIFrame)));
+    uint state = GiHash(asuint(position.x) ^ GiHash(asuint(position.y) ^ GiHash(asuint(position.z) + GiRandomFrame())));
     float3 direction = GiHemisphere(normal, state);
     float visibility;
     float4 hit = GiVolumeTrace(position, direction, 1.5 * voxel, _DynamicGIDistance, 4.0, visibility);
-    irradiance = hit.a > 0.5 ? hit.rgb : visibility * GiSky(direction);
+    irradiance = hit.a > 0.5 ? hit.rgb : visibility * GiDiffuseSky(direction);
     return true;
 }
 
 bool GiCachedIrradiance(float3 position, float3 normal, out float3 irradiance)
 {
-    irradiance = 0.0;
-    #if GI_REFERENCE
-    return false;
+    float3 cachedIrradiance = 0.0;
+    bool found = false;
+    #if !GI_REFERENCE
+    // An explicit branch keeps disabled caches from writing the output or tracing a ray.
+    [branch] if ((_DynamicGIDebugCache & 1) == 0)
+        found = GiScreenIrradiance(position, normal, cachedIrradiance);
+    [branch] if (!found && (_DynamicGIDebugCache & 2) == 0)
+        found = GiVolumeIrradiance(position, normal, cachedIrradiance);
     #endif
-    // Diagnostics: bit 0 disables the screen cache, bit 1 the volume cache.
-    if ((_DynamicGIDebugCache & 1) == 0 && GiScreenIrradiance(position, normal, irradiance))
-        return true;
-    return (_DynamicGIDebugCache & 2) == 0 && GiVolumeIrradiance(position, normal, irradiance);
+    irradiance = cachedIrradiance;
+    return found;
 }
 
 GiHit GiTraceScreenBvh(float3 origin, float3 direction, float limit)
@@ -127,7 +139,7 @@ GiHit GiTraceGather(float3 origin, float3 direction) { return GiTraceScreenBvh(o
 // exact: trace the BVH over the full range (reflections) instead of switching to the distance field.
 // hitDistance: distance to the surface that supplied the radiance (the trace range on a sky miss).
 float3 GiHybridSample(float3 origin, float3 direction, float tanHalfAngle, float skyMip, bool exact, inout uint state,
-    out float hitDistance, out float3 surfaceNormal)
+    out float hitDistance, out float3 surfaceNormal, bool reflection = false)
 {
     float near = exact ? _DynamicGIDistance : _DynamicGINearDistance;
     GiHit hit = GiTraceScreenBvh(origin, direction, near);
@@ -137,9 +149,28 @@ float3 GiHybridSample(float3 origin, float3 direction, float tanHalfAngle, float
     if (hit.tri >= 0)
     {
         hitDistance = hit.distance;
-        float3 hitPosition, reflectance;
-        bool cached;
-        radiance = GiHitRadiance(hit, origin, direction, state, hitPosition, surfaceNormal, reflectance, cached);
+        bool reusedSurface = false;
+        radiance = 0.0;
+        // Keep specular and reference rays on the exact shading path.
+        #if !GI_REFERENCE
+        if ((_DynamicGIDebugCache & 4) != 0 && !exact && skyMip == 1.0 && tanHalfAngle >= 0.3
+            && hit.distance >= 0.45 && _DynamicGIVolumeEnabled > 0.5)
+        {
+            // Small props are intentionally absent from the volume. A nearby coplanar voxel can
+            // belong to a different object (for example, the floor underneath a sheet of paper).
+            if (_DynamicGIInstances[hit.instance].volumeExcluded == 0)
+            {
+                surfaceNormal = GiHitNormal(hit, direction);
+                reusedSurface = GiCachedSurfaceRadiance(origin + direction * hit.distance, surfaceNormal, radiance);
+            }
+        }
+        #endif
+        if (!reusedSurface)
+        {
+            float3 hitPosition, reflectance;
+            bool cached;
+            radiance = GiHitRadiance(hit, origin, direction, state, hitPosition, surfaceNormal, reflectance, cached);
+        }
     }
     else if (exact)
     {
@@ -166,17 +197,17 @@ float3 GiHybridSample(float3 origin, float3 direction, float tanHalfAngle, float
         }
         else
         {
-            radiance = visibility * GiSkyLod(direction, skyMip);
+            radiance = visibility * (reflection ? GiSkyLod(direction, skyMip) : GiDiffuseSky(direction));
         }
     }
     return radiance;
 }
 
 float3 GiHybridRay(float3 origin, float3 direction, float tanHalfAngle, float skyMip, bool exact, inout uint state,
-    out float hitDistance)
+    out float hitDistance, bool reflection = false)
 {
     float3 surfaceNormal;
-    return GiHybridSample(origin, direction, tanHalfAngle, skyMip, exact, state, hitDistance, surfaceNormal);
+    return GiHybridSample(origin, direction, tanHalfAngle, skyMip, exact, state, hitDistance, surfaceNormal, reflection);
 }
 
 float3 GiHybridRay(float3 origin, float3 direction, float tanHalfAngle, float skyMip, bool exact, inout uint state)

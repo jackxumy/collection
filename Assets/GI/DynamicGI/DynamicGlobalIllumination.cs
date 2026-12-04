@@ -42,7 +42,21 @@ namespace Collection.Lighting
         [Min(0.1f)] public float worldProbeSpacing = 0.5f;
         [Range(8, 64)] public int worldProbeResolution = 32;
         [Range(1, 4)] public int worldProbeLevels = 2;
+        [Tooltip("Use a neutral skylight bake for static diffuse lighting. Adjustable lights and sun still bounce in realtime.")]
+        public bool useBakedDiffuseSky;
+        [Min(0)] public float bakedSkyIntensity = 0.115f;
+        [Range(0, 1)] public float bakedSkyBlend = 0.25f;
         public bool indirectOnly;
+
+        internal bool HasBakedDiffuseSky => useBakedDiffuseSky && !referenceMode &&
+            LightmapSettings.lightmaps.Length > 0 && LightmapSettings.lightmaps[0].lightmapColor;
+
+        internal Color GetBakedSkyColor()
+        {
+            Color sky = TryGetComponent(out Water.SkyEnvironment environment)
+                ? environment.DiffuseSkyIrradiance() : RenderSettings.ambientSkyColor.linear;
+            return sky * (RenderSettings.ambientIntensity * bakedSkyIntensity);
+        }
         // Ground-truth mode for calibration: 8-bounce BVH path tracing, no caches, unbiased accumulation.
         [HideInInspector] public bool referenceMode;
 

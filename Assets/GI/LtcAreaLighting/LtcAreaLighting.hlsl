@@ -93,7 +93,9 @@ float3 LtcDirectLight(InputData inputData, SurfaceData surface)
         #if !defined(_SPECULARHIGHLIGHTS_OFF)
         response += fresnel * LtcCosinePolygon(vertices, inverseLobe);
         #endif
-        float attenuation = 1.0 - distanceSquared / (range * range);
+        // URP punctual lights use a quartic fade. The polygon integral already accounts for distance.
+        float rangeFactor = distanceSquared / (range * range);
+        float attenuation = saturate(1.0 - rangeFactor * rangeFactor);
         result += response * _LtcRadiance[i].rgb * attenuation * attenuation;
     }
     return result;
@@ -109,6 +111,10 @@ float _DynamicGIIntensity;
 float _DynamicGIOnly;
 float _DynamicGIEnabled;
 float _GiReflectionOnly;
+int _GiApplyBakedSky;
+float3 _GiBakedSkyColor;
+float _GiBakedSkyIntensity;
+float _GiBakedSkyBlend;
 
 half3 DynamicGIIndirect(InputData inputData, SurfaceData surfaceData)
 {
@@ -116,6 +122,15 @@ half3 DynamicGIIndirect(InputData inputData, SurfaceData surfaceData)
     InitializeBRDFData(surfaceData, brdf);
     float2 uv = inputData.normalizedScreenSpaceUV;
     half3 diffuse = SAMPLE_TEXTURE2D_LOD(_DynamicGIDiffuseFull, sampler_PointClamp, uv, 0).rgb;
+    if (_GiApplyBakedSky != 0)
+    {
+        #if defined(LIGHTMAP_ON)
+            diffuse += inputData.bakedGI * (_GiBakedSkyColor * _GiBakedSkyBlend);
+        #else
+            // Moving receivers keep the current environment probe.
+            diffuse += inputData.bakedGI * (_GiBakedSkyIntensity * _GiBakedSkyBlend);
+        #endif
+    }
     half3 specular = SAMPLE_TEXTURE2D_LOD(_DynamicGISpecularFull, sampler_PointClamp, uv, 0).rgb;
     if (_GiReflectionOnly > 0.5)
         diffuse = 0;
@@ -139,6 +154,10 @@ half4 LtcUniversalFragmentPBR(InputData inputData, SurfaceData surfaceData)
         surfaceData.occlusion = 0;
         surfaceData.emission += indirect;
     }
+    #if defined(LIGHTMAP_ON)
+    if (_DynamicGIEnabled <= 0.5 && _GiApplyBakedSky != 0)
+        inputData.bakedGI *= _GiBakedSkyColor;
+    #endif
     if (_LtcAreaCount > 0)
         surfaceData.emission += LtcDirectLight(inputData, surfaceData);
     return UniversalFragmentPBR(inputData, surfaceData);
