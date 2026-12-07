@@ -100,16 +100,23 @@ GiHit GiTraceScreenBvh(float3 origin, float3 direction, float limit)
     #ifndef GI_NO_SCREEN_TRACE
     if (_DynamicGIScreenTraces != 0)
     {
+        bool leftScreen = false;
         float distance = 0.04;
         [loop] for (int i = 0; i < 8; ++i)
         {
             float3 rayPoint = origin + distance * direction;
             float4 clip = mul(GI_CURRENT_VP, float4(rayPoint, 1.0));
             if (clip.w <= 0.0)
+            {
+                leftScreen = true;
                 break;
+            }
             float2 uv = ComputeNormalizedDeviceCoordinates(rayPoint, GI_CURRENT_VP);
             if (any(uv <= 0.0) || any(uv >= 1.0))
+            {
+                leftScreen = true;
                 break;
+            }
             float3 visiblePoint, visibleNormal;
             float sceneDepth;
             if (GiReceiver(uv, visiblePoint, visibleNormal, sceneDepth))
@@ -126,10 +133,15 @@ GiHit GiTraceScreenBvh(float3 origin, float3 direction, float limit)
             if (distance >= limit)
                 break;
         }
+        GI_TRACE_EVENT(result.tri >= 0 ? 7u : leftScreen ? 9u : 8u);
     }
     #endif
     if (result.tri < 0)
         result = GiTrace(origin, direction, limit, false);
+    if (result.tri >= 0)
+    {
+        GI_TRACE_EVENT(0);
+    }
     return result;
 }
 
@@ -174,6 +186,7 @@ float3 GiHybridSample(float3 origin, float3 direction, float tanHalfAngle, float
     }
     else if (exact)
     {
+        GI_TRACE_EVENT(10);
         radiance = GiSkyLod(direction, skyMip);
     }
     else

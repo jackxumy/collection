@@ -83,17 +83,40 @@ namespace Collection.Lighting
             public int triangleOffset, nodeOffset; // placement in the concatenated buffers
         }
 
+        private sealed class RootMembers
+        {
+            internal GameObject root;
+            internal int sceneHandle;
+            internal readonly List<MeshFilter> meshes = new List<MeshFilter>();
+            internal readonly List<Light> lights = new List<Light>();
+            internal readonly List<LtcAreaLight> areas = new List<LtcAreaLight>();
+        }
+
+        private sealed class Partition
+        {
+            internal readonly List<RootMembers> members = new List<RootMembers>();
+            internal int seen, version;
+        }
+
+        private readonly Dictionary<int, Partition> partitions = new Dictionary<int, Partition>();
+        private readonly List<int> expired = new List<int>();
+        private readonly List<RootMembers> members = new List<RootMembers>();
+        private int epoch;
+        internal bool CacheMembership;
+        internal int MembershipVersion { get; private set; }
+        internal void RefreshScene(Scene scene) => partitions.Remove(scene.handle);
+
+        private readonly List<GameObject> sceneRoots = new List<GameObject>();
+        internal int LoadedSceneCount { get; private set; }
+        internal float CollectionMilliseconds { get; private set; }
         private readonly List<GameObject> roots = new List<GameObject>();
         private readonly List<MeshInstance> instances = new List<MeshInstance>();
         private readonly List<MeshInstance> current = new List<MeshInstance>();
         private readonly List<MovedMesh> movedMeshes = new List<MovedMesh>();
         internal IReadOnlyList<MovedMesh> MovedMeshes => movedMeshes;
-        private readonly List<MeshFilter> filters = new List<MeshFilter>();
         private readonly List<Material> shared = new List<Material>();
         private readonly List<EmissiveTriangle> emitters = new List<EmissiveTriangle>();
         private readonly List<int> emissiveInstances = new List<int>();
-        private readonly List<Light> lights = new List<Light>();
-        private readonly List<LtcAreaLight> areas = new List<LtcAreaLight>();
         private readonly Source[] lightData = new Source[MaxLights];
         private readonly Dictionary<Mesh, Blas> blasCache = new Dictionary<Mesh, Blas>();
         private readonly List<Blas> instanceBlas = new List<Blas>();
@@ -142,6 +165,7 @@ namespace Collection.Lighting
         internal void Invalidate()
         {
             dirty = true;
+            partitions.Clear();
             blasCache.Clear();
         }
 
@@ -163,13 +187,20 @@ namespace Collection.Lighting
             if (!camera.gameObject.scene.IsValid())
                 return false;
             movedMeshes.Clear();
-            CollectMeshes(camera.gameObject.scene, camera.cullingMask);
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            using (collectMarker.Auto())
+                CollectMeshes(camera.gameObject.scene, camera.cullingMask);
+            CollectionMilliseconds = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - start) *
+                1000.0 / System.Diagnostics.Stopwatch.Frequency);
             if (dirty || StructureChanged())
                 RebuildStructure();
             else if (TransformsChanged())
                 UpdateInstances(!reference);
             if (tlasBuffer == null)
+            {
+                activeLights = 0;
                 return false;
+            }
 
             int lightCount = GatherLights();
             activeLights = lightCount;
@@ -227,16 +258,89 @@ namespace Collection.Lighting
             return true;
         }
 
+        private static readonly Unity.Profiling.ProfilerMarker collectMarker =
+            new Unity.Profiling.ProfilerMarker("GI.CollectWorld");
+
+        private void CollectWorldRoots(Scene owner)
+        {
+            ++epoch;
+            roots.Clear();
+            members.Clear();
+            LoadedSceneCount = 0;
+            // Preview stages must not pull geometry from the open game world.
+#if UNITY_EDITOR
+            if (UnityEditor.SceneManagement.EditorSceneManager.IsPreviewScene(owner))
+            {
+                AppendScene(owner);
+                return;
+            }
+#endif
+            bool includedOwner = false;
+            int count = SceneManager.sceneCount;
+            for (int i = 0; i < count; ++i)
+            {
+                var scene = SceneManager.GetSceneAt(i);
+                if (!scene.isLoaded) continue;
+#if UNITY_EDITOR
+                if (UnityEditor.SceneManagement.EditorSceneManager.IsPreviewScene(scene)) continue;
+#endif
+                AppendScene(scene);
+                includedOwner |= scene == owner;
+            }
+            // DontDestroyOnLoad is not enumerated by SceneManager.
+            if (!includedOwner && owner.isLoaded) AppendScene(owner);
+        }
+
+        private void AppendScene(Scene scene)
+        {
+            if (!partitions.TryGetValue(scene.handle, out var partition))
+                partitions.Add(scene.handle, partition = new Partition());
+            partition.seen = epoch;
+            if (!CacheMembership || partition.version == 0 || partition.members.Count != scene.rootCount)
+            {
+                scene.GetRootGameObjects(sceneRoots);
+                for (int i = 0; i < sceneRoots.Count; i++)
+                {
+                    if (i == partition.members.Count) partition.members.Add(new RootMembers());
+                    var entry = partition.members[i];
+                    entry.root = sceneRoots[i];
+                    entry.sceneHandle = scene.handle;
+                    entry.root.GetComponentsInChildren(true, entry.meshes);
+                    entry.root.GetComponentsInChildren(true, entry.lights);
+                    entry.root.GetComponentsInChildren(true, entry.areas);
+                }
+                if (partition.members.Count > sceneRoots.Count)
+                    partition.members.RemoveRange(sceneRoots.Count, partition.members.Count - sceneRoots.Count);
+                sceneRoots.Clear();
+                partition.version = ++MembershipVersion;
+            }
+            foreach (var entry in partition.members)
+            {
+                if (!entry.root || entry.root.scene.handle != entry.sceneHandle) continue;
+                roots.Add(entry.root);
+                members.Add(entry);
+            }
+            LoadedSceneCount++;
+        }
+
         private void CollectMeshes(Scene scene, int layerMask)
         {
-            scene.GetRootGameObjects(roots);
+            CollectWorldRoots(scene);
+            expired.Clear();
+            foreach (var pair in partitions)
+                if (pair.Value.seen != epoch) expired.Add(pair.Key);
+            foreach (int key in expired)
+            {
+                partitions.Remove(key);
+                ++MembershipVersion;
+            }
             current.Clear();
             int index = 0;
-            foreach (var root in roots)
+            foreach (var entry in members)
             {
-                root.GetComponentsInChildren(false, filters);
-                foreach (var filter in filters)
+                foreach (var filter in entry.meshes)
                 {
+                    if (!filter || filter.gameObject.scene.handle != entry.sceneHandle || !filter.gameObject.activeInHierarchy) continue;
                     var mesh = filter.sharedMesh;
                     if (!mesh || !mesh.isReadable || !filter.TryGetComponent(out MeshRenderer renderer) ||
                         !renderer.enabled || renderer.forceRenderingOff || !renderer.gameObject.activeInHierarchy ||
@@ -365,6 +469,7 @@ namespace Collection.Lighting
             var timer = System.Diagnostics.Stopwatch.StartNew();
             ReleaseBuffers();
             dirty = false;
+            UniqueTriangleCount = activeLights = 0;
             Revision++;
             instances.Clear();
             instances.AddRange(current);
@@ -708,17 +813,26 @@ namespace Collection.Lighting
             }
         }
 
+        private static bool IsBakedLight(Light light)
+        {
+#if UNITY_EDITOR
+            return light.lightmapBakeType == LightmapBakeType.Baked;
+#else
+            return light.bakingOutput.lightmapBakeType == LightmapBakeType.Baked;
+#endif
+        }
+
         private int GatherLights()
         {
             int count = 0;
-            foreach (var root in roots)
+            foreach (var entry in members)
             {
-                root.GetComponentsInChildren(false, lights);
-                foreach (var light in lights)
+                foreach (var light in entry.lights)
                 {
+                    if (!light || light.gameObject.scene.handle != entry.sceneHandle) continue;
                     if (count == MaxLights)
                         return count;
-                    if (!light.isActiveAndEnabled || light.intensity <= 0f || light.lightmapBakeType == LightmapBakeType.Baked ||
+                    if (!light.isActiveAndEnabled || light.intensity <= 0f || IsBakedLight(light) ||
                         (light.type != LightType.Point && light.type != LightType.Directional && light.type != LightType.Spot))
                         continue;
                     var p = light.transform.position;
@@ -732,9 +846,9 @@ namespace Collection.Lighting
                         right = new Vector4(0f, 0f, 0f, ClassroomFixtureLighting.IsCeilingLight(light) ? -1f : 0f)
                     };
                 }
-                root.GetComponentsInChildren(false, areas);
-                foreach (var area in areas)
+                foreach (var area in entry.areas)
                 {
+                    if (!area || area.gameObject.scene.handle != entry.sceneHandle) continue;
                     if (count == MaxLights)
                         return count;
                     if (!area.isActiveAndEnabled || area.Intensity <= 0)
@@ -792,6 +906,8 @@ namespace Collection.Lighting
             instances.Clear();
             current.Clear();
             roots.Clear();
+            members.Clear();
+            partitions.Clear();
             blasCache.Clear();
             dirty = true;
         }

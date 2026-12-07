@@ -123,7 +123,10 @@ namespace Collection.Lighting
                 Allocate(x, y, tileSize);
             int previous = 1 - current;
             bool history = hasPrevious && inputs.useHistory;
-            int resolutionWorld = Mathf.Clamp(inputs.worldResolution, 8, 64), levelsWorld = Mathf.Clamp(inputs.worldLevels, 1, WorldMaxLevels);
+            // The trace kernel still binds these buffers when the world branch is disabled.
+            // Use a single slot to satisfy the binding without reserving an unused clipmap.
+            int resolutionWorld = inputs.worldProbes ? Mathf.Clamp(inputs.worldResolution, 8, 64) : 1;
+            int levelsWorld = inputs.worldProbes ? Mathf.Clamp(inputs.worldLevels, 1, WorldMaxLevels) : 1;
             if (worldMeta == null || resolutionWorld != worldResolution || levelsWorld != worldLevelCount)
                 AllocateWorld(resolutionWorld, levelsWorld);
             int activeWorldLevels = inputs.worldProbes ? worldLevelCount : 0;

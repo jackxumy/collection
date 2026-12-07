@@ -1,0 +1,90 @@
+#pragma kernel BuildHiZ4Mips
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+
+TEXTURE2D_X_FLOAT(_CameraDepthTexture);
+RWTexture2D<float> _WorldGiHiZMip0;
+RWTexture2D<float> _WorldGiHiZMip1;
+RWTexture2D<float> _WorldGiHiZMip2;
+RWTexture2D<float> _WorldGiHiZMip3;
+
+int4 _WorldGiHiZSize; // xy = mip0 size, zw = unused
+
+groupshared float gsDepth[8][8];
+
+float ClosestDepth(float a, float b)
+{
+#if UNITY_REVERSED_Z
+    return max(a, b);
+#else
+    return min(a, b);
+#endif
+}
+
+float ClosestDepth4(float a, float b, float c, float d)
+{
+    return ClosestDepth(ClosestDepth(a, b), ClosestDepth(c, d));
+}
+
+[numthreads(8, 8, 1)]
+void BuildHiZ4Mips(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    int2 maxCoord = _WorldGiHiZSize.xy - 1;
+    int2 coord = min((int2)id.xy, maxCoord);
+    float d0 = LOAD_TEXTURE2D_X_LOD(_CameraDepthTexture, coord, 0).r;
+
+    if (id.x < (uint)_WorldGiHiZSize.x && id.y < (uint)_WorldGiHiZSize.y)
+        _WorldGiHiZMip0[id.xy] = d0;
+
+    gsDepth[gtid.y][gtid.x] = d0;
+    GroupMemoryBarrierWithGroupSync();
+
+    // Mip 1 (1/2)
+    if ((gtid.x & 1u) == 0u && (gtid.y & 1u) == 0u)
+    {
+        float d1 = ClosestDepth4(
+            gsDepth[gtid.y][gtid.x],
+            gsDepth[gtid.y][gtid.x + 1u],
+            gsDepth[gtid.y + 1u][gtid.x],
+            gsDepth[gtid.y + 1u][gtid.x + 1u]);
+        gsDepth[gtid.y][gtid.x] = d1;
+
+        uint2 mip1Size = max(uint2(1, 1), uint2(_WorldGiHiZSize.xy) >> 1u);
+        uint2 dst1 = id.xy >> 1u;
+        if (dst1.x < mip1Size.x && dst1.y < mip1Size.y)
+            _WorldGiHiZMip1[dst1] = d1;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Mip 2 (1/4)
+    if ((gtid.x & 3u) == 0u && (gtid.y & 3u) == 0u)
+    {
+        float d2 = ClosestDepth4(
+            gsDepth[gtid.y][gtid.x],
+            gsDepth[gtid.y][gtid.x + 2u],
+            gsDepth[gtid.y + 2u][gtid.x],
+            gsDepth[gtid.y + 2u][gtid.x + 2u]);
+        gsDepth[gtid.y][gtid.x] = d2;
+
+        uint2 mip2Size = max(uint2(1, 1), uint2(_WorldGiHiZSize.xy) >> 2u);
+        uint2 dst2 = id.xy >> 2u;
+        if (dst2.x < mip2Size.x && dst2.y < mip2Size.y)
+            _WorldGiHiZMip2[dst2] = d2;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Mip 3 (1/8)
+    if (gtid.x == 0u && gtid.y == 0u)
+    {
+        float d3 = ClosestDepth4(
+            gsDepth[0][0],
+            gsDepth[0][4],
+            gsDepth[4][0],
+            gsDepth[4][4]);
+
+        uint2 mip3Size = max(uint2(1, 1), uint2(_WorldGiHiZSize.xy) >> 3u);
+        uint2 dst3 = gid.xy;
+        if (dst3.x < mip3Size.x && dst3.y < mip3Size.y)
+            _WorldGiHiZMip3[dst3] = d3;
+    }
+}

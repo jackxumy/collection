@@ -2,10 +2,13 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.SceneManagement;
+using UnityEngine.Rendering.Universal;
+using Collection.EnhancedGI;
+using Collection.WorldGI;
 
 namespace Collection.Lighting
 {
-    [DisallowMultipleComponent, RequireComponent(typeof(DynamicGlobalIllumination))]
+    [DisallowMultipleComponent]
     public sealed class ClassroomLightingPanel : MonoBehaviour
     {
         [SerializeField] private bool expanded = true;
@@ -13,6 +16,10 @@ namespace Collection.Lighting
         private readonly List<Lamp> lamps = new List<Lamp>();
         private DynamicGlobalIllumination gi;
         private Action restoreGi;
+        private EnhancedGiCamera enhancedGi;
+        private WorldGiSettings worldGi;
+        private UniversalAdditionalCameraData cameraData;
+        private bool showLegacyGi;
         private Light sun;
         private Water.SkyEnvironment weather;
         private Water.SkyEnvironment.DebugSettings initialWeather;
@@ -77,7 +84,62 @@ namespace Collection.Lighting
         private void OnEnable()
         {
             gi = GetComponent<DynamicGlobalIllumination>();
-            restoreGi = CaptureGi(gi);
+            restoreGi = gi ? CaptureGi(gi) : () => { };
+            worldGi = GetComponent<WorldGiSettings>();
+            enhancedGi = worldGi ? null : GetComponent<EnhancedGiCamera>();
+            if (worldGi)
+            {
+                bool enabledAtStart = worldGi.enabled;
+                float initRadius = worldGi.nearRadius;
+                int initSlices = worldGi.sliceCount;
+                int initSteps = worldGi.stepsPerSide;
+                float initThickness = worldGi.surfaceThickness;
+                float initOcc = worldGi.occlusionStrength;
+                float initBounce = worldGi.nearBounceStrength;
+                bool initTemporal = worldGi.temporalStabilization;
+                float initSat = worldGi.bounceSaturation;
+                float initContrast = worldGi.occlusionContrast;
+                float initTint = worldGi.shadowTintStrength;
+                var initDebug = worldGi.debugView;
+                restoreGi = () =>
+                {
+                    worldGi.enabled = enabledAtStart;
+                    worldGi.nearRadius = initRadius;
+                    worldGi.sliceCount = initSlices;
+                    worldGi.stepsPerSide = initSteps;
+                    worldGi.surfaceThickness = initThickness;
+                    worldGi.occlusionStrength = initOcc;
+                    worldGi.nearBounceStrength = initBounce;
+                    worldGi.temporalStabilization = initTemporal;
+                    worldGi.bounceSaturation = initSat;
+                    worldGi.occlusionContrast = initContrast;
+                    worldGi.shadowTintStrength = initTint;
+                    worldGi.debugView = initDebug;
+                };
+            }
+            else if (enhancedGi)
+            {
+                cameraData = GetComponent<Camera>().GetUniversalAdditionalCameraData();
+                var restoreLegacy = restoreGi;
+                bool enabledAtStart = enhancedGi.enabled;
+                float initialRadius = enhancedGi.radius;
+                float initialOcclusion = enhancedGi.occlusion;
+                var initialDebug = enhancedGi.debugView;
+                bool initialBounceEnabled = enhancedGi.ltcDiffuseBounce;
+                float initialBounce = enhancedGi.bounce;
+                restoreGi = () =>
+                {
+                    restoreLegacy();
+                    showLegacyGi = false;
+                    cameraData.SetRenderer(1);
+                    enhancedGi.enabled = enabledAtStart;
+                    enhancedGi.radius = initialRadius;
+                    enhancedGi.occlusion = initialOcclusion;
+                    enhancedGi.debugView = initialDebug;
+                    enhancedGi.ltcDiffuseBounce = initialBounceEnabled;
+                    enhancedGi.bounce = initialBounce;
+                };
+            }
             sun = RenderSettings.sun;
             if (sun != null)
             {
@@ -195,9 +257,61 @@ namespace Collection.Lighting
         }
 
         private static readonly string[] QualityNames = { "低", "中", "高", "极高" };
+        private static readonly string[] WorldGiDebugNames = { "照明", "可见性", "弯曲法线", "近场反弹", "辐射捕获", "Hi-Z", "置信度" };
 
         private void DrawGi()
         {
+            if (worldGi)
+            {
+                worldGi.enabled = GUILayout.Toggle(worldGi.enabled, "启用 WorldGI (SSILVB)");
+                worldGi.nearRadius = Slider("近场半径（米）", worldGi.nearRadius, 0.25f, 4f);
+                worldGi.sliceCount = Integer("地平线切片数", worldGi.sliceCount, 1, 4);
+                worldGi.stepsPerSide = Integer("每侧 Hi-Z 步数", worldGi.stepsPerSide, 3, 10);
+                worldGi.surfaceThickness = Slider("表面厚度（米）", worldGi.surfaceThickness, 0.02f, 0.5f);
+                worldGi.occlusionStrength = Slider("接触遮蔽强度", worldGi.occlusionStrength, 0f, 1f);
+                worldGi.nearBounceStrength = Slider("近场反弹强度", worldGi.nearBounceStrength, 0f, 2f);
+                GUILayout.Space(6f);
+                worldGi.temporalStabilization = GUILayout.Toggle(worldGi.temporalStabilization, "全分辨率时域稳定");
+                if (worldGi.temporalStabilization)
+                {
+                    worldGi.temporalHistoryWeight = Slider("历史权重", worldGi.temporalHistoryWeight, 0f, 0.95f);
+                    worldGi.temporalClampGamma = Slider("防拖影夹紧 γ", worldGi.temporalClampGamma, 0.5f, 3f);
+                }
+                GUILayout.Space(6f);
+                GUILayout.Label("风格化控制（默认物理中性）", section);
+                worldGi.bounceSaturation = Slider("色溢饱和度", worldGi.bounceSaturation, 0f, 2.5f);
+                worldGi.occlusionContrast = Slider("遮蔽对比度", worldGi.occlusionContrast, 0.5f, 2.5f);
+                worldGi.shadowTintStrength = Slider("暗部染色强度", worldGi.shadowTintStrength, 0f, 0.5f);
+                GUILayout.Space(6f);
+                GUILayout.Label("调试视图", section);
+                worldGi.debugView = (WorldGiSettings.DebugView)GUILayout.SelectionGrid(
+                    (int)worldGi.debugView, WorldGiDebugNames, 3);
+                return;
+            }
+            if (enhancedGi)
+            {
+                bool legacy = GUILayout.Toggle(showLegacyGi, "旧动态 GI 对照");
+                if (legacy != showLegacyGi)
+                {
+                    showLegacyGi = legacy;
+                    cameraData.SetRenderer(legacy ? 0 : 1);
+                }
+                if (!showLegacyGi)
+                {
+                    enhancedGi.enabled = GUILayout.Toggle(enhancedGi.enabled, "启用 URP 近场增强");
+                    enhancedGi.radius = Slider("接触遮蔽半径（米）", enhancedGi.radius, 0.05f, 1f);
+                    enhancedGi.occlusion = Slider("接触遮蔽强度", enhancedGi.occlusion, 0f, 1f);
+                    enhancedGi.ltcDiffuseBounce = GUILayout.Toggle(enhancedGi.ltcDiffuseBounce, "近场颜色传递（LTC 材质）");
+                    if (enhancedGi.ltcDiffuseBounce)
+                        enhancedGi.bounce = Slider("颜色传递强度", enhancedGi.bounce, 0f, 1f);
+                    bool visibility = enhancedGi.debugView == EnhancedGiCamera.DebugView.Visibility;
+                    enhancedGi.debugView = GUILayout.Toggle(visibility, "显示近场可见性")
+                        ? EnhancedGiCamera.DebugView.Visibility : EnhancedGiCamera.DebugView.Lighting;
+                    return;
+                }
+            }
+            if (!gi)
+                return;
             gi.enabled = GUILayout.Toggle(gi.enabled, "启用全局光照");
             gi.indirectOnly = GUILayout.Toggle(gi.indirectOnly, "只看间接光");
             gi.screenTraces = GUILayout.Toggle(gi.screenTraces, "屏幕空间追踪");

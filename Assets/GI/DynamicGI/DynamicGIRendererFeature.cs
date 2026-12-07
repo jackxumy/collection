@@ -17,6 +17,7 @@ namespace Collection.Lighting
         public static RenderTexture HistoryInspection;
         public static RenderTexture[] SupportInspection;
         public static ComputeBuffer HitCounts;
+        public static ComputeBuffer TraceCoverage;
 #endif
         private Material material;
         private GiPass pass;
@@ -52,7 +53,8 @@ namespace Collection.Lighting
                 if (mainCamera && mainCamera.gameObject.scene == UnityEngine.SceneManagement.SceneManager.GetActiveScene())
                     mainCamera.TryGetComponent(out bakeSettings);
             }
-            bool hasBakedDiffuse = bakeSettings && bakeSettings.HasBakedDiffuseSky;
+            bool hasBakedDiffuse = bakeSettings && bakeSettings.isActiveAndEnabled && bakeSettings.intensity > 0f &&
+                renderingData.cameraData.renderType == CameraRenderType.Base && bakeSettings.HasBakedDiffuseSky;
             Shader.SetGlobalInt("_GiApplyBakedSky", hasBakedDiffuse ? 1 : 0);
             if (hasBakedDiffuse)
             {
@@ -82,6 +84,7 @@ namespace Collection.Lighting
             CoreUtils.Destroy(material);
             material = null;
             Shader.SetGlobalFloat(EnabledId, 0f);
+            Shader.SetGlobalInt("_GiApplyBakedSky", 0);
         }
 
         private sealed class KeywordPass : ScriptableRenderPass
@@ -92,6 +95,7 @@ namespace Collection.Lighting
             {
                 var commands = CommandBufferPool.Get("Dynamic GI disable");
                 commands.SetGlobalFloat(EnabledId, 0f);
+                commands.SetGlobalInt("_GiApplyBakedSky", 0);
                 context.ExecuteCommandBuffer(commands);
                 CommandBufferPool.Release(commands);
             }
@@ -134,6 +138,8 @@ namespace Collection.Lighting
             private Vector3 historyPosition;
             private int geometryRevision, lightingRevision, lastLightingChange, frame, previousConfiguration;
             private bool historyValid;
+            private int stableViewFrames, previousTransformRevision;
+            private const int StableViewConvergenceFrames = 32;
             private int write;
             private int motionDraws;
             internal DynamicGlobalIllumination Settings { private get; set; }
@@ -186,6 +192,7 @@ namespace Collection.Lighting
                 try
                 {
                     commands.SetGlobalFloat(EnabledId, 0f);
+                    Settings.Scene.CacheMembership = Settings.cacheSceneMembership;
                     if (!Settings.Scene.Bind(commands, camera, Settings.referenceMode))
                     {
                         historyValid = false;
@@ -231,7 +238,7 @@ namespace Collection.Lighting
                     bool skipFullTemporal = (skip & 32) != 0;
                     fullDiffuse = skipFullTemporal ? upsampled : fullHistory[fullCurrent];
                     fullSpecular = skipFullTemporal ? upsampledSpecular : fullHistorySpecular[fullCurrent];
-                    ClusterRenderer.SetGiInputs(camera, fullDiffuse.rt, fullSpecular.rt, Mathf.Max(0f, Settings.intensity), Settings.indirectOnly);
+
                     int current = write, previous = 1 - write;
                     bool jitter = supportsJitter && !reference;
                     bool geometryHistory = supportsGeometryHistory && !reference;
@@ -294,8 +301,10 @@ namespace Collection.Lighting
                     bool rejectFireflies = !reference && Shader.GetGlobalInt("_GiDebugRejectFireflies") != 0;
                     bool specularUpsample = !reference && Shader.GetGlobalInt("_GiDebugSpecularUpsample") != 0;
                     bool ignoreObjectMotion = Shader.GetGlobalInt("_GiIgnoreObjectMotion") != 0;
-                    bool motionSpike = !reference && Shader.GetGlobalInt("_GiDebugMotionSpike") != 0;
-                    bool fallbackBox = !reference && Shader.GetGlobalInt("_GiDebugFallbackBox") != 0;
+                    // Default to reprojected spike rejection and the full-resolution clamp fallback.
+                    // A negative debug value restores the original comparison path.
+                    bool motionSpike = geometryHistory && Shader.GetGlobalInt("_GiDebugMotionSpike") >= 0;
+                    bool fallbackBox = geometryHistory && Shader.GetGlobalInt("_GiDebugFallbackBox") >= 0;
                     int seedOffset = reference ? 0 : Shader.GetGlobalInt("_GiDebugSeedOffset");
                     int configuration = ((bounces, traceDistance, Settings.screenTraces, distanceField, reference, reflections),
                         (jitter, computeGather, computeGather && directionBuckets, geometryHistory, ignoreObjectMotion, spacing,
@@ -310,11 +319,34 @@ namespace Collection.Lighting
                     Matrix4x4 view = data.GetViewMatrix();
                     Matrix4x4 viewProjection = data.GetGPUProjectionMatrix() * view;
 
+                    commands.SetGlobalFloat("_DynamicGIIntensity", Mathf.Max(0f, Settings.intensity));
+                    commands.SetGlobalFloat("_DynamicGIRoughReflections", reflections);
+                    commands.SetGlobalFloat("_DynamicGIOnly", Settings.indirectOnly ? 1f : 0f);
+                    commands.SetGlobalInt("_DynamicGIScreenProbes", screenProbes ? 1 : 0);
+                    bool unchanged = useHistory && fullHistoryValid && !fullResized && viewProjection == historyVP &&
+                        previousTransformRevision == Settings.Scene.TransformRevision &&
+                        lightingRevision == Settings.Scene.LightingRevision;
+                    stableViewFrames = unchanged ? Mathf.Min(StableViewConvergenceFrames, stableViewFrames + 1) : 0;
+                    if (Settings.stabilizeStaticView && !reference && skip == 0 &&
+                        stableViewFrames >= StableViewConvergenceFrames)
+                    {
+                        fullDiffuse = fullHistory[fullPrevious];
+                        fullSpecular = fullHistorySpecular[fullPrevious];
+                        PublishResult(commands, camera);
+                        RestoreCameraTargets(commands, ref renderingData, camera, viewProjection);
+                        context.ExecuteCommandBuffer(commands);
+                        return;
+                    }
+
                     using (new ProfilingScope(commands, sampler))
                     {
                         if (distanceField)
+                        {
+                            commands.BeginSample("GI.VolumeUpdate");
                             volume.Update(commands, Settings.Scene, camera, Settings.EffectiveVolumeResolution, Settings.volumeLevels,
                                 Settings.volumeExtent, frame, seedOffset, traceDistance, (skip & 1) != 0, emitterCards, bakedDiffuseSky);
+                            commands.EndSample("GI.VolumeUpdate");
+                        }
                         commands.SetGlobalFloat("_DynamicGIVolumeEnabled", distanceField ? 1f : 0f);
                         CoreUtils.SetKeyword(material, "DYNAMIC_GI_REFERENCE", reference);
                         CoreUtils.SetKeyword(material, "DYNAMIC_GI_GEOMETRY_HISTORY", geometryHistory);
@@ -352,9 +384,9 @@ namespace Collection.Lighting
                         commands.SetGlobalInt("_DynamicGIRays", Settings.EffectiveRayCount);
                         commands.SetGlobalFloat("_DynamicGIDistance", traceDistance);
                         commands.SetGlobalInt("_DynamicGIScreenTraces", Settings.screenTraces ? 1 : 0);
-                        commands.SetGlobalFloat("_DynamicGIIntensity", Mathf.Max(0f, Settings.intensity));
-                        commands.SetGlobalFloat("_DynamicGIRoughReflections", reflections);
-                        commands.SetGlobalFloat("_DynamicGIOnly", Settings.indirectOnly ? 1f : 0f);
+
+
+
                         commands.SetGlobalVector("_DynamicGIProbeSize", new Vector4(descriptor.width, descriptor.height,
                             1f / descriptor.width, 1f / descriptor.height));
                         commands.SetGlobalMatrix("_DynamicGIPreviousVP", historyVP);
@@ -368,7 +400,6 @@ namespace Collection.Lighting
                         commands.SetGlobalTexture(HistorySpecular, historySpecular[previous].nameID);
                         commands.SetGlobalVector("_GiScreenSize", new Vector4(full.width, full.height, 1f / full.width, 1f / full.height));
                         DrawObjectMotion(commands, full, useHistory && movingObjects && !reference && !ignoreObjectMotion);
-                        commands.SetGlobalInt("_DynamicGIScreenProbes", screenProbes ? 1 : 0);
                         if (screenProbes || computeGather)
                         {
                             // URP owns the prepass textures. Copy their decoded geometry into explicitly bound resources.
@@ -378,10 +409,13 @@ namespace Collection.Lighting
                             geometry.graphicsFormat = GraphicsFormat.R16G16B16A16_SFloat;
                             RenderingUtils.ReAllocateIfNeeded(ref geometryNormal, geometry, name: "_GiScreenNormal");
                             Bind(commands, geometryPosition, geometryNormal);
+                            commands.BeginSample("GI.ReceiverGeometry");
                             CoreUtils.DrawFullScreen(commands, material, shaderPassId: 3);
+                            commands.EndSample("GI.ReceiverGeometry");
                         }
                         if (screenProbes)
                         {
+                            commands.BeginSample("GI.ScreenProbes");
                             probes.Execute(commands, new GiScreenProbes.Inputs
                             {
                                 scene = Settings.Scene,
@@ -416,8 +450,10 @@ namespace Collection.Lighting
                                 previousView = historyView,
                                 previousCamera = historyPosition
                             });
+                            commands.EndSample("GI.ScreenProbes");
                         }
 
+                        commands.BeginSample("GI.Gather");
                         if (computeGather)
                         {
                             DispatchGather(commands, camera, view, viewProjection, descriptor, full, jitterOffset, traceDistance,
@@ -438,6 +474,8 @@ namespace Collection.Lighting
                             Bind(commands, samples, samplesSpecular);
                             CoreUtils.DrawFullScreen(commands, material, shaderPassId: 0);
                         }
+                        commands.EndSample("GI.Gather");
+                        commands.BeginSample("GI.LowTemporal");
                         commands.SetGlobalTexture(Probe, samples.nameID);
                         commands.SetGlobalTexture(ProbeSpecular, samplesSpecular.nameID);
                         if (geometryHistory)
@@ -452,6 +490,7 @@ namespace Collection.Lighting
                         else
                             Bind(commands, history[current], historySpecular[current]);
                         CoreUtils.DrawFullScreen(commands, material, shaderPassId: 1);
+                        commands.EndSample("GI.LowTemporal");
                         commands.SetGlobalTexture(ResolvedSpecular, historySpecular[current].nameID);
                         bool filterDiffuse = geometryFilter && (skip & 16) == 0;
                         commands.SetGlobalFloat("_GiHasFilteredVariance", filterDiffuse ? 1f : 0f);
@@ -460,10 +499,14 @@ namespace Collection.Lighting
                             commands.SetGlobalTexture("_GiCurrentNormal", historyNormal[current].nameID);
                             commands.SetGlobalTexture("_GiCurrentMoments", historyMoments[current].nameID);
                         }
+                        commands.BeginSample("GI.Atrous");
                         var resolvedDiffuse = filterDiffuse ? FilterDiffuse(commands, current) : history[current];
+                        commands.EndSample("GI.Atrous");
                         commands.SetGlobalTexture(Resolved, resolvedDiffuse.nameID);
                         Bind(commands, upsampled, upsampledSpecular);
+                        commands.BeginSample("GI.Upsample");
                         CoreUtils.DrawFullScreen(commands, material, shaderPassId: 2);
+                        commands.EndSample("GI.Upsample");
                         commands.SetGlobalTexture("_DynamicGIUpsampled", upsampled.nameID);
                         commands.SetGlobalTexture("_DynamicGIUpsampledSpecular", upsampledSpecular.nameID);
                         commands.SetGlobalTexture("_DynamicGIFullHistory", fullHistory[fullPrevious].nameID);
@@ -472,7 +515,9 @@ namespace Collection.Lighting
                         if (!skipFullTemporal)
                         {
                             Bind(commands, fullDiffuse, fullSpecular);
+                            commands.BeginSample("GI.FullTemporal");
                             CoreUtils.DrawFullScreen(commands, material, shaderPassId: 4);
+                            commands.EndSample("GI.FullTemporal");
 #if UNITY_EDITOR
                             if (!reference && HistoryInspection)
                             {
@@ -483,17 +528,11 @@ namespace Collection.Lighting
                             }
 #endif
                         }
-                        commands.SetGlobalTexture(DiffuseFull, fullDiffuse.nameID);
-                        commands.SetGlobalTexture(SpecularFull, fullSpecular.nameID);
-                        commands.SetGlobalFloat(EnabledId, 1f);
-                    }
-                    // Depth of this frame is final here: GPU-driven geometry builds its occlusion pyramid from it.
-                    ClusterRenderer.NotifyDepthReady(commands, camera, data.cameraTargetDescriptor.width,
-                        data.cameraTargetDescriptor.height, viewProjection);
+                        PublishResult(commands, camera);
 
-                    // Restore the camera targets for the opaque pass.
-                    CoreUtils.SetRenderTarget(commands, renderingData.cameraData.renderer.cameraColorTargetHandle,
-                        renderingData.cameraData.renderer.cameraDepthTargetHandle);
+
+                    }
+                    RestoreCameraTargets(commands, ref renderingData, camera, viewProjection);
                     context.ExecuteCommandBuffer(commands);
                     write = previous;
                     fullWrite = fullPrevious;
@@ -504,6 +543,7 @@ namespace Collection.Lighting
                     historyPosition = camera.transform.position;
                     previousConfiguration = configuration;
                     geometryRevision = Settings.Scene.Revision;
+                    previousTransformRevision = Settings.Scene.TransformRevision;
                     lightingRevision = Settings.Scene.LightingRevision;
                     historyValid = true;
                 }
@@ -511,6 +551,24 @@ namespace Collection.Lighting
                 {
                     CommandBufferPool.Release(commands);
                 }
+            }
+
+            private void PublishResult(CommandBuffer commands, Camera camera)
+            {
+                float intensity = Mathf.Max(0f, Settings.intensity);
+                ClusterRenderer.SetGiInputs(camera, fullDiffuse.rt, fullSpecular.rt, intensity, Settings.indirectOnly);
+                commands.SetGlobalTexture(DiffuseFull, fullDiffuse.nameID);
+                commands.SetGlobalTexture(SpecularFull, fullSpecular.nameID);
+                commands.SetGlobalFloat(EnabledId, 1f);
+            }
+
+            private static void RestoreCameraTargets(CommandBuffer commands, ref RenderingData data, Camera camera,
+                Matrix4x4 viewProjection)
+            {
+                ClusterRenderer.NotifyDepthReady(commands, camera, data.cameraData.cameraTargetDescriptor.width,
+                    data.cameraData.cameraTargetDescriptor.height, viewProjection);
+                CoreUtils.SetRenderTarget(commands, data.cameraData.renderer.cameraColorTargetHandle,
+                    data.cameraData.renderer.cameraDepthTargetHandle);
             }
 
             private bool CanGatherInCompute()
@@ -632,11 +690,21 @@ namespace Collection.Lighting
                     commands.EnableShaderKeyword("GI_INSPECT_SDF");
                     commands.SetComputeBufferParam(compute, kernel, "_GiHitCounts", HitCounts);
                 }
+                bool inspectCoverage = TraceCoverage != null && !reservoir;
+                if (inspectCoverage)
+                {
+                    if (TraceCoverage.count != 11 + probe.width * probe.height)
+                        throw new System.InvalidOperationException("Trace coverage dimensions differ from the compute gather.");
+                    commands.EnableShaderKeyword("GI_TRACE_COVERAGE");
+                    commands.SetComputeBufferParam(compute, kernel, "_GiTraceCoverage", TraceCoverage);
+                }
 #endif
                 commands.DispatchCompute(compute, kernel, x, y, 1);
 #if UNITY_EDITOR
                 if (HitCounts != null)
                     commands.DisableShaderKeyword("GI_INSPECT_SDF");
+                if (inspectCoverage)
+                    commands.DisableShaderKeyword("GI_TRACE_COVERAGE");
 #endif
                 if (reservoir)
                 {

@@ -268,7 +268,9 @@ internal static partial class GiGapValidation
 
     public static void RunFlicker1080() => RunFlickerAtResolution(1920, 1080, "Artifacts/GiFlicker1080");
 
-    private static void RunFlickerAtResolution(int width, int height, string folder)
+    public static void RunFlickerAcceptance() => RunFlickerAtResolution(1920, 1080, "Artifacts/GiFlickerAcceptance", true);
+
+    private static void RunFlickerAtResolution(int width, int height, string folder, bool acceptance = false)
     {
         Report.Clear();
         Directory.CreateDirectory(folder);
@@ -279,7 +281,7 @@ internal static partial class GiGapValidation
         camera.targetTexture = target;
         geometry = Enumerable.Repeat(true, width * height).ToArray();
         geometryCount = geometry.Length;
-        Line($"GIScene {width}x{height}, static saved view, clouds frozen; 48 frames to converge, then 32 measured frames. {DescribeQuality(gi)}");
+        Line($"GIScene {width}x{height}, static saved view, clouds frozen; 48 frames to converge, then {(acceptance ? 120 : 32)} measured frames. {DescribeQuality(gi)}");
         Line("flicker = mean over pixels of temporal std / mean; unstable = pixels with std/mean > 10%; fireflies = pixels whose " +
              "brightest frame exceeds 2x their mean (and 0.02 absolute)");
         float reflections = gi.roughReflections;
@@ -292,7 +294,16 @@ internal static partial class GiGapValidation
         int savedFireflies = Shader.GetGlobalInt("_GiDebugRejectFireflies");
         try
         {
-            FlickerCensus("full image (default settings)", camera, folder, true);
+            double p95 = FlickerCensus("full image (default settings)", camera, folder, true,
+                frames: acceptance ? 120 : 32, requireConstant: acceptance);
+            if (acceptance)
+            {
+                if (!(p95 <= 0.00001))
+                    throw new InvalidOperationException("The settled still view still flickers. See the P95 and heat map.");
+                VerifySettledViewInvalidation(camera, width, height);
+                Debug.Log($"GI_STATIC_STABILITY_OK p95={p95:P5}");
+                return;
+            }
             Shader.SetGlobalInt("_GiDebugTemporalFireflies", -1);
             FlickerCensus("full image, temporal spike rejection off", camera, folder, true, "-without-temporal");
             Shader.SetGlobalInt("_GiDebugTemporalFireflies", savedTemporalFireflies);
@@ -344,6 +355,44 @@ internal static partial class GiGapValidation
         Debug.Log("GI_FLICKER_OK " + Report);
     }
 
+    private static void VerifySettledViewInvalidation(Camera camera, int width, int height)
+    {
+        var feature = GetMotionRendererFeatures().OfType<DynamicGIRendererFeature>().Single();
+        int before = MotionPassStat(feature, "GatherDispatches");
+        if (before == 0) throw new InvalidOperationException("The acceptance scene needs the compute gather backend.");
+
+        ReadMotionFrame(camera, width, height, false);
+        if (MotionPassStat(feature, "GatherDispatches") != before)
+            throw new InvalidOperationException("A settled view should reuse its resolved GI.");
+
+        var lamp = new GameObject("GI stability test light").AddComponent<Light>();
+        lamp.type = LightType.Point;
+        lamp.range = 8f;
+        lamp.transform.position = camera.transform.position;
+        var position = camera.transform.position;
+        try
+        {
+            ReadMotionFrame(camera, width, height, false);
+            if (MotionPassStat(feature, "GatherDispatches") <= before)
+                throw new InvalidOperationException("A lighting change did not resume GI.");
+            int afterLight = MotionPassStat(feature, "GatherDispatches");
+            for (int frame = 0; frame < Converged; frame++)
+                ReadMotionFrame(camera, width, height, false);
+            int settled = MotionPassStat(feature, "GatherDispatches");
+            if (settled <= afterLight) throw new InvalidOperationException("Lighting update did not converge.");
+            camera.transform.position += camera.transform.right * 0.05f;
+            ReadMotionFrame(camera, width, height, false);
+            if (MotionPassStat(feature, "GatherDispatches") <= settled)
+                throw new InvalidOperationException("Camera movement did not resume GI.");
+            Line("Settled reuse, lighting invalidation and camera invalidation passed.");
+        }
+        finally
+        {
+            camera.transform.position = position;
+            Object.DestroyImmediate(lamp.gameObject);
+        }
+    }
+
     private static Camera PrepareStaticValidationCamera()
     {
         UnityEditor.ShaderUtil.allowAsyncCompilation = false;
@@ -365,9 +414,8 @@ internal static partial class GiGapValidation
         return camera;
     }
 
-    private static void FlickerCensus(string label, Camera camera, string folder, bool save, string suffix = "")
+    private static double FlickerCensus(string label, Camera camera, string folder, bool save, string suffix = "", int frames = 32, bool requireConstant = false)
     {
-        const int frames = 32;
         // Every profile starts with the same clipmap, temporal history and random sequence.
         GetMotionRendererFeatures().OfType<DynamicGIRendererFeature>().Single().Create();
         int width = target.width, height = target.height;
@@ -377,6 +425,8 @@ internal static partial class GiGapValidation
         var sum = new double[n];
         var squares = new double[n];
         var peak = new float[n];
+        var minimum = new float[n];
+        Array.Fill(minimum, float.PositiveInfinity);
         Color[] last = null;
         var watch = Stopwatch.StartNew();
         for (int f = 0; f < frames; f++)
@@ -386,19 +436,26 @@ internal static partial class GiGapValidation
             {
                 float l = Lum(last[i]);
                 sum[i] += l;
-                squares[i] += l * l;
+                squares[i] += (double)l * l;
                 peak[i] = Mathf.Max(peak[i], l);
+                minimum[i] = Mathf.Min(minimum[i], l);
             }
         }
         double ms = watch.Elapsed.TotalMilliseconds / frames;
         double flicker = 0, image = 0;
         int unstable = 0, fireflies = 0;
         var heat = new Color[n];
+        var nonDark = new float[n];
+        int nonDarkCount = 0, changed = 0;
         for (int i = 0; i < n; i++)
         {
             double mean = sum[i] / frames;
+            if (double.IsNaN(mean) || double.IsInfinity(mean) || peak[i] - minimum[i] > 0.0001f)
+                changed++;
             double std = Math.Sqrt(Math.Max(0.0, squares[i] / frames - mean * mean));
             double relative = std / Math.Max(mean, 1e-3);
+            if (mean >= 0.02 && !double.IsNaN(relative) && !double.IsInfinity(relative))
+                nonDark[nonDarkCount++] = (float)relative;
             flicker += std;
             image += mean;
             if (relative > 0.1)
@@ -411,12 +468,19 @@ internal static partial class GiGapValidation
         }
         Line($"[Flicker] {label}: flicker {flicker / Math.Max(1e-9, image):P2}, unstable {unstable} px ({unstable / (float)n:P2}), " +
              $"fireflies {fireflies} px ({fireflies / (float)n:P3}), {ms:F1} ms/frame");
+        Array.Sort(nonDark, 0, nonDarkCount);
+        double p95 = nonDarkCount == 0 ? double.NaN : nonDark[(int)Math.Ceiling(0.95 * nonDarkCount) - 1];
+        Line($"[Flicker] {label}: non-dark P95 {p95:P3} ({nonDarkCount} pixels with mean luminance >= 0.02)");
         if (save)
         {
             exposure = 0.8f / Mathf.Max(1e-4f, Percentile(last, 0.95f));
             Write("flicker-heat" + suffix, heat, false, folder, width, height);
             Write("frame" + suffix, last.Select(c => new Color(c.r * exposure, c.g * exposure, c.b * exposure)).ToArray(), true, folder, width, height);
         }
+        Line($"[Flicker] {label}: {changed} pixels varied by more than 0.0001 linear luminance.");
+        if (requireConstant && changed != 0)
+            throw new InvalidOperationException("Settled image still contains changing pixels. See the heat map.");
+        return p95;
     }
 
     private static void Measure(Scene scene, Camera camera, DynamicGlobalIllumination gi)

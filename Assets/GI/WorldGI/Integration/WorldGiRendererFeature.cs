@@ -1,0 +1,411 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+
+namespace Collection.WorldGI
+{
+    /// <summary>
+    /// URP ScriptableRendererFeature entry point for WorldGI.
+    /// Isolates all URP-specific hooks (AO channel, GBuffer, camera lifecycle) inside Integration/.
+    /// </summary>
+    public sealed class WorldGiRendererFeature : ScriptableRendererFeature
+    {
+        [Header("Near-Field Shaders (M1)")]
+        [SerializeField] private ComputeShader hizCompute;
+        [SerializeField] private ComputeShader ssilvbCompute;
+        [SerializeField] private ComputeShader temporalCompute;
+        [SerializeField] private Shader compositeShader;
+
+        [Header("Far-Field Voxel Clipmap Shaders (M2)")]
+        [SerializeField] private Shader voxelizeShader;
+        [SerializeField] private ComputeShader injectLightCompute;
+        [SerializeField] private ComputeShader propagateCompute;
+
+        [Header("Specular GI Shaders (M3)")]
+        [SerializeField] private ComputeShader ssrCompute;
+
+        [Header("Renderer Mode")]
+        [SerializeField] private bool deferredRenderer = true;
+
+        private Material compositeMaterial;
+        private WorldGiStatePool statePool;
+        private WorldGiDepthAndCapture depthAndCapture;
+        private WorldGiNearField nearField;
+        private WorldGiVoxelClipmap voxelClipmap;
+        private MeshVoxelSource meshVoxelSource;
+        private WorldGiSsr ssr;
+
+        private NearFieldPass nearFieldPass;
+        private CompositeAndCapturePass compositePass;
+        private DebugPass debugPass;
+        private bool loggedConflict;
+
+        public override void Create()
+        {
+            Dispose(true);
+
+            if (!SystemInfo.supportsComputeShaders || compositeShader == null || !compositeShader.isSupported)
+                return;
+
+            compositeMaterial = CoreUtils.CreateEngineMaterial(compositeShader);
+            statePool = new WorldGiStatePool();
+            depthAndCapture = new WorldGiDepthAndCapture(hizCompute);
+            nearField = new WorldGiNearField(ssilvbCompute, temporalCompute);
+            voxelClipmap = new WorldGiVoxelClipmap(injectLightCompute, propagateCompute);
+            meshVoxelSource = new MeshVoxelSource(voxelizeShader);
+            ssr = new WorldGiSsr(ssrCompute);
+
+            nearFieldPass = new NearFieldPass(depthAndCapture, nearField, deferredRenderer);
+            compositePass = new CompositeAndCapturePass(depthAndCapture, voxelClipmap, meshVoxelSource, ssr, compositeMaterial, deferredRenderer);
+            debugPass = new DebugPass(compositeMaterial);
+        }
+
+        public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData renderingData)
+        {
+            if (compositeMaterial == null || nearFieldPass == null || !depthAndCapture.IsValid || !nearField.IsValid)
+                return;
+
+            ref var camData = ref renderingData.cameraData;
+            if (camData.cameraType != CameraType.Game ||
+                camData.renderType != CameraRenderType.Base ||
+                camData.camera.stereoEnabled)
+                return;
+
+            if (!camData.camera.TryGetComponent(out WorldGiSettings settings) || !settings.isActiveAndEnabled)
+                return;
+
+            // Enforce strict mutual exclusion with legacy GI systems on the same camera.
+            if (HasConflictingLegacyGi(camData.camera))
+            {
+                if (!loggedConflict)
+                {
+                    Debug.LogError("[WorldGI] Conflicting legacy GI component (DynamicGlobalIllumination or EnhancedGiCamera) is active on the same camera. Disable legacy GI before enabling WorldGiSettings.", camData.camera);
+                    loggedConflict = true;
+                }
+                return;
+            }
+            loggedConflict = false;
+
+            var state = statePool.GetOrCreate(camData.camera);
+            nearFieldPass.Setup(settings, state);
+            compositePass.Setup(settings, state);
+
+            renderer.EnqueuePass(nearFieldPass);
+            renderer.EnqueuePass(compositePass);
+
+            if (settings.debugView != WorldGiSettings.DebugView.None)
+            {
+                debugPass.Setup(settings, state);
+                renderer.EnqueuePass(debugPass);
+            }
+        }
+
+        private static bool HasConflictingLegacyGi(Camera camera)
+        {
+            var dynamicGi = camera.GetComponent("DynamicGlobalIllumination") as Behaviour;
+            if (dynamicGi != null && dynamicGi.isActiveAndEnabled)
+                return true;
+
+            var enhancedGi = camera.GetComponent("EnhancedGiCamera") as Behaviour;
+            if (enhancedGi != null && enhancedGi.isActiveAndEnabled)
+                return true;
+
+            return false;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            compositePass?.Dispose();
+            compositePass = null;
+            nearFieldPass = null;
+            debugPass = null;
+            nearField = null;
+            depthAndCapture = null;
+
+            voxelClipmap?.Dispose();
+            voxelClipmap = null;
+            meshVoxelSource?.Dispose();
+            meshVoxelSource = null;
+            ssr = null;
+
+            statePool?.Dispose();
+            statePool = null;
+
+            CoreUtils.Destroy(compositeMaterial);
+            compositeMaterial = null;
+        }
+
+        private sealed class NearFieldPass : ScriptableRenderPass
+        {
+            private static readonly int ScreenSpaceOcclusionTextureId = Shader.PropertyToID("_ScreenSpaceOcclusionTexture");
+            private static readonly int AmbientOcclusionParamId = Shader.PropertyToID("_AmbientOcclusionParam");
+
+            private readonly WorldGiDepthAndCapture depthAndCapture;
+            private readonly WorldGiNearField nearField;
+            private readonly ProfilingSampler sampler = new ProfilingSampler("WorldGI.NearField");
+
+            private WorldGiSettings settings;
+            private WorldGiCameraState state;
+
+            public NearFieldPass(WorldGiDepthAndCapture depthAndCapture, WorldGiNearField nearField, bool deferred)
+            {
+                this.depthAndCapture = depthAndCapture;
+                this.nearField = nearField;
+                // Run right after DepthNormals prepass in both Deferred and Forward so _CameraDepthTexture
+                // and _CameraNormalsTexture contain ALL opaque geometry (Deferred Lit + ForwardOnly LtcAreaLit)
+                // before DeferredLights and ForwardOnly shading read _ScreenSpaceOcclusionTexture.
+                renderPassEvent = RenderPassEvent.AfterRenderingPrePasses + 1;
+                ConfigureInput(ScriptableRenderPassInput.Depth | ScriptableRenderPassInput.Normal);
+            }
+
+            public void Setup(WorldGiSettings settings, WorldGiCameraState state)
+            {
+                this.settings = settings;
+                this.state = state;
+            }
+
+            public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData)
+            {
+                if (settings == null || state == null)
+                    return;
+
+                bool needForwardAlbedo = settings.captureForwardOnlyAlbedo &&
+                    (settings.nearBounceStrength > 1e-4f || (settings.enableFarField && settings.farFieldStrength > 1e-4f));
+                state.EnsureResources(renderingData.cameraData.cameraTargetDescriptor, needForwardAlbedo);
+
+                var cmd = CommandBufferPool.Get();
+                using (new ProfilingScope(cmd, sampler))
+                {
+                    depthAndCapture.BuildHiZ(cmd, state);
+                    nearField.Execute(cmd, ref renderingData.cameraData, settings, state);
+
+                    // Publish stabilized visibility V through URP's native indirect AO channel (direct AO = 0).
+                    cmd.SetGlobalTexture(ScreenSpaceOcclusionTextureId, state.VisibilityTex.nameID);
+                    cmd.SetGlobalVector(AmbientOcclusionParamId, new Vector4(1.0f, 0.0f, 0.0f, 0.0f));
+                    CoreUtils.SetKeyword(cmd, "_SCREEN_SPACE_OCCLUSION", true);
+                }
+
+                context.ExecuteCommandBuffer(cmd);
+                CommandBufferPool.Release(cmd);
+            }
+
+            public override void OnCameraCleanup(CommandBuffer cmd)
+            {
+                CoreUtils.SetKeyword(cmd, "_SCREEN_SPACE_OCCLUSION", false);
+            }
+        }
+
+        private sealed class CompositeAndCapturePass : ScriptableRenderPass
+        {
+            private static readonly int ResolvedBounceId = Shader.PropertyToID("_WorldGiResolvedBounce");
+            private static readonly int BentNormalRawId = Shader.PropertyToID("_WorldGiBentNormalRaw");
+            private static readonly int ForwardAlbedoId = Shader.PropertyToID("_WorldGiForwardAlbedo");
+            private static readonly int StylizeParamsId = Shader.PropertyToID("_WorldGiStylizeParams");
+            private static readonly int ShadowTintId = Shader.PropertyToID("_WorldGiShadowTint");
+            private static readonly int FarParamsId = Shader.PropertyToID("_WorldGiFarParams");
+            private static readonly int SkyColorId = Shader.PropertyToID("_WorldGiSkyColor");
+            private static readonly int InvVpId = Shader.PropertyToID("_WorldGiInvVP");
+            private static readonly int SpecularFilteredId = Shader.PropertyToID("_WorldGiSpecularFiltered");
+            private static readonly ShaderTagId EnhancedGiDiffuseSourceTag = new ShaderTagId("EnhancedGiDiffuseSource");
+
+            private readonly WorldGiDepthAndCapture depthAndCapture;
+            private readonly WorldGiVoxelClipmap voxelClipmap;
+            private readonly MeshVoxelSource meshVoxelSource;
+            private readonly WorldGiSsr ssr;
+            private readonly Material compositeMaterial;
+            private readonly bool deferred;
+            private readonly ProfilingSampler sampler = new ProfilingSampler("WorldGI.CompositeAndCapture");
+            private readonly ProfilingSampler farFieldSampler = new ProfilingSampler("WorldGI.FarFieldClipmap");
+            private readonly ProfilingSampler ssrSampler = new ProfilingSampler("WorldGI.SpecularSSR");
+            private readonly RenderTargetIdentifier[] forwardCaptureTargets = new RenderTargetIdentifier[2];
+            private RTHandle forwardScratchRadiance;
+
+            private WorldGiSettings settings;
+            private WorldGiCameraState state;
+
+            public CompositeAndCapturePass(
+                WorldGiDepthAndCapture depthAndCapture,
+                WorldGiVoxelClipmap voxelClipmap,
+                MeshVoxelSource meshVoxelSource,
+                WorldGiSsr ssr,
+                Material compositeMaterial,
+                bool deferred)
+            {
+                this.depthAndCapture = depthAndCapture;
+                this.voxelClipmap = voxelClipmap;
+                this.meshVoxelSource = meshVoxelSource;
+                this.ssr = ssr;
+                this.compositeMaterial = compositeMaterial;
+                this.deferred = deferred;
+                renderPassEvent = RenderPassEvent.AfterRenderingOpaques;
+                ConfigureInput(ScriptableRenderPassInput.Depth);
+            }
+
+            public void Setup(WorldGiSettings settings, WorldGiCameraState state)
+            {
+                this.settings = settings;
+                this.state = state;
+            }
+
+            public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData)
+            {
+                if (settings == null || state == null)
+                    return;
+
+                var renderer = renderingData.cameraData.renderer;
+                var colorTarget = renderer.cameraColorTargetHandle;
+                var depthTarget = renderer.cameraDepthTargetHandle;
+
+                var cmd = CommandBufferPool.Get();
+                Matrix4x4 vp = renderingData.cameraData.GetGPUProjectionMatrix() * renderingData.cameraData.GetViewMatrix();
+                Matrix4x4 invVp = vp.inverse;
+
+                using (new ProfilingScope(cmd, sampler))
+                {
+                    bool farFieldActive = settings.enableFarField && voxelClipmap != null && voxelClipmap.IsValid &&
+                                          meshVoxelSource != null && meshVoxelSource.IsValid;
+                    if (farFieldActive)
+                    {
+                        using (new ProfilingScope(cmd, farFieldSampler))
+                        {
+                            voxelClipmap.Update(cmd, ref renderingData, settings, meshVoxelSource);
+                        }
+                    }
+
+                    bool specularActive = settings.enableSpecularGi && ssr != null && ssr.IsValid &&
+                                          (settings.specularStrength * settings.stylizedSpecularScale > 1e-4f ||
+                                           settings.debugView == WorldGiSettings.DebugView.Specular);
+                    if (specularActive)
+                    {
+                        using (new ProfilingScope(cmd, ssrSampler))
+                        {
+                            ssr.Execute(cmd, ref renderingData.cameraData, settings, state, voxelClipmap, farFieldActive, deferred);
+                        }
+                        cmd.SetGlobalTexture(SpecularFilteredId, state.SpecularFiltered.nameID);
+                    }
+
+                    bool doBounce = settings.nearBounceStrength > 1e-4f || settings.shadowTintStrength > 1e-4f ||
+                                    (farFieldActive && settings.farFieldStrength > 1e-4f) ||
+                                    (specularActive && settings.specularStrength * settings.stylizedSpecularScale > 1e-4f);
+                    bool hasForwardAlbedo = false;
+
+                    if (doBounce && settings.captureForwardOnlyAlbedo && state.ForwardAlbedo != null && state.ForwardCaptureDepth != null)
+                    {
+                        var desc = renderingData.cameraData.cameraTargetDescriptor;
+                        desc.msaaSamples = 1;
+                        desc.bindMS = false;
+                        desc.depthBufferBits = 0;
+                        desc.useMipMap = false;
+                        desc.autoGenerateMips = false;
+                        RenderingUtils.ReAllocateIfNeeded(ref forwardScratchRadiance, desc,
+                            FilterMode.Point, TextureWrapMode.Clamp, name: "_WorldGiForwardScratch");
+
+                        forwardCaptureTargets[0] = forwardScratchRadiance.nameID;
+                        forwardCaptureTargets[1] = state.ForwardAlbedo.nameID;
+                        cmd.SetRenderTarget(forwardCaptureTargets, state.ForwardCaptureDepth.nameID);
+                        cmd.ClearRenderTarget(true, true, Color.clear);
+                        context.ExecuteCommandBuffer(cmd);
+                        cmd.Clear();
+
+                        var drawing = CreateDrawingSettings(EnhancedGiDiffuseSourceTag, ref renderingData, SortingCriteria.CommonOpaque);
+                        var filtering = new FilteringSettings(RenderQueueRange.opaque);
+                        context.DrawRenderers(renderingData.cullResults, ref drawing, ref filtering);
+                        cmd.SetGlobalTexture(ForwardAlbedoId, state.ForwardAlbedo.nameID);
+                        hasForwardAlbedo = true;
+                    }
+
+                    Color skyColor = RenderSettings.ambientSkyColor.linear * RenderSettings.ambientIntensity;
+                    cmd.SetGlobalMatrix(InvVpId, invVp);
+                    cmd.SetGlobalVector(FarParamsId, new Vector4(
+                        farFieldActive ? 1.0f : 0.0f,
+                        settings.farFieldStrength,
+                        settings.farSkyStrength,
+                        specularActive ? settings.specularStrength * settings.stylizedSpecularScale : 0.0f));
+                    cmd.SetGlobalVector(SkyColorId, skyColor);
+
+                    if (doBounce)
+                    {
+                        cmd.SetGlobalTexture(ResolvedBounceId, state.TemporalBounce[state.WriteIndex].nameID);
+                        cmd.SetGlobalTexture(BentNormalRawId, state.BentNormalRaw.nameID);
+                        cmd.SetGlobalVector(StylizeParamsId, new Vector4(
+                            settings.bounceSaturation,
+                            settings.shadowTintStrength,
+                            deferred ? 1.0f : 0.0f,
+                            hasForwardAlbedo ? 1.0f : 0.0f));
+                        cmd.SetGlobalVector(ShadowTintId, settings.shadowTint.linear);
+
+                        CoreUtils.SetRenderTarget(cmd, colorTarget, depthTarget);
+                        CoreUtils.DrawFullScreen(cmd, compositeMaterial, shaderPassId: 0);
+                    }
+
+                    // Capture post-opaque + post-bounce color as next frame's multi-bounce radiance source.
+                    depthAndCapture.CaptureOpaqueRadiance(cmd, colorTarget, state, compositeMaterial, settings.maxBounceRadiance);
+
+                    // Restore camera color/depth targets for subsequent passes (transparents, post-processing).
+                    CoreUtils.SetRenderTarget(cmd, colorTarget, depthTarget);
+                }
+
+                context.ExecuteCommandBuffer(cmd);
+                CommandBufferPool.Release(cmd);
+
+                state.AdvanceFrame(vp, renderingData.cameraData.camera.transform.position);
+            }
+
+            public void Dispose()
+            {
+                forwardScratchRadiance?.Release();
+                forwardScratchRadiance = null;
+            }
+        }
+
+        private sealed class DebugPass : ScriptableRenderPass
+        {
+            private static readonly int ResolvedBounceId = Shader.PropertyToID("_WorldGiResolvedBounce");
+            private static readonly int BentNormalRawId = Shader.PropertyToID("_WorldGiBentNormalRaw");
+            private static readonly int ResolvedGeoId = Shader.PropertyToID("_WorldGiResolvedGeo");
+            private static readonly int PrevRadianceId = Shader.PropertyToID("_WorldGiPrevRadiance");
+            private static readonly int HiZDepthId = Shader.PropertyToID("_WorldGiHiZDepth");
+            private static readonly int SpecularFilteredId = Shader.PropertyToID("_WorldGiSpecularFiltered");
+            private static readonly int DebugModeId = Shader.PropertyToID("_WorldGiDebugMode");
+
+            private readonly Material compositeMaterial;
+            private WorldGiSettings settings;
+            private WorldGiCameraState state;
+
+            public DebugPass(Material compositeMaterial)
+            {
+                this.compositeMaterial = compositeMaterial;
+                renderPassEvent = RenderPassEvent.BeforeRenderingPostProcessing;
+            }
+
+            public void Setup(WorldGiSettings settings, WorldGiCameraState state)
+            {
+                this.settings = settings;
+                this.state = state;
+            }
+
+            public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData)
+            {
+                if (settings == null || state == null || settings.debugView == WorldGiSettings.DebugView.None)
+                    return;
+
+                // Note: state.AdvanceFrame already flipped WriteIndex, so ReadIndex holds the frame just written.
+                int latest = state.ReadIndex;
+                var cmd = CommandBufferPool.Get("WorldGI.DebugView");
+                cmd.SetGlobalTexture(ResolvedBounceId, state.TemporalBounce[latest].nameID);
+                cmd.SetGlobalTexture(BentNormalRawId, state.BentNormalRaw.nameID);
+                cmd.SetGlobalTexture(ResolvedGeoId, state.TemporalGeo[latest].nameID);
+                cmd.SetGlobalTexture(PrevRadianceId, state.PreviousRadiance.nameID);
+                cmd.SetGlobalTexture(HiZDepthId, state.HiZDepth.nameID);
+                if (state.SpecularFiltered != null)
+                    cmd.SetGlobalTexture(SpecularFilteredId, state.SpecularFiltered.nameID);
+                cmd.SetGlobalInt(DebugModeId, (int)settings.debugView);
+
+                CoreUtils.SetRenderTarget(cmd, renderingData.cameraData.renderer.cameraColorTargetHandle);
+                CoreUtils.DrawFullScreen(cmd, compositeMaterial, shaderPassId: 2);
+                context.ExecuteCommandBuffer(cmd);
+                CommandBufferPool.Release(cmd);
+            }
+        }
+    }
+}

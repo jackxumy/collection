@@ -248,7 +248,9 @@ namespace Water
 
         private bool UsesSceneAtmosphere(Camera camera) =>
             camera != null && (camera.gameObject.scene == gameObject.scene || camera.cameraType == CameraType.SceneView) &&
-            UnityEngine.SceneManagement.SceneManager.GetActiveScene() == gameObject.scene &&
+            (UnityEngine.SceneManagement.SceneManager.GetActiveScene() == gameObject.scene ||
+             (camera.gameObject == gameObject && camera.cameraType == CameraType.Game &&
+              camera.TryGetComponent<Collection.Lighting.DynamicGlobalIllumination>(out _))) &&
             RenderSettings.skybox != null && RenderSettings.skybox.shader.name == "Sky/Procedural";
 
         private void BindSceneAtmosphere(ScriptableRenderContext context, Camera camera)

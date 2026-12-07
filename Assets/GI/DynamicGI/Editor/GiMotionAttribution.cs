@@ -9,6 +9,105 @@ using Object = UnityEngine.Object;
 
 internal static partial class GiGapValidation
 {
+    // Batch entry. Readbacks are confined to this inspection; use the GPU Profiler
+    // on an ordinary frame for timings so capture cost is excluded.
+    public static void RunTraceCoverage()
+    {
+        const int width = 960, height = 540;
+        var camera = PrepareStaticValidationCamera();
+        var gi = camera.GetComponent<DynamicGlobalIllumination>();
+        var feature = GetMotionRendererFeatures().OfType<DynamicGIRendererFeature>().Single();
+        var savedTarget = camera.targetTexture;
+        var savedActive = RenderTexture.active;
+        var savedScreen = gi.screenTraces;
+        var folder = Path.Combine("Artifacts", "GiTraceCoverage", DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
+        Directory.CreateDirectory(folder);
+        string[] names = { "BVH", "SdfOccupied", "SdfEmpty", "BudgetOccupied", "BudgetEmpty",
+            "LeftClipmap", "RangeLimit", "ScreenConfirmedByBVH", "ScreenRejected", "LeftScreen", "ExactRangeSky" };
+        string[] stages = { "_DynamicGIProbe", "_DynamicGIProbeSpecular", "_DynamicGIResolved",
+            "_DynamicGIUpsampled", "_DynamicGIDiffuseFull", "_DynamicGISpecularFull" };
+        int spacing = gi.EffectiveSpacing(width, height);
+        int w = (width + spacing - 1) / spacing, h = (height + spacing - 1) / spacing;
+        var records = new uint[names.Length + w * h];
+        using var coverage = new ComputeBuffer(records.Length, sizeof(uint));
+        var output = new RenderTexture(width, height, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+        var mask = new Texture2D(w, h, TextureFormat.RGB24, false, true);
+        try
+        {
+            camera.targetTexture = output;
+            foreach (bool screen in new[] { false, true })
+            {
+                gi.screenTraces = screen;
+                string prefix = Path.Combine(folder, screen ? "screen-" : "direct-");
+                var control = new byte[stages.Length][];
+                foreach (bool inspect in new[] { false, true })
+                {
+                    feature.Create();
+                    camera.Render();
+                    if (inspect)
+                    {
+                        Array.Clear(records, 0, records.Length);
+                        coverage.SetData(records);
+                        DynamicGIRendererFeature.TraceCoverage = coverage;
+                    }
+                    camera.Render();
+                    DynamicGIRendererFeature.TraceCoverage = null;
+                    for (int i = 0; i < stages.Length; i++)
+                    {
+                        var pixels = ReadCoverageStage(stages[i], inspect ? prefix + stages[i] + ".exr" : null);
+                        if (!inspect) control[i] = pixels;
+                        else if (!pixels.SequenceEqual(control[i]))
+                            throw new InvalidOperationException("Trace inspection changed " + stages[i] + " pixels.");
+                    }
+                }
+                coverage.GetData(records);
+                if (records[0] == 0 || records[1] + records[2] == 0 ||
+                    (records[7] + records[8] + records[9] > 0) != screen)
+                    throw new InvalidOperationException("Expected BVH, SDF and configured screen path coverage.");
+                for (int i = 0; i < names.Length; i++)
+                {
+                    var pixels = new Color32[w * h];
+                    for (int p = 0; p < pixels.Length; p++)
+                        pixels[p] = (records[names.Length + p] & (1u << i)) != 0 ? Color.white : Color.black;
+                    mask.SetPixels32(pixels);
+                    mask.Apply(false);
+                    File.WriteAllBytes(prefix + names[i] + ".png", mask.EncodeToPNG());
+                }
+                File.WriteAllLines(prefix + "counts.txt", names.Select((name, i) => name + " " + records[i]));
+            }
+            Debug.Log("GI_TRACE_COVERAGE_OK " + folder);
+        }
+        finally
+        {
+            DynamicGIRendererFeature.TraceCoverage = null;
+            gi.screenTraces = savedScreen;
+            camera.targetTexture = savedTarget;
+            RenderTexture.active = savedActive;
+            Object.DestroyImmediate(mask);
+            Object.DestroyImmediate(output);
+        }
+    }
+
+    private static byte[] ReadCoverageStage(string name, string path)
+    {
+        var rt = Shader.GetGlobalTexture(name) as RenderTexture;
+        if (!rt) throw new InvalidOperationException("Missing GI stage " + name);
+        var saved = RenderTexture.active;
+        var image = new Texture2D(rt.width, rt.height, TextureFormat.RGBAHalf, false, true);
+        try
+        {
+            RenderTexture.active = rt;
+            image.ReadPixels(new Rect(0, 0, rt.width, rt.height), 0, 0, false);
+            if (path != null) File.WriteAllBytes(path, image.EncodeToEXR());
+            return image.GetRawTextureData();
+        }
+        finally
+        {
+            RenderTexture.active = saved;
+            Object.DestroyImmediate(image);
+        }
+    }
+
     public static void RunMotionAttribution() => CompareMotion(0);
     public static void RunMotionSupport() => CompareMotion(-1);
     public static void RunMotionE2() => CompareMotion(2);
@@ -24,8 +123,8 @@ internal static partial class GiGapValidation
             {
                 foreach (int mode in new[] { 0, 1 })
                 {
-                    Shader.SetGlobalInt("_GiDebugMotionSpike", mode);
-                    Shader.SetGlobalInt("_GiDebugFallbackBox", mode);
+                    Shader.SetGlobalInt("_GiDebugMotionSpike", mode == 0 ? -1 : 1);
+                    Shader.SetGlobalInt("_GiDebugFallbackBox", mode == 0 ? -1 : 1);
                     Debug.Log($"EDGE_REGRESSION {name} mode={mode}");
                     exposure = 1f;
                     run();
@@ -91,6 +190,8 @@ internal static partial class GiGapValidation
             gi.nearTraceDistance = near;
             gi.raysPerProbe = rays;
             foreach (string key in globals) Shader.SetGlobalInt(key, 0);
+            Shader.SetGlobalInt("_GiDebugMotionSpike", -1);
+            Shader.SetGlobalInt("_GiDebugFallbackBox", -1);
         }
         var pass = new EdgePass {
             material = new Material(Shader.Find("Hidden/GI/MotionSparkleGeometry")),
@@ -137,7 +238,7 @@ internal static partial class GiGapValidation
             {
                 Reset();
                 var reference = References();
-                Line("GI settings: _GiDebugFallbackBox=0 _GiDebugMotionSpike=0");
+                Line("GI settings: _GiDebugFallbackBox=-1 _GiDebugMotionSpike=-1");
                 Measure("default", reference);
                 Reset();
                 string key = test == 2 ? "_GiDebugFallbackBox" : "_GiDebugMotionSpike";

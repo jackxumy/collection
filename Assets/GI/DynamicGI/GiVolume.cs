@@ -22,6 +22,7 @@ namespace Collection.Lighting
         private RenderTexture albedo, normal, seedA, seedB, sdf;
         private readonly RenderTexture[] front = new RenderTexture[2], back = new RenderTexture[2];
         private int resolution, levelCount, sceneRevision = -1, current, injectPhase;
+        private GiScene sceneOwner;
         private float baseExtent;
         private bool hasPrevious;
         private float previousBakedDiffuseSky;
@@ -117,6 +118,7 @@ namespace Collection.Lighting
             }
             surfaceIndex = 0;
             sceneRevision = -1;
+            sceneOwner = null;
             hasPrevious = false;
         }
 
@@ -212,6 +214,13 @@ namespace Collection.Lighting
             if (size != resolution || count != levelCount || albedo == null || !Mathf.Approximately(previousBakedDiffuseSky, bakedDiffuseSky))
                 Allocate(size, count);
             previousBakedDiffuseSky = bakedDiffuseSky;
+            bool ownerChanged = sceneOwner != scene;
+            if (ownerChanged)
+            {
+                sceneOwner = scene;
+                hasPrevious = false;
+                injectPhase = 0;
+            }
             bool extentChanged = !Mathf.Approximately(extent, baseExtent);
             baseExtent = extent;
             bool scrolled = (!hasPrevious || extentChanged || Shader.GetGlobalInt("_GiDebugFreezePlacement") == 0) &&
@@ -231,7 +240,7 @@ namespace Collection.Lighting
             commands.SetComputeFloatParam(shader, "_DynamicGISkyCubeWeight", scene.SkyWeight);
             commands.SetComputeFloatParam(shader, "_GiBakedDiffuseSky", bakedDiffuseSky);
 
-            bool structureChanged = scene.Revision != sceneRevision;
+            bool structureChanged = ownerChanged || scene.Revision != sceneRevision;
             int dirtyBounds = structureChanged ? 0 : CollectDirtyBounds(scene);
             bool rebuilt = structureChanged || dirtyBounds != 0 || scrolled || extentChanged;
             bool incremental = rebuilt && hasPrevious && !structureChanged && !extentChanged && dirtyBounds >= 0 &&

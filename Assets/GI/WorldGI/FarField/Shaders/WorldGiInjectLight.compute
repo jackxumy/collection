@@ -1,0 +1,234 @@
+#pragma kernel ClearVoxelRegion
+#pragma kernel InjectDirectLight
+#pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
+#pragma multi_compile _ _SHADOWS_SOFT
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/CommonMaterial.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
+#include "../../Core/Shaders/WorldGiCommon.hlsl"
+
+struct WorldGiLocalLight
+{
+    float4 positionAndInvRange; // xyz = posWS, w = 1/range
+    float4 colorAndType;        // rgb = linear color * intensity, w = 0 point / 1 spot
+    float4 directionAndSpot;    // xyz = spot forward dir, w = cos(outerHalfAngle)
+};
+
+RWTexture3D<uint> _WorldGiVoxelAlbedo;
+RWTexture3D<uint> _WorldGiVoxelEmissive;
+RWTexture3D<uint> _WorldGiVoxelNormalMask;
+RWTexture3D<float4> _WorldGiVoxelRadianceClear0;
+RWTexture3D<float4> _WorldGiVoxelRadianceClear1;
+
+Texture3D<float4> _WorldGiVoxelRadianceRead;
+RWTexture3D<float4> _WorldGiVoxelRadianceWrite;
+
+StructuredBuffer<WorldGiLocalLight> _WorldGiLocalLights;
+int _WorldGiLocalLightCount;
+
+float4 _WorldGiClipmapLevels[3];  // xyz = minWS, w = voxelSize
+float4 _WorldGiClipmapOrigins[3]; // xyz = toroidal origin
+
+int _WorldGiClearLevel;
+int4 _WorldGiClearMin;
+int4 _WorldGiClearMax;
+
+float4 _WorldGiSunDir;
+float4 _WorldGiSunColor;
+float4 _WorldGiSkyColor;
+float4 _WorldGiPropagateParams; // x = bounceDecay, y = temporalBlend, z = maxRadiance, w = unused
+
+float4 UnpackRgba8(uint packed)
+{
+    return float4(
+        float(packed & 0xffu),
+        float((packed >> 8u) & 0xffu),
+        float((packed >> 16u) & 0xffu),
+        float((packed >> 24u) & 0xffu)) * (1.0 / 255.0);
+}
+
+float3 UnpackEmissiveHdr(uint packed)
+{
+    float3 q = float3(
+        float(packed & 0x3ffu),
+        float((packed >> 10u) & 0x3ffu),
+        float((packed >> 20u) & 0x3ffu)) * (1.0 / 1023.0);
+    return (q * q) * 32.0;
+}
+
+float3 DecodeApproximateNormal(uint faceMask)
+{
+    float3 n = 0.0;
+    if ((faceMask & (1u << 0u)) != 0u) n.x += 1.0;
+    if ((faceMask & (1u << 1u)) != 0u) n.x -= 1.0;
+    if ((faceMask & (1u << 2u)) != 0u) n.y += 1.0;
+    if ((faceMask & (1u << 3u)) != 0u) n.y -= 1.0;
+    if ((faceMask & (1u << 4u)) != 0u) n.z += 1.0;
+    if ((faceMask & (1u << 5u)) != 0u) n.z -= 1.0;
+    float lenSq = dot(n, n);
+    return lenSq > 1e-4 ? n * rsqrt(lenSq) : float3(0.0, 1.0, 0.0);
+}
+
+float FaceNormalDot(uint faceMask, float3 dir)
+{
+    // Evaluate maximum positive dot across all geometry faces present in this voxel.
+    float best = 0.0;
+    if ((faceMask & (1u << 0u)) != 0u) best = max(best, dir.x);
+    if ((faceMask & (1u << 1u)) != 0u) best = max(best, -dir.x);
+    if ((faceMask & (1u << 2u)) != 0u) best = max(best, dir.y);
+    if ((faceMask & (1u << 3u)) != 0u) best = max(best, -dir.y);
+    if ((faceMask & (1u << 4u)) != 0u) best = max(best, dir.z);
+    if ((faceMask & (1u << 5u)) != 0u) best = max(best, -dir.z);
+    return saturate(best);
+}
+
+// Coarse 6-step voxel ray march to prevent local lights from leaking through solid walls.
+float TraceLocalLightVisibility(float3 originWS, float3 targetWS, int level)
+{
+    float3 levelMin = _WorldGiClipmapLevels[level].xyz;
+    float voxelSize = _WorldGiClipmapLevels[level].w;
+    int3 origin = (int3)_WorldGiClipmapOrigins[level].xyz;
+
+    float3 delta = targetWS - originWS;
+    float dist = length(delta);
+    if (dist <= voxelSize * 1.5)
+        return 1.0;
+
+    float3 dir = delta / dist;
+    float startT = voxelSize * 1.25;
+    float endT = max(startT, dist - voxelSize * 0.75);
+    const int steps = 6;
+    float stepLen = (endT - startT) / float(steps);
+
+    [unroll]
+    for (int i = 0; i < steps; i++)
+    {
+        float3 p = originWS + dir * (startT + (float(i) + 0.5) * stepLen);
+        int3 logical = (int3)floor((p - levelMin) / voxelSize);
+        if (logical.x < 0 || logical.x >= 64 || logical.y < 0 || logical.y >= 32 || logical.z < 0 || logical.z >= 64)
+            break;
+
+        int3 phys;
+        phys.x = (logical.x + origin.x) & 63;
+        phys.y = (logical.y + origin.y) & 31;
+        phys.z = ((logical.z + origin.z) & 63) + level * 64;
+
+        uint packed = _WorldGiVoxelAlbedo[phys];
+        if ((packed >> 24u) > 128u)
+            return 0.0;
+    }
+    return 1.0;
+}
+
+[numthreads(4, 4, 4)]
+void ClearVoxelRegion(uint3 id : SV_DispatchThreadID)
+{
+    int3 logical = _WorldGiClearMin.xyz + (int3)id;
+    if (logical.x >= _WorldGiClearMax.x || logical.y >= _WorldGiClearMax.y || logical.z >= _WorldGiClearMax.z)
+        return;
+
+    int level = _WorldGiClearLevel;
+    int3 origin = (int3)_WorldGiClipmapOrigins[level].xyz;
+    int3 phys;
+    phys.x = (logical.x + origin.x) & 63;
+    phys.y = (logical.y + origin.y) & 31;
+    phys.z = ((logical.z + origin.z) & 63) + level * 64;
+
+    _WorldGiVoxelAlbedo[phys] = 0u;
+    _WorldGiVoxelEmissive[phys] = 0u;
+    _WorldGiVoxelNormalMask[phys] = 0u;
+    _WorldGiVoxelRadianceClear0[phys] = 0.0;
+    _WorldGiVoxelRadianceClear1[phys] = 0.0;
+}
+
+[numthreads(4, 4, 4)]
+void InjectDirectLight(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= 64u || id.y >= 32u || id.z >= 192u)
+        return;
+
+    int3 phys = (int3)id;
+    uint packedAlbedo = _WorldGiVoxelAlbedo[phys];
+    if ((packedAlbedo >> 24u) == 0u)
+    {
+        _WorldGiVoxelRadianceWrite[phys] = 0.0;
+        return;
+    }
+
+    int level = (int)(id.z >> 6u);
+    int localPhysZ = (int)(id.z & 63u);
+    int3 origin = (int3)_WorldGiClipmapOrigins[level].xyz;
+
+    int3 logical;
+    logical.x = (phys.x - origin.x + 64) & 63;
+    logical.y = (phys.y - origin.y + 32) & 31;
+    logical.z = (localPhysZ - origin.z + 64) & 63;
+
+    float3 levelMin = _WorldGiClipmapLevels[level].xyz;
+    float voxelSize = _WorldGiClipmapLevels[level].w;
+    float3 posWS = levelMin + (float3(logical) + 0.5) * voxelSize;
+
+    float3 albedo = UnpackRgba8(packedAlbedo).rgb;
+    float3 emissive = UnpackEmissiveHdr(_WorldGiVoxelEmissive[phys]);
+    uint faceMask = _WorldGiVoxelNormalMask[phys];
+    float3 approxNormal = DecodeApproximateNormal(faceMask);
+
+    float3 directIrradiance = 0.0;
+
+    // 1. Main Directional Light (Sun) with URP Realtime Shadow Map
+    float3 sunDir = normalize(_WorldGiSunDir.xyz);
+    float sunNdotL = FaceNormalDot(faceMask, sunDir);
+    if (sunNdotL > 1e-3 && max(_WorldGiSunColor.r, max(_WorldGiSunColor.g, _WorldGiSunColor.b)) > 1e-4)
+    {
+        float3 shadowSamplePos = posWS + (approxNormal + sunDir) * (voxelSize * 0.45);
+        float4 shadowCoord = TransformWorldToShadowCoord(shadowSamplePos);
+        float sunShadow = MainLightRealtimeShadow(shadowCoord);
+        directIrradiance += _WorldGiSunColor.rgb * (sunNdotL * sunShadow);
+    }
+
+    // 2. Active Local Lights (Point & Spot) with Voxel Occlusion
+    [loop]
+    for (int i = 0; i < _WorldGiLocalLightCount; i++)
+    {
+        WorldGiLocalLight l = _WorldGiLocalLights[i];
+        float3 toLight = l.positionAndInvRange.xyz - posWS;
+        float distSq = dot(toLight, toLight);
+        float invRange = l.positionAndInvRange.w;
+        float distNormSq = distSq * (invRange * invRange);
+        if (distNormSq >= 1.0)
+            continue;
+
+        float dist = sqrt(max(distSq, 1e-4));
+        float3 lightDir = toLight / dist;
+        float nDotL = FaceNormalDot(faceMask, lightDir);
+        if (nDotL <= 1e-3)
+            continue;
+
+        float smoothFade = saturate(1.0 - distNormSq * distNormSq);
+        float atten = (smoothFade * smoothFade) / (distSq + 0.25);
+
+        if (l.colorAndType.w > 0.5)
+        {
+            float spotDot = dot(-lightDir, l.directionAndSpot.xyz);
+            float spotMask = saturate((spotDot - l.directionAndSpot.w) / max(1.0 - l.directionAndSpot.w, 1e-3));
+            atten *= spotMask * spotMask;
+        }
+
+        if (atten > 1e-4)
+        {
+            float vis = TraceLocalLightVisibility(posWS, l.positionAndInvRange.xyz, level);
+            directIrradiance += l.colorAndType.rgb * (nDotL * atten * vis);
+        }
+    }
+
+    // Outgoing direct radiance (URP convention: albedo * irradiance / PI for diffuse bounce energy conservation)
+    float3 directOutgoing = albedo * (directIrradiance * WORLDGI_INV_PI) + emissive;
+    directOutgoing = WorldGiSoftClampRadiance(directOutgoing, _WorldGiPropagateParams.z);
+
+    // Blend with previous frame's converged radiance to carry multi-bounce energy forward smoothly.
+    float3 prevRadiance = _WorldGiVoxelRadianceRead[phys].rgb;
+    float3 combined = max(directOutgoing, lerp(prevRadiance, directOutgoing, _WorldGiPropagateParams.y));
+
+    _WorldGiVoxelRadianceWrite[phys] = float4(combined, 1.0);
+}

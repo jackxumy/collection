@@ -8,6 +8,8 @@ namespace Collection.Lighting
     public sealed class DynamicGlobalIllumination : MonoBehaviour
     {
         [Min(0)] public float intensity = 1f;
+        [Tooltip("Reuse converged GI in a still view until the camera, geometry, or lighting changes.")]
+        public bool stabilizeStaticView = true;
         [Range(1, 4)] public int bounces = 2;
         [Range(1, 8)] public int raysPerProbe = 4;
         [Range(2, 8)] public int probeSpacing = 4;
@@ -88,9 +90,22 @@ namespace Collection.Lighting
         internal readonly GiScene Scene = new GiScene();
 
         // Call after changing mesh topology or editing a material in place.
+        [Tooltip("Cache scene membership. Call RefreshScene after spawning, moving between scenes or replacing objects.")]
+        public bool cacheSceneMembership;
+
+        public void RefreshScene(UnityEngine.SceneManagement.Scene scene) => Scene.RefreshScene(scene);
+        private void OnEnable()
+        {
+            UnityEngine.SceneManagement.SceneManager.sceneUnloaded += RefreshScene;
+        }
+
         public void InvalidateGeometry() => Scene.Invalidate();
 
-        private void OnDisable() => Scene.Dispose();
+        private void OnDisable()
+        {
+            UnityEngine.SceneManagement.SceneManager.sceneUnloaded -= RefreshScene;
+            Scene.Dispose();
+        }
     }
 }
 

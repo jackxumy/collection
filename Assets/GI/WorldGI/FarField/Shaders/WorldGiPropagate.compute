@@ -1,0 +1,111 @@
+#pragma kernel PropagateMultiBounce
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "../../Core/Shaders/WorldGiCommon.hlsl"
+
+Texture3D<uint> _WorldGiVoxelAlbedo;
+Texture3D<uint> _WorldGiVoxelNormalMask;
+Texture3D<float4> _WorldGiVoxelRadianceRead;
+RWTexture3D<float4> _WorldGiVoxelRadianceWrite;
+
+float4 _WorldGiClipmapLevels[3];  // xyz = minWS, w = voxelSize
+float4 _WorldGiClipmapOrigins[3]; // xyz = toroidal origin
+float4 _WorldGiSkyColor;
+float4 _WorldGiPropagateParams;   // x = bounceDecay, y = temporalBlend, z = maxRadiance, w = unused
+
+float3 UnpackAlbedoRgb(uint packed)
+{
+    return float3(
+        float(packed & 0xffu),
+        float((packed >> 8u) & 0xffu),
+        float((packed >> 16u) & 0xffu)) * (1.0 / 255.0);
+}
+
+static const int3 CardinalOffsets[6] =
+{
+    int3( 1,  0,  0),
+    int3(-1,  0,  0),
+    int3( 0,  1,  0),
+    int3( 0, -1,  0),
+    int3( 0,  0,  1),
+    int3( 0,  0, -1)
+};
+
+[numthreads(4, 4, 4)]
+void PropagateMultiBounce(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= 64u || id.y >= 32u || id.z >= 192u)
+        return;
+
+    int3 phys = (int3)id;
+    uint packedAlbedo = _WorldGiVoxelAlbedo[phys];
+    if ((packedAlbedo >> 24u) == 0u)
+    {
+        _WorldGiVoxelRadianceWrite[phys] = 0.0;
+        return;
+    }
+
+    int level = (int)(id.z >> 6u);
+    int localPhysZ = (int)(id.z & 63u);
+    int3 origin = (int3)_WorldGiClipmapOrigins[level].xyz;
+
+    int3 logical;
+    logical.x = (phys.x - origin.x + 64) & 63;
+    logical.y = (phys.y - origin.y + 32) & 31;
+    logical.z = (localPhysZ - origin.z + 64) & 63;
+
+    float3 selfRadiance = _WorldGiVoxelRadianceRead[phys].rgb;
+    float3 albedo = UnpackAlbedoRgb(packedAlbedo);
+    uint faceMask = _WorldGiVoxelNormalMask[phys];
+
+    // Gather indirect bounce from 6 cardinal directions (2-step short ray march per open face).
+    float3 gatheredIrradiance = 0.0;
+    float openFaces = 0.0;
+
+    [unroll]
+    for (int f = 0; f < 6; f++)
+    {
+        if ((faceMask & (1u << (uint)f)) == 0u)
+            continue;
+
+        openFaces += 1.0;
+        int3 stepDir = CardinalOffsets[f];
+
+        // March up to 4 voxels in this face's direction to find the nearest opposing lit surface.
+        float3 hitRad = 0.0;
+        bool hit = false;
+        [unroll]
+        for (int s = 1; s <= 4; s++)
+        {
+            int3 nLogical = logical + stepDir * s;
+            if (nLogical.x < 0 || nLogical.x >= 64 || nLogical.y < 0 || nLogical.y >= 32 || nLogical.z < 0 || nLogical.z >= 64)
+                break;
+
+            int3 nPhys;
+            nPhys.x = (nLogical.x + origin.x) & 63;
+            nPhys.y = (nLogical.y + origin.y) & 31;
+            nPhys.z = ((nLogical.z + origin.z) & 63) + level * 64;
+
+            float4 sample = _WorldGiVoxelRadianceRead[nPhys];
+            if (sample.a > 0.5)
+            {
+                hitRad = sample.rgb;
+                hit = true;
+                break;
+            }
+        }
+
+        if (hit)
+            gatheredIrradiance += hitRad;
+    }
+
+    float3 bounceOutgoing = 0.0;
+    if (openFaces > 0.5)
+    {
+        float3 avgIrradiance = gatheredIrradiance / openFaces;
+        bounceOutgoing = albedo * avgIrradiance * _WorldGiPropagateParams.x;
+    }
+
+    float3 total = WorldGiSoftClampRadiance(selfRadiance + bounceOutgoing, _WorldGiPropagateParams.z);
+    _WorldGiVoxelRadianceWrite[phys] = float4(total, 1.0);
+}

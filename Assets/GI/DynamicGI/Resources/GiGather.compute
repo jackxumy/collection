@@ -1,4 +1,5 @@
 #pragma multi_compile _ GI_INSPECT_SDF
+#pragma multi_compile _ GI_TRACE_COVERAGE
 #pragma kernel Gather
 #pragma kernel GatherDirect GI_NO_SCREEN_TRACE
 #pragma kernel GatherCandidates GI_GATHER_RESERVOIR
@@ -246,6 +247,9 @@ void GatherPixel(uint3 id)
     _GiGatherSampleOffset[id.xy] = float4(offset, samples.reflectionDistance / _DynamicGIDistance, 0.0);
     _GiGatherDiffuse[id.xy] = samples.diffuse;
     _GiGatherSpecular[id.xy] = samples.specular;
+#if defined(GI_TRACE_COVERAGE)
+    _GiTraceCoverage[11u + id.y * (uint)_DynamicGIProbeSize.x + id.x] = giTraceEvents;
+#endif
 }
 
 [numthreads(8, 8, 1)]

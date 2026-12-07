@@ -177,6 +177,109 @@ Shader "Collection/LTC Area Lit"
             #undef UniversalFragmentPBR
             ENDHLSL
         }
+        Pass
+        {
+            Name "Enhanced GI Diffuse Source"
+            Tags { "LightMode" = "EnhancedGiDiffuseSource" }
+            ZWrite On
+            ZTest LEqual
+            Cull [_Cull]
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex GiSourceVertex
+            #pragma fragment GiSourceFragment
+            #pragma shader_feature_local_fragment _ALPHATEST_ON
+            #pragma shader_feature_local_fragment _METALLICSPECGLOSSMAP
+            #pragma shader_feature_local_fragment _SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A
+            #pragma shader_feature_local_fragment _SPECULAR_SETUP
+            #pragma multi_compile_fragment _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
+            #pragma multi_compile_fragment _ _SHADOWS_SOFT
+            #pragma multi_compile_instancing
+            #include "Packages/com.unity.render-pipelines.universal/Shaders/LitInput.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+            #ifndef _SPECULARHIGHLIGHTS_OFF
+            #define _SPECULARHIGHLIGHTS_OFF 1
+            #endif
+            #include "LtcAreaLighting.hlsl"
+
+            struct SourceAttributes
+            {
+                float3 position : POSITION;
+                float3 normal : NORMAL;
+                float2 uv : TEXCOORD0;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct SourceVaryings
+            {
+                float4 positionCS : SV_POSITION;
+                float3 positionWS : TEXCOORD0;
+                float3 normalWS : TEXCOORD1;
+                float2 uv : TEXCOORD2;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            SourceVaryings GiSourceVertex(SourceAttributes input)
+            {
+                SourceVaryings output;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_TRANSFER_INSTANCE_ID(input, output);
+                output.positionWS = TransformObjectToWorld(input.position);
+                output.positionCS = TransformWorldToHClip(output.positionWS);
+                output.normalWS = TransformObjectToWorldNormal(input.normal);
+                output.uv = TRANSFORM_TEX(input.uv, _BaseMap);
+                return output;
+            }
+
+            struct SourceOutput
+            {
+                half4 radiance : SV_Target0;
+                half4 diffuse : SV_Target1;
+            };
+
+            SourceOutput GiSourceFragment(SourceVaryings input)
+            {
+                UNITY_SETUP_INSTANCE_ID(input);
+                float2 screenUV = GetNormalizedScreenSpaceUV(input.positionCS);
+                float depth = SampleSceneDepth(screenUV);
+                float sceneEye = LinearEyeDepth(depth, _ZBufferParams);
+                float surfaceEye = -TransformWorldToView(input.positionWS).z;
+                // Reject forward-only objects hidden by any opaque geometry.
+                if (unity_OrthoParams.w < 0.5) clip(0.025 - abs(surfaceEye - sceneEye));
+                else clip(0.0005 - abs(input.positionCS.z - depth));
+
+                SurfaceData surface;
+                InitializeStandardLitSurfaceData(input.uv, surface);
+                BRDFData brdf;
+                InitializeBRDFData(surface, brdf);
+                float3 normal = normalize(input.normalWS);
+                float4 shadow = TransformWorldToShadowCoord(input.positionWS);
+                #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
+                    shadow = float4(screenUV, 0, 1);
+                #endif
+                Light sun = GetMainLight(shadow);
+                half3 irradiance = sun.color * saturate(dot(normal, sun.direction)) *
+                    (sun.shadowAttenuation * sun.distanceAttenuation);
+                half3 outgoing = brdf.diffuse * irradiance;
+                if (_LtcAreaCount > 0)
+                {
+                    InputData lightInput = (InputData)0;
+                    lightInput.positionWS = input.positionWS;
+                    lightInput.normalWS = normal;
+                    lightInput.viewDirectionWS = GetWorldSpaceNormalizeViewDir(input.positionWS);
+                    outgoing += LtcDirectLight(lightInput, surface);
+                }
+
+                SourceOutput output;
+                output.radiance = half4(clamp(outgoing, 0, 8), 1);
+                output.diffuse = half4(brdf.diffuse, 1);
+                return output;
+            }
+            ENDHLSL
+        }
+
         UsePass "Universal Render Pipeline/Lit/ShadowCaster"
         UsePass "Universal Render Pipeline/Lit/DepthOnly"
         // Writes perceptual smoothness to the normals alpha so the dynamic GI can trace a GGX lobe per pixel.
@@ -224,7 +327,7 @@ Shader "Collection/LTC Area Lit"
             ENDHLSL
         }
         UsePass "Universal Render Pipeline/Lit/Meta"
-        UsePass "Universal Render Pipeline/Lit/Universal2D"
+        // The Forward Player must not import the stripped Universal2D pass.
     }
     FallBack "Hidden/Universal Render Pipeline/FallbackError"
     CustomEditor "UnityEditor.Rendering.Universal.ShaderGUI.LitShader"

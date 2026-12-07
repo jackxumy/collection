@@ -204,6 +204,20 @@ bool GiCachedSurfaceRadiance(float3 position, float3 hitNormal, out float3 radia
 #if defined(GI_INSPECT_SDF)
 RWStructuredBuffer<uint> _GiHitCounts;
 #endif
+#if defined(GI_TRACE_COVERAGE)
+// A gather texel can see several paths, including secondary lighting queries.
+// Keep an event mask per thread and a separate event histogram per dispatch.
+RWStructuredBuffer<uint> _GiTraceCoverage;
+static uint giTraceEvents;
+void GiRecordTrace(uint eventIndex)
+{
+    giTraceEvents |= 1u << eventIndex;
+    InterlockedAdd(_GiTraceCoverage[eventIndex], 1u);
+}
+#define GI_TRACE_EVENT(index) GiRecordTrace(index)
+#else
+#define GI_TRACE_EVENT(index)
+#endif
 float4 GiVolumeTrace(float3 origin, float3 direction, float startDistance, float maxDistance, float softness,
     out float skyVisibility, out float hitDistance)
 {
@@ -216,6 +230,7 @@ float4 GiVolumeTrace(float3 origin, float3 direction, float startDistance, float
     {
         if (t >= maxDistance)
         {
+            GI_TRACE_EVENT(6);
             skyVisibility = saturate(skyVisibility);
             return 0.0; // left the trace range: the caller adds the sky
         }
@@ -224,6 +239,7 @@ float4 GiVolumeTrace(float3 origin, float3 direction, float startDistance, float
         float distanceToSurface = GiSampleSdf(p, level);
         if (level < 0)
         {
+            GI_TRACE_EVENT(5);
             skyVisibility = saturate(skyVisibility);
             return 0.0; // left the clipmap
         }
@@ -236,6 +252,7 @@ float4 GiVolumeTrace(float3 origin, float3 direction, float startDistance, float
             float3 surfaceNormal = GiUnpackUnorm4(GI_LOAD_NORMAL(GiVoxelIndex(level, p))).xyz * 2.0 - 1.0;
             if (abs(dot(surfaceNormal, direction)) > 0.25)
             {
+                GI_TRACE_EVENT(GI_LOAD_NORMAL(GiVoxelIndex(level, p)) == 0u ? 2u : 1u);
                 #if defined(GI_INSPECT_SDF)
                     InterlockedAdd(_GiHitCounts[0], 1u);
                     if (GI_LOAD_NORMAL(GiVoxelIndex(level, p)) == 0u)
@@ -253,6 +270,7 @@ float4 GiVolumeTrace(float3 origin, float3 direction, float startDistance, float
     // Step budget exhausted (grazing rays along walls or down corridors): the ray is still inside the scene,
     // so it must not see the sky. Use the nearest surface it was creeping along.
     skyVisibility = 0.0;
+    GI_TRACE_EVENT(GI_LOAD_NORMAL(GiVoxelIndex(lastLevel, p)) == 0u ? 4u : 3u);
     #if defined(GI_INSPECT_SDF)
         InterlockedAdd(_GiHitCounts[2], 1u);
     #endif

@@ -230,6 +230,11 @@ PrefabInstance:
       propertyPath: m_BackGroundColor.r
       value: 0.5
       objectReference: {fileID: 0}
+    - target: {fileID: -7902151933555164767, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: intensity
+      value: 2
+      objectReference: {fileID: 0}
     - target: {fileID: -7719244153182567407, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_StaticEditorFlags
@@ -249,6 +254,11 @@ PrefabInstance:
         type: 3}
       propertyPath: m_StaticEditorFlags
       value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: -6394638229385703497, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_RendererIndex
+      value: 3
       objectReference: {fileID: 0}
     - target: {fileID: -4581026798865858565, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
@@ -325,6 +335,11 @@ PrefabInstance:
       propertyPath: m_Shadows.m_Type
       value: 2
       objectReference: {fileID: 0}
+    - target: {fileID: 2107874876533841640, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_Intensity
+      value: 2
+      objectReference: {fileID: 0}
     - target: {fileID: 2604614911986860602, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_StaticEditorFlags
@@ -388,7 +403,11 @@ PrefabInstance:
     m_RemovedComponents: []
     m_RemovedGameObjects: []
     m_AddedGameObjects: []
-    m_AddedComponents: []
+    m_AddedComponents:
+    - targetCorrespondingSourceObject: {fileID: -1844682303593995822, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      insertIndex: -1
+      addedObject: {fileID: 1475031329}
   m_SourcePrefab: {fileID: 100100000, guid: 124b157bd70bf94449125e0e8416aae0, type: 3}
 --- !u!108 &1475031326 stripped
 Light:
@@ -396,6 +415,46 @@ Light:
     type: 3}
   m_PrefabInstance: {fileID: 1475031325}
   m_PrefabAsset: {fileID: 0}
+--- !u!4 &1475031327 stripped
+Transform:
+  m_CorrespondingSourceObject: {fileID: -8679921383154817045, guid: 124b157bd70bf94449125e0e8416aae0,
+    type: 3}
+  m_PrefabInstance: {fileID: 1475031325}
+  m_PrefabAsset: {fileID: 0}
+--- !u!1 &1475031328 stripped
+GameObject:
+  m_CorrespondingSourceObject: {fileID: -1844682303593995822, guid: 124b157bd70bf94449125e0e8416aae0,
+    type: 3}
+  m_PrefabInstance: {fileID: 1475031325}
+  m_PrefabAsset: {fileID: 0}
+--- !u!114 &1475031329
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1475031328}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 8aa2ea2ea6e297a47822f7c8f37f5c68, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  nearRadius: 1.75
+  sliceCount: 2
+  stepsPerSide: 6
+  surfaceThickness: 0.14
+  occlusionStrength: 0.85
+  nearBounceStrength: 1
+  maxBounceRadiance: 6
+  temporalStabilization: 1
+  temporalHistoryWeight: 0.85
+  temporalClampGamma: 1.25
+  bounceSaturation: 1
+  occlusionContrast: 1
+  shadowTint: {r: 0, g: 0, b: 0, a: 1}
+  shadowTintStrength: 0
+  captureForwardOnlyAlbedo: 1
+  debugView: 0
 --- !u!1 &1475031330
 GameObject:
   m_ObjectHideFlags: 0
@@ -439,12 +498,17 @@ MonoBehaviour:
   m_Enabled: 1
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: 4d3f0e42b4094550b812ae85b0256863, type: 3}
-  m_Name:
-  m_EditorClassIdentifier:
+  m_Name: 
+  m_EditorClassIdentifier: 
+  timeOfDay: 0.31
   sun: {fileID: 1475031326}
   reflectionShader: {fileID: 4800000, guid: c90b09a25a274faebab384eea9835d1f, type: 3}
+  reflectionOcean: {fileID: 0}
   atmosphereOnly: 1
   weatherShelter: {fileID: 1475031327}
+  sunAzimuth: 30
+  sunStrength: 1.65
+  rain: 0
   cloudsEnabled: 1
   cloudCoverage: 0.67
   cloudBase: 64
@@ -453,18 +517,23 @@ MonoBehaviour:
   cloudSpeed: 0.35
   cloudSteps: 96
   cloudDrawDistance: 4000
+  cloudAppearance:
+    density: 0.62
+    weatherScale: 0.9
+    profile: 0.4
+    bottomFade: 0.065
+    erosion: 0.72
+    detailScale: 1.18
+    forwardScattering: 0.7
+    diffusion: 0.9
+    skyFill: 1
+    lightSteps: 12
   fogEnabled: 1
   fogBase: -2
   fogHeight: 16
   fogDensity: 1.4
   fogBeamStrength: 4
   fogSteps: 24
---- !u!4 &1475031327 stripped
-Transform:
-  m_CorrespondingSourceObject: {fileID: -8679921383154817045, guid: 124b157bd70bf94449125e0e8416aae0, type: 3}
-  m_PrefabInstance: {fileID: 1475031325}
-  m_PrefabAsset: {fileID: 0}
-
 --- !u!114 &1475031333
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -475,8 +544,8 @@ MonoBehaviour:
   m_Enabled: 1
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: 1a19e0da51224a4eb7075f80abaa8ad0, type: 3}
-  m_Name:
-  m_EditorClassIdentifier:
+  m_Name: 
+  m_EditorClassIdentifier: 
   model: {fileID: 1475031327}
 --- !u!1660057539 &9223372036854775807
 SceneRoots:

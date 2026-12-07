@@ -56,3 +56,9 @@ Thumbs.db
 Desktop.ini
 
 # Keep Assets, Packages, ProjectSettings, and Unity .meta files in Git.
+
+# Preserve renderer and script GUIDs for the Enhanced GI assets.
+!/Assets/GI/EnhancedGI.meta
+!/Assets/GI/EnhancedGI/**/*.meta
+!/Assets/Settings/URP-EnhancedGI-Forward.asset.meta
+!/Assets/Settings/URP-EnhancedGI-Deferred.asset.meta

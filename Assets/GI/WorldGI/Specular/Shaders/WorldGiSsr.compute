@@ -1,0 +1,275 @@
+#pragma kernel TraceSsr
+#pragma kernel FilterSsr
+#pragma multi_compile _ _GBUFFER_NORMALS_OCT
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "../../Core/Shaders/WorldGiCommon.hlsl"
+#include "../../FarField/Shaders/WorldGiConeTrace.hlsl"
+
+TEXTURE2D_X(_CameraNormalsTexture);
+TEXTURE2D_X(_GBuffer2);
+Texture2D<float> _WorldGiHiZDepth;
+Texture2D<float4> _WorldGiPrevRadiance;
+Texture2D<float4> _WorldGiPrevGeo;
+
+Texture2D<float4> _WorldGiSpecularInput;
+RWTexture2D<float4> _WorldGiSpecularOut;
+
+SamplerState sampler_WorldGi_point_clamp;
+SamplerState sampler_WorldGi_linear_clamp;
+
+float4x4 _WorldGiVP;
+float4x4 _WorldGiInvVP;
+float4x4 _WorldGiPrevVP;
+float4x4 _WorldGiPrevInvVP;
+
+float4 _WorldGiHalfSize;   // xy = halfW, halfH; zw = 1/halfW, 1/halfH
+float4 _WorldGiCameraPos;  // xyz = camPosWS, w = unused
+float4 _WorldGiSsrParams;  // x = maxSteps, y = maxDist, z = minSmoothness, w = hasPrevRadiance
+float4 _WorldGiSsrFlags;   // x = hasFarField, y = farSkyStrength, z = isDeferred, w = frameIndex
+float4 _WorldGiSkyColor;
+
+void SampleNormalAndSmoothness(float2 uv, out float3 normalWS, out float smoothness)
+{
+    float4 packed = SAMPLE_TEXTURE2D_X_LOD(_CameraNormalsTexture, sampler_WorldGi_point_clamp, uv, 0);
+#if defined(_GBUFFER_NORMALS_OCT)
+    half2 remapped = half2(Unpack888ToFloat2(packed.xyz));
+    half2 oct = remapped * half(2.0) - half(1.0);
+    normalWS = normalize((float3)UnpackNormalOctQuadEncode(oct));
+#else
+    float3 n = packed.xyz;
+    float lenSq = dot(n, n);
+    normalWS = lenSq > 1e-6 ? n * rsqrt(lenSq) : float3(0.0, 1.0, 0.0);
+#endif
+
+    smoothness = saturate(packed.a);
+    if (_WorldGiSsrFlags.z > 0.5 && smoothness < 1e-3)
+    {
+        float gSmooth = SAMPLE_TEXTURE2D_X_LOD(_GBuffer2, sampler_WorldGi_point_clamp, uv, 0).a;
+        smoothness = saturate(gSmooth);
+    }
+}
+
+bool ReprojectHitRadiance(float3 hitPosWS, float maxDistError, out float3 hitColor)
+{
+    hitColor = 0.0;
+    float2 prevUV;
+    float clipW;
+    if (!WorldGiProjectToUv(hitPosWS, _WorldGiPrevVP, prevUV, clipW))
+        return false;
+
+    float4 prevGeo = _WorldGiPrevGeo.SampleLevel(sampler_WorldGi_point_clamp, prevUV, 0);
+    if (!WorldGiIsValidDepth(prevGeo.b))
+        return false;
+
+    float3 prevPosWS = WorldGiReconstructWorldPos(prevUV, prevGeo.b, _WorldGiPrevInvVP);
+    if (length(prevPosWS - hitPosWS) > maxDistError)
+        return false;
+
+    hitColor = _WorldGiPrevRadiance.SampleLevel(sampler_WorldGi_linear_clamp, prevUV, 0).rgb;
+    return true;
+}
+
+float ComputeEdgeFade(float2 uv)
+{
+    float2 edge = min(uv, 1.0 - uv);
+    float m = min(edge.x, edge.y);
+    return smoothstep(0.0, 0.08, m);
+}
+
+[numthreads(8, 8, 1)]
+void TraceSsr(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_WorldGiHalfSize.x || id.y >= (uint)_WorldGiHalfSize.y)
+        return;
+
+    float2 uv = (float2(id.xy) + 0.5) * _WorldGiHalfSize.zw;
+    float rawDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, uv, 0);
+    if (!WorldGiIsValidDepth(rawDepth))
+    {
+        _WorldGiSpecularOut[id.xy] = 0.0;
+        return;
+    }
+
+    float3 normalWS;
+    float smoothness;
+    SampleNormalAndSmoothness(uv, normalWS, smoothness);
+
+    if (smoothness < 0.05)
+    {
+        _WorldGiSpecularOut[id.xy] = 0.0;
+        return;
+    }
+
+    float3 posWS = WorldGiReconstructWorldPos(uv, rawDepth, _WorldGiInvVP);
+    float3 viewDirWS = normalize(_WorldGiCameraPos.xyz - posWS);
+    float3 reflDirWS = reflect(-viewDirWS, normalWS);
+    float perceptualRoughness = 1.0 - smoothness;
+
+    float3 ssrColor = 0.0;
+    float ssrConfidence = 0.0;
+
+    // 1. Hierarchical screen-space ray march for glossy surfaces when previous-frame radiance is available.
+    if (_WorldGiSsrParams.w > 0.5 && smoothness >= _WorldGiSsrParams.z)
+    {
+        int maxSteps = clamp((int)_WorldGiSsrParams.x, 8, 32);
+        float maxDist = _WorldGiSsrParams.y;
+        float jitter = WorldGiIgn(float2(id.xy), (uint)_WorldGiSsrFlags.w);
+
+        float3 rayOrigin = posWS + normalWS * 0.035;
+        float stepDist = maxDist / float(maxSteps);
+
+        // Adaptive exponential-linear march in world space projected to Hi-Z screen space.
+        float prevT = 0.0;
+        [loop]
+        for (int s = 0; s < maxSteps; s++)
+        {
+            float fracT = (float(s) + 0.25 + 0.75 * jitter) / float(maxSteps);
+            float t = maxDist * (0.25 * fracT + 0.75 * fracT * fracT);
+            float3 samplePos = rayOrigin + reflDirWS * t;
+
+            float2 sampleUV;
+            float clipW;
+            if (!WorldGiProjectToUv(samplePos, _WorldGiVP, sampleUV, clipW))
+                break;
+
+            float mip = clamp(floor(perceptualRoughness * 3.0), 0.0, 2.0);
+            float sceneDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, sampleUV, mip);
+            if (!WorldGiIsValidDepth(sceneDepth))
+            {
+                prevT = t;
+                continue;
+            }
+
+            float3 scenePosWS = WorldGiReconstructWorldPos(sampleUV, sceneDepth, _WorldGiInvVP);
+            float rayEyeDist = length(samplePos - _WorldGiCameraPos.xyz);
+            float sceneEyeDist = length(scenePosWS - _WorldGiCameraPos.xyz);
+
+            float thickness = max(0.08, (t - prevT) * 1.65);
+            if (rayEyeDist >= sceneEyeDist && (rayEyeDist - sceneEyeDist) < thickness)
+            {
+                // 3-step binary refinement for crisp contact reflections.
+                float lo = prevT;
+                float hi = t;
+                float2 hitUV = sampleUV;
+                float3 hitPos = scenePosWS;
+
+                [unroll]
+                for (int r = 0; r < 3; r++)
+                {
+                    float mid = 0.5 * (lo + hi);
+                    float3 midPos = rayOrigin + reflDirWS * mid;
+                    float2 midUV;
+                    float midW;
+                    if (!WorldGiProjectToUv(midPos, _WorldGiVP, midUV, midW))
+                        break;
+                    float midDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, midUV, 0);
+                    if (WorldGiIsValidDepth(midDepth))
+                    {
+                        float3 midScenePos = WorldGiReconstructWorldPos(midUV, midDepth, _WorldGiInvVP);
+                        if (length(midPos - _WorldGiCameraPos.xyz) >= length(midScenePos - _WorldGiCameraPos.xyz))
+                        {
+                            hi = mid;
+                            hitUV = midUV;
+                            hitPos = midScenePos;
+                        }
+                        else
+                        {
+                            lo = mid;
+                        }
+                    }
+                }
+
+                float3 reprojected;
+                if (ReprojectHitRadiance(hitPos, max(0.12, t * 0.12), reprojected))
+                {
+                    float edgeFade = ComputeEdgeFade(hitUV);
+                    float roughFade = saturate((smoothness - _WorldGiSsrParams.z) / max(1.0 - _WorldGiSsrParams.z, 0.2));
+                    float distFade = saturate(1.0 - hi / maxDist);
+                    ssrColor = reprojected;
+                    ssrConfidence = edgeFade * distFade * lerp(0.35, 1.0, roughFade);
+                }
+                break;
+            }
+
+            prevT = t;
+        }
+    }
+
+    // 2. Seamless Far-Field Voxel Specular Cone Fallback (off-screen / missed / rough surfaces).
+    float3 farSpec = 0.0;
+    if (ssrConfidence < 0.99 && _WorldGiSsrFlags.x > 0.5)
+    {
+        float3 sky = _WorldGiSkyColor.rgb * _WorldGiSsrFlags.y;
+        farSpec = WorldGiTraceSpecularCone(posWS, normalWS, reflDirWS, perceptualRoughness, sky);
+    }
+
+    float3 finalSpec = lerp(farSpec, ssrColor, ssrConfidence);
+    _WorldGiSpecularOut[id.xy] = float4(max(0.0, finalSpec), smoothness);
+}
+
+[numthreads(8, 8, 1)]
+void FilterSsr(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_WorldGiHalfSize.x || id.y >= (uint)_WorldGiHalfSize.y)
+        return;
+
+    float2 uv = (float2(id.xy) + 0.5) * _WorldGiHalfSize.zw;
+    float centerDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, uv, 0);
+    float4 center = _WorldGiSpecularInput.Load(int3(id.xy, 0));
+
+    if (!WorldGiIsValidDepth(centerDepth) || center.a < 0.05)
+    {
+        _WorldGiSpecularOut[id.xy] = center;
+        return;
+    }
+
+    float3 centerPosWS = WorldGiReconstructWorldPos(uv, centerDepth, _WorldGiInvVP);
+    float3 centerNormal;
+    float centerSmooth;
+    SampleNormalAndSmoothness(uv, centerNormal, centerSmooth);
+
+    // Mirror surfaces stay razor sharp; rougher surfaces get wider bilateral smoothing.
+    float roughness = 1.0 - centerSmooth;
+    float blurAmount = saturate(roughness * 1.4);
+    int2 maxCoord = int2(_WorldGiHalfSize.xy) - 1;
+
+    float3 sum = center.rgb;
+    float wSum = 1.0;
+
+    [unroll]
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            if (dx == 0 && dy == 0)
+                continue;
+
+            int2 nCoord = clamp(int2(id.xy) + int2(dx, dy), int2(0, 0), maxCoord);
+            float2 nUv = (float2(nCoord) + 0.5) * _WorldGiHalfSize.zw;
+            float nDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, nUv, 0);
+            if (!WorldGiIsValidDepth(nDepth))
+                continue;
+
+            float3 nPosWS = WorldGiReconstructWorldPos(nUv, nDepth, _WorldGiInvVP);
+            float planeErr = abs(dot(nPosWS - centerPosWS, centerNormal));
+            float wPlane = saturate(1.0 - planeErr * 16.0);
+
+            float3 nNormal;
+            float nSmooth;
+            SampleNormalAndSmoothness(nUv, nNormal, nSmooth);
+            float wNormal = saturate((dot(centerNormal, nNormal) - 0.85) * 6.67);
+            float wSmooth = saturate(1.0 - abs(centerSmooth - nSmooth) * 4.0);
+
+            float w = wPlane * wNormal * wSmooth * blurAmount;
+            if (w > 1e-3)
+            {
+                sum += _WorldGiSpecularInput.Load(int3(nCoord, 0)).rgb * w;
+                wSum += w;
+            }
+        }
+    }
+
+    _WorldGiSpecularOut[id.xy] = float4(sum / wSum, centerSmooth);
+}

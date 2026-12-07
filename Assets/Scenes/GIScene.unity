@@ -303,12 +303,12 @@ GameObject:
   - component: {fileID: 961739752}
   - component: {fileID: 961739751}
   - component: {fileID: 961739750}
-  - component: {fileID: 961739754}
   - component: {fileID: 961739755}
   - component: {fileID: 961739756}
   - component: {fileID: 961739757}
   - component: {fileID: 961739758}
   - component: {fileID: 961739759}
+  - component: {fileID: 961739760}
   m_Layer: 0
   m_Name: Main Camera
   m_TagString: MainCamera
@@ -333,7 +333,7 @@ MonoBehaviour:
   m_RequiresOpaqueTextureOption: 2
   m_CameraType: 0
   m_Cameras: []
-  m_RendererIndex: -1
+  m_RendererIndex: 3
   m_VolumeLayerMask:
     serializedVersion: 2
     m_Bits: 1
@@ -434,52 +434,6 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: -0.64, y: 165.4, z: 0}
---- !u!114 &961739754
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 961739749}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: f32358dd48b3496eac42a45011e56e89, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  intensity: 1.45
-  bounces: 3
-  raysPerProbe: 6
-  probeSpacing: 4
-  maximumProbeDimension: 320
-  traceDistance: 45
-  surfaceUpdatesPerFrame: 1024
-  roughReflections: 1
-  screenTraces: 0
-  distanceFieldTracing: 1
-  nearTraceDistance: 3
-  volumeResolution: 128
-  volumeLevels: 3
-  volumeExtent: 16
-  screenProbes: 0
-  screenProbeSpacing: 16
-  importanceSampling: 1
-  probeSpatialFilter: 1
-  adaptiveProbes: 1
-  worldProbes: 1
-  worldProbeSpacing: 0.5
-  worldProbeResolution: 32
-  worldProbeLevels: 2
-  useBakedDiffuseSky: 1
-  bakedSkyIntensity: 0.115
-  bakedSkyBlend: 0.25
-  indirectOnly: 0
-  referenceMode: 0
-  quality: 1
-  useQualityPreset: 0
-  protectProbeResolution: 0
-  reservoirSampling: 0
-  toneMappedHistory: 1
-  filterReflectionHitDistance: 0
 --- !u!114 &961739755
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -579,6 +533,34 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   shadowDistance: 25
+--- !u!114 &961739760
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 961739749}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 8aa2ea2ea6e297a47822f7c8f37f5c68, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  nearRadius: 1.75
+  sliceCount: 2
+  stepsPerSide: 6
+  surfaceThickness: 0.14
+  occlusionStrength: 0.85
+  nearBounceStrength: 1
+  maxBounceRadiance: 6
+  temporalStabilization: 1
+  temporalHistoryWeight: 0.85
+  temporalClampGamma: 1.25
+  bounceSaturation: 1
+  occlusionContrast: 1
+  shadowTint: {r: 0, g: 0, b: 0, a: 1}
+  shadowTintStrength: 0
+  captureForwardOnlyAlbedo: 1
+  debugView: 0
 --- !u!1001 &1760238357
 PrefabInstance:
   m_ObjectHideFlags: 0
@@ -600,7 +582,7 @@ PrefabInstance:
     - target: {fileID: -9212173981353774580, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_Intensity
-      value: 0.42
+      value: 2
       objectReference: {fileID: 0}
     - target: {fileID: -9212173981353774580, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
@@ -685,7 +667,7 @@ PrefabInstance:
     - target: {fileID: -7902151933555164767, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: intensity
-      value: 3.2986722
+      value: 2
       objectReference: {fileID: 0}
     - target: {fileID: -7198497896037633078, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
@@ -700,7 +682,7 @@ PrefabInstance:
     - target: {fileID: -7198497896037633078, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_Intensity
-      value: 0.42
+      value: 2
       objectReference: {fileID: 0}
     - target: {fileID: -7198497896037633078, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
@@ -745,7 +727,7 @@ PrefabInstance:
     - target: {fileID: -4581026798865858565, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_Intensity
-      value: 0.42
+      value: 2
       objectReference: {fileID: 0}
     - target: {fileID: -4581026798865858565, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
@@ -830,7 +812,7 @@ PrefabInstance:
     - target: {fileID: 2048831272236854581, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_Intensity
-      value: 0.42
+      value: 2
       objectReference: {fileID: 0}
     - target: {fileID: 2048831272236854581, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
@@ -841,6 +823,11 @@ PrefabInstance:
         type: 3}
       propertyPath: m_BounceIntensity
       value: 0.85
+      objectReference: {fileID: 0}
+    - target: {fileID: 2107874876533841640, guid: 124b157bd70bf94449125e0e8416aae0,
+        type: 3}
+      propertyPath: m_Intensity
+      value: 2
       objectReference: {fileID: 0}
     - target: {fileID: 2299066085645564780, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
@@ -865,7 +852,7 @@ PrefabInstance:
     - target: {fileID: 3316946121195461547, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_Intensity
-      value: 0.42
+      value: 2
       objectReference: {fileID: 0}
     - target: {fileID: 3316946121195461547, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
@@ -920,7 +907,7 @@ PrefabInstance:
     - target: {fileID: 7933122186264621964, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}
       propertyPath: m_Intensity
-      value: 0.42
+      value: 2
       objectReference: {fileID: 0}
     - target: {fileID: 7933122186264621964, guid: 124b157bd70bf94449125e0e8416aae0,
         type: 3}

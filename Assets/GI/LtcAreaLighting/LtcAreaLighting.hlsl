@@ -107,6 +107,7 @@ float3 LtcDirectLight(InputData inputData, SurfaceData surface)
 // Diffuse holds irradiance / PI (multiply by diffuse albedo); specular holds the GGX-prefiltered incident radiance.
 TEXTURE2D(_DynamicGIDiffuseFull);
 TEXTURE2D(_DynamicGISpecularFull);
+float _DynamicGIRoughReflections;
 float _DynamicGIIntensity;
 float _DynamicGIOnly;
 float _DynamicGIEnabled;
@@ -131,7 +132,16 @@ half3 DynamicGIIndirect(InputData inputData, SurfaceData surfaceData)
             diffuse += inputData.bakedGI * (_GiBakedSkyIntensity * _GiBakedSkyBlend);
         #endif
     }
-    half3 specular = SAMPLE_TEXTURE2D_LOD(_DynamicGISpecularFull, sampler_PointClamp, uv, 0).rgb;
+    half3 specular = 0;
+    #if !defined(_ENVIRONMENTREFLECTIONS_OFF)
+    if (_DynamicGIRoughReflections <= 0)
+    {
+        half3 r = reflect(-normalize(inputData.viewDirectionWS), normalize(inputData.normalWS));
+        specular = GlossyEnvironmentReflection(r, inputData.positionWS, brdf.perceptualRoughness, 1.0h, uv);
+    }
+    else
+        specular = SAMPLE_TEXTURE2D_LOD(_DynamicGISpecularFull, sampler_PointClamp, uv, 0).rgb;
+    #endif
     if (_GiReflectionOnly > 0.5)
         diffuse = 0;
     half nv = saturate(dot(normalize(inputData.normalWS), normalize(inputData.viewDirectionWS)));

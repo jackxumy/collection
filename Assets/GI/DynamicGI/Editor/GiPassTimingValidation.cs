@@ -21,7 +21,7 @@ internal static partial class GiGapValidation
         ("GI disabled", -1)
     };
 
-    private enum TimingComparison { Passes, Gather, NearCache, Optimized }
+    private enum TimingComparison { Passes, Gather, NearCache, Optimized, ScreenProbe }
 
     public static void RunPassTimings() => RunTimings(TimingComparison.Passes);
 
@@ -31,12 +31,22 @@ internal static partial class GiGapValidation
 
     public static void RunOptimizedTimings() => RunTimings(TimingComparison.Optimized);
 
-    private static void RunTimings(TimingComparison comparison)
+    public static void RunScreenProbeTimings() => RunTimings(TimingComparison.ScreenProbe);
+
+    public static void RunScreenProbeAcceptance() => RunTimings(TimingComparison.ScreenProbe, true);
+
+    public static void RunScreenProbeAblations() => RunTimings(TimingComparison.ScreenProbe, diagnoseScreenProbes: true);
+
+    private static void RunTimings(TimingComparison comparison, bool enforceScreenProbeParity = false,
+        bool diagnoseScreenProbes = false)
     {
         Report.Clear();
+        bool screenProbeParity = true;
         bool compareGather = comparison == TimingComparison.Gather;
         bool compareNearCache = comparison == TimingComparison.NearCache;
         bool compareOptimized = comparison == TimingComparison.Optimized;
+        bool compareScreenProbe = comparison == TimingComparison.ScreenProbe;
+        bool captureComparison = compareOptimized || compareScreenProbe;
         bool compareImages = comparison != TimingComparison.Passes;
         var (folder, title, marker, stages) = comparison switch
         {
@@ -47,8 +57,18 @@ internal static partial class GiGapValidation
                 new[] { ("Default near-hit shading", 0), ("Cached near-hit shading", 4), ("BVH without screen pretrace", 8), ("GI disabled", -1) }),
             TimingComparison.Optimized => ("Artifacts/GiOptimizedTimings", "GI image and timing comparison", "GI_OPTIMIZED_TIMINGS_OK",
                 new[] { ("Screen pretrace", 0), ("Direct BVH", 1), ("GI disabled", -1) }),
+            TimingComparison.ScreenProbe => ("Artifacts/GiScreenProbeTimings", "native screen probe comparison", "GI_SCREEN_PROBE_TIMINGS_OK",
+                new[] { ("Direct BVH", 0), ("Screen probes without world cache", 1), ("GI disabled", -1) }),
             _ => ("Artifacts/GiPassTimings", "GI pass ablations", "GI_PASS_TIMINGS_OK", ProfileStages)
         };
+        if (diagnoseScreenProbes)
+        {
+            folder = "Artifacts/GiScreenProbeAblations";
+            title = "screen probe filter and sampling comparison";
+            marker = "GI_SCREEN_PROBE_ABLATIONS_OK";
+            stages = new[] { ("Direct BVH", 0), ("Native screen probes", 1), ("Disable importance sampling", 2),
+                ("Disable spatial filter", 3), ("Disable adaptive probes", 4), ("GI disabled", -1) };
+        }
         Directory.CreateDirectory(folder);
         var camera = PrepareStaticValidationCamera();
         var feature = GetMotionRendererFeatures().OfType<DynamicGIRendererFeature>().Single();
@@ -58,6 +78,9 @@ internal static partial class GiGapValidation
         bool savedEnabled = gi.enabled, savedPreset = gi.useQualityPreset, savedProtection = gi.protectProbeResolution;
         GiQuality savedQuality = gi.quality;
         bool savedIndirect = gi.indirectOnly, savedReservoir = gi.reservoirSampling, savedScreenTraces = gi.screenTraces;
+        bool savedScreenProbes = gi.screenProbes, savedWorldProbes = gi.worldProbes;
+        int savedTile = gi.screenProbeSpacing;
+        bool savedImportance = gi.importanceSampling, savedSpatial = gi.probeSpatialFilter, savedAdaptive = gi.adaptiveProbes;
         int savedCache = Shader.GetGlobalInt("_DynamicGIDebugCache");
         int savedMask = Shader.GetGlobalInt("_DynamicGIDebugSkip");
         int savedRaster = Shader.GetGlobalInt("_GiForceFragmentGather");
@@ -66,7 +89,7 @@ internal static partial class GiGapValidation
         target = new RenderTexture(width, height, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
         readback = new Texture2D(width, height, TextureFormat.RGBAHalf, false, true);
         camera.targetTexture = target;
-        if (compareOptimized)
+        if (captureComparison)
         {
             geometry = Enumerable.Repeat(true, width * height).ToArray();
             geometryCount = geometry.Length;
@@ -80,24 +103,38 @@ internal static partial class GiGapValidation
             gi.useQualityPreset = true;
             gi.protectProbeResolution = false;
             gi.indirectOnly = false;
+            if (compareScreenProbe)
+            {
+                gi.worldProbes = false;
+                gi.screenProbeSpacing = 16;
+                Line("Both variants use screen pretrace off and world probes off. Screen probe spacing is 16 px.");
+            }
             foreach (var quality in new[] { GiQuality.Medium, GiQuality.High })
             {
                 gi.quality = quality;
                 Line($"GI settings: {DescribeQuality(gi)}");
                 var measurements = new double[stages.Length, 3];
                 var contributions = new double[stages.Length, 3];
-                var snapshots = compareOptimized ? new Color[stages.Length][] : null;
-                var fullFrames = compareOptimized ? new Color[stages.Length][] : null;
+                var snapshots = captureComparison ? new Color[stages.Length][] : null;
+                var fullFrames = captureComparison ? new Color[stages.Length][] : null;
                 for (int round = 0; round < 3; round++)
                     for (int i = 0; i < stages.Length; i++)
                     {
-                        int stage = (i + round * 3) % stages.Length;
+                        int stage = (i + round * 5) % stages.Length;
                         int mask = stages[stage].Item2;
                         gi.enabled = mask >= 0;
                         Shader.SetGlobalInt("_DynamicGIDebugSkip", compareImages ? 0 : Mathf.Max(mask, 0));
                         Shader.SetGlobalInt("_DynamicGIDebugCache", compareNearCache && mask == 4 ? savedCache | 4 : savedCache);
                         gi.screenTraces = compareOptimized ? (mask & 1) == 0 :
                             compareNearCache ? mask != 8 : savedScreenTraces;
+                        if (compareScreenProbe)
+                        {
+                            gi.screenTraces = false;
+                            gi.screenProbes = mask > 0;
+                            gi.importanceSampling = diagnoseScreenProbes ? mask != 2 : savedImportance;
+                            gi.probeSpatialFilter = diagnoseScreenProbes ? mask != 3 : savedSpatial;
+                            gi.adaptiveProbes = diagnoseScreenProbes ? mask != 4 : savedAdaptive;
+                        }
                         Shader.SetGlobalInt("_GiForceFragmentGather", compareGather && mask == 0 ? 1 : 0);
                         Shader.SetGlobalInt("_GiEnableDirectionBuckets", compareGather && mask == 2 ? 1 : 0);
                         gi.reservoirSampling = compareGather && mask == 3 || !compareGather && savedReservoir;
@@ -108,7 +145,7 @@ internal static partial class GiGapValidation
                         for (int frame = 0; frame < 24; frame++)
                             RenderProfileFrame(camera, width, height, frame);
                         measurements[stage, round] = timer.Elapsed.TotalMilliseconds / 24;
-                        if (compareOptimized && mask >= 0 && round == 2)
+                        if (captureComparison && mask >= 0 && round == 2)
                             fullFrames[stage] = ReadMotionFrame(camera, width, height, true);
                         if (compareImages && mask >= 0)
                         {
@@ -122,7 +159,7 @@ internal static partial class GiGapValidation
                                 readback.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
                                 var pixels = readback.GetPixels();
                                 contributions[stage, round] = pixels.Average(pixel => (double)Lum(pixel));
-                                if (compareOptimized && round == 2)
+                                if (captureComparison && round == 2)
                                     snapshots[stage] = pixels;
                             }
                             finally
@@ -131,6 +168,13 @@ internal static partial class GiGapValidation
                             }
                             if (contributions[stage, round] < 0.0001)
                                 throw new InvalidOperationException("Gather published a black GI texture.");
+                        }
+                        if (compareScreenProbe && mask >= 0)
+                        {
+                            bool probeActive = Shader.GetGlobalInt("_DynamicGIScreenProbes") != 0;
+                            bool gatherActive = MotionPassStat(feature, "GatherDispatches") != 0;
+                            if (probeActive != gi.screenProbes || gatherActive == gi.screenProbes)
+                                throw new InvalidOperationException("Screen probe comparison did not run the requested backend.");
                         }
                         if (compareGather && (MotionPassStat(feature, "GatherDispatches") != 0) != (mask > 0))
                             throw new InvalidOperationException("The gather backend did not match the requested profile variant.");
@@ -148,15 +192,29 @@ internal static partial class GiGapValidation
                             throw new InvalidOperationException("Gather irradiance differs from the fragment backend by more than 10%.");
                     }
                 }
-                if (compareOptimized)
+                if (captureComparison)
                     for (int stage = 1; stage < stages.Length - 1; stage++)
                     {
                         float rmse = RelativeRmse(snapshots[stage], snapshots[0]);
                         float fullRmse = RelativeRmse(fullFrames[stage], fullFrames[0]);
                         Line($"  {stages[stage].Item1}: relative diffuse RMSE {rmse:P4}, full image RMSE {fullRmse:P4}");
-                        if (Mathf.Max(rmse, fullRmse) > 0.0025f)
+                        if (compareScreenProbe)
+                        {
+                            bool valid = rmse <= 0.10f;
+                            screenProbeParity &= valid;
+                            Line($"  Direct BVH parity (diffuse RMSE <= 10%): {(valid ? "pass" : "fail")}");
+                        }
+                        if (compareOptimized && Mathf.Max(rmse, fullRmse) > 0.0025f)
                             throw new InvalidOperationException("Direct BVH changed the diffuse or full image by more than 0.25% RMSE.");
                     }
+                if (compareScreenProbe)
+                {
+                    SaveMotionImage(folder, quality + "-direct", fullFrames[0], width, height);
+                    SaveMotionImage(folder, quality + "-screen", fullFrames[1], width, height);
+                    if (diagnoseScreenProbes)
+                        for (int variant = 2; variant < stages.Length - 1; variant++)
+                            SaveMotionImage(folder, quality + "-screen-" + variant, fullFrames[variant], width, height);
+                }
                 for (int stage = 0; stage < stages.Length; stage++)
                     Line($"  {stages[stage].Item1}: {medians[stage]:F2} ms; saved {medians[0] - medians[stage]:F2} ms; " +
                          $"round means {measurements[stage, 0]:F2}, {measurements[stage, 1]:F2}, {measurements[stage, 2]:F2} ms");
@@ -175,6 +233,12 @@ internal static partial class GiGapValidation
             gi.indirectOnly = savedIndirect;
             gi.reservoirSampling = savedReservoir;
             gi.screenTraces = savedScreenTraces;
+            gi.screenProbes = savedScreenProbes;
+            gi.worldProbes = savedWorldProbes;
+            gi.screenProbeSpacing = savedTile;
+            gi.importanceSampling = savedImportance;
+            gi.probeSpatialFilter = savedSpatial;
+            gi.adaptiveProbes = savedAdaptive;
             camera.transform.SetPositionAndRotation(savedPose.position, savedPose.rotation);
             camera.targetTexture = savedTarget;
             Object.DestroyImmediate(target);
@@ -183,6 +247,8 @@ internal static partial class GiGapValidation
             readback = null;
             File.WriteAllText(Path.Combine(folder, "report.txt"), Report.ToString());
         }
+        if (enforceScreenProbeParity && !screenProbeParity)
+            throw new InvalidOperationException("Native screen probes exceed the 10% diffuse parity threshold. See the comparison report.");
         Debug.Log(marker + " " + Report);
     }
 
