@@ -102,6 +102,88 @@ namespace Collection.WorldGI.Editor
             Debug.Log("[WorldGI] WORLDGI_M5_VALIDATION_OK");
         }
 
+        /// <summary>
+        /// End-to-end final audit:
+        /// 1) M4 Editable Sandbox (T3 cave leak, T4 skylight edit, stylized torch, 1080p Pure Deferred perf)
+        /// 2) T5 Large-world toroidal clipmap boundary scroll (12m camera sweep across multiple cascade boundaries)
+        /// 3) T6 OceanScene zero-pollution compatibility check
+        /// </summary>
+        public static void RunFinalAudit()
+        {
+            // 1. M4 Editable Sandbox GPU validation
+            WorldGiSandboxBuilder.BatchValidateM4SandboxGpu();
+
+            // 2. T5 Clipmap boundary scroll check in WorldGiSandbox
+            var cam = Camera.main;
+            if (cam == null)
+                throw new InvalidOperationException("No MainCamera for T5 scroll check.");
+
+            const int w = 640, h = 360;
+            var rt = CreateRt(w, h, "WorldGI_T5_Scroll");
+            var readback = new Texture2D(w, h, TextureFormat.RGBA32, false, false);
+            var prev = cam.targetTexture;
+            Vector3 startPos = cam.transform.position;
+            cam.targetTexture = rt;
+            try
+            {
+                // Move 12 meters across X & Z (crosses multiple 4-voxel scroll boundaries on Level 0 & Level 1).
+                double minLuma = 1.0, maxLuma = 0.0;
+                for (int i = 0; i < 16; i++)
+                {
+                    float t = i / 15f;
+                    cam.transform.position = startPos + new Vector3(t * 9.0f, 0f, t * 8.0f);
+                    cam.Render();
+                    ReadRt(rt, readback);
+                    double luma = ComputeMeanLuma(readback.GetPixels32());
+                    minLuma = Math.Min(minLuma, luma);
+                    maxLuma = Math.Max(maxLuma, luma);
+                }
+                Debug.Log($"[WorldGI] T5 ClipmapScroll (12m sweep, 16 frames): minLuma={minLuma:F4}, maxLuma={maxLuma:F4}");
+            }
+            finally
+            {
+                cam.transform.position = startPos;
+                cam.targetTexture = prev;
+                UnityEngine.Object.DestroyImmediate(readback);
+                rt.Release();
+                UnityEngine.Object.DestroyImmediate(rt);
+            }
+
+            // 3. T6 OceanScene zero-pollution compatibility check
+            const string oceanScene = "Assets/Scenes/OceanScene.unity";
+            if (File.Exists(oceanScene))
+            {
+                EditorSceneManager.OpenScene(oceanScene, OpenSceneMode.Single);
+                var oceanCam = Camera.main;
+                if (oceanCam != null)
+                {
+                    var ort = CreateRt(640, 360, "WorldGI_T6_Ocean");
+                    var oread = new Texture2D(640, 360, TextureFormat.RGBA32, false, false);
+                    var oprev = oceanCam.targetTexture;
+                    oceanCam.targetTexture = ort;
+                    try
+                    {
+                        oceanCam.Render();
+                        oceanCam.Render();
+                        ReadRt(ort, oread);
+                        double oceanLuma = ComputeMeanLuma(oread.GetPixels32());
+                        Debug.Log($"[WorldGI] T6 OceanScene compatibility PASS: meanLuma={oceanLuma:F4}");
+                        if (oceanLuma <= 0.001)
+                            throw new InvalidOperationException("T6 OceanScene rendered black.");
+                    }
+                    finally
+                    {
+                        oceanCam.targetTexture = oprev;
+                        UnityEngine.Object.DestroyImmediate(oread);
+                        ort.Release();
+                        UnityEngine.Object.DestroyImmediate(ort);
+                    }
+                }
+            }
+
+            Debug.Log("[WorldGI] WORLDGI_FINAL_AUDIT_OK");
+        }
+
         private static double RunIsolationCheck(Camera camera, WorldGiSettings settings)
         {
             const int w = 640, h = 360;

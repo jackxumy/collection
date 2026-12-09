@@ -54,8 +54,7 @@ MonoBehaviour:
   m_RendererFeatures:
   - {fileID: -1878332245247344467}
   - {fileID: 742212330158008091}
-  - {fileID: 783120413018054737}
-  m_RendererFeatureMap: adc0de57c6d2eee51ba7fb8e2ede4c0a51604cd2dd33de0a
+  m_RendererFeatureMap: adc0de57c6d2eee51ba7fb8e2ede4c0a
   m_UseNativeRenderPass: 0
   postProcessData: {fileID: 11400000, guid: 41439944d30ece34e96484bdb6645b55, type: 2}
   xrSystemData: {fileID: 11400000, guid: 60e1133243b97e347b653163a8c01b64, type: 2}
@@ -129,6 +128,6 @@ MonoBehaviour:
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: 427cd21b1541488bb55fd2f34a4c4dc0, type: 3}
   m_Name: Dynamic Global Illumination
-  m_EditorClassIdentifier:
+  m_EditorClassIdentifier: 
   m_Active: 1
   shader: {fileID: 4800000, guid: 4a6ac26129bf45729dce29c70c267ca3, type: 3}

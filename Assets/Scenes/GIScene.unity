@@ -96,8 +96,7 @@ LightmapSettings:
     m_ExportTrainingData: 0
     m_TrainingDataDestination: TrainingData
     m_LightProbeSampleCountMultiplier: 4
-  m_LightingDataAsset: {fileID: 112000000, guid: 35e3be01c79bcc64facdc06ffbc17d87,
-    type: 2}
+  m_LightingDataAsset: {fileID: 0}
   m_LightingSettings: {fileID: 4890085278179872738, guid: 243cf0ba3192d6543bf24caa9a1b016d,
     type: 2}
 --- !u!196 &4
@@ -303,12 +302,9 @@ GameObject:
   - component: {fileID: 961739752}
   - component: {fileID: 961739751}
   - component: {fileID: 961739750}
-  - component: {fileID: 961739755}
   - component: {fileID: 961739756}
-  - component: {fileID: 961739757}
-  - component: {fileID: 961739758}
-  - component: {fileID: 961739759}
   - component: {fileID: 961739760}
+  - component: {fileID: 961739761}
   m_Layer: 0
   m_Name: Main Camera
   m_TagString: MainCamera
@@ -333,7 +329,7 @@ MonoBehaviour:
   m_RequiresOpaqueTextureOption: 2
   m_CameraType: 0
   m_Cameras: []
-  m_RendererIndex: 3
+  m_RendererIndex: 1
   m_VolumeLayerMask:
     serializedVersion: 2
     m_Bits: 1
@@ -434,20 +430,6 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: -0.64, y: 165.4, z: 0}
---- !u!114 &961739755
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 961739749}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 93af56a8f6494d41bfd6e20337e053fc, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  moveSpeed: 2.5
-  mouseSensitivity: 2
 --- !u!114 &961739756
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -494,45 +476,6 @@ MonoBehaviour:
   fogDensity: 1.4
   fogBeamStrength: 4
   fogSteps: 24
---- !u!114 &961739757
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 961739749}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: e68fee50db6741059609a68098f95d8e, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  expanded: 1
---- !u!114 &961739758
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 961739749}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 1a19e0da51224a4eb7075f80abaa8ad0, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  model: {fileID: 1760238358}
---- !u!114 &961739759
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 961739749}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: c5d8bec7900f155469f32b5dbb27a24d, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  shadowDistance: 25
 --- !u!114 &961739760
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -552,6 +495,18 @@ MonoBehaviour:
   occlusionStrength: 0.85
   nearBounceStrength: 1
   maxBounceRadiance: 6
+  enableFarField: 1
+  voxelBaseSize: 0.3
+  farFieldStrength: 1
+  farBounceDecay: 0.65
+  farSkyStrength: 0.35
+  overrideFarSkyColor: 0
+  farSkyColor: {r: 0.32, g: 0.5, b: 0.82, a: 1}
+  enableSpecularGi: 1
+  specularStrength: 0.85
+  ssrMaxSteps: 20
+  ssrMaxDistance: 14
+  ssrMinSmoothness: 0.15
   temporalStabilization: 1
   temporalHistoryWeight: 0.85
   temporalClampGamma: 1.25
@@ -559,8 +514,23 @@ MonoBehaviour:
   occlusionContrast: 1
   shadowTint: {r: 0, g: 0, b: 0, a: 1}
   shadowTintStrength: 0
+  stylizedSpecularScale: 1
   captureForwardOnlyAlbedo: 1
   debugView: 0
+--- !u!114 &961739761
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 961739749}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: bcdece28c4c356f478411725d7be0b07, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  toggleKey: 283
+  visible: 1
 --- !u!1001 &1760238357
 PrefabInstance:
   m_ObjectHideFlags: 0

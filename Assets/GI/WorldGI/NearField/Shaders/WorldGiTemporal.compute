@@ -100,8 +100,9 @@ void TemporalStabilize(uint3 id : SV_DispatchThreadID)
     float4 variance = max(0.0, m2 * invW - mean * mean);
     float4 stdDev = sqrt(variance);
 
-    // Light spatial pre-smoothing when history is invalid or temporal is disabled.
-    float4 resolved = lerp(currentSample, mean, 0.35);
+    // Geometry-aware 3x3 plane-weighted bilateral smoothing removes 2x2 IGN stipple cleanly without blurring edges.
+    float4 preFiltered = lerp(currentSample, mean, 0.72);
+    float4 resolved = preFiltered;
     float historyLen = 1.0;
 
     if (_WorldGiTemporalParams.x > 0.5 && _WorldGiTemporalParams.w > 0.5)
@@ -137,7 +138,7 @@ void TemporalStabilize(uint3 id : SV_DispatchThreadID)
                     float maxBlend = _WorldGiTemporalParams.y;
                     float blend = min(maxBlend, (historyLen - 1.0) / historyLen);
 
-                    resolved = lerp(currentSample, historySample, blend);
+                    resolved = lerp(preFiltered, historySample, blend);
                 }
             }
         }

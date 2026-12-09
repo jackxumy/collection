@@ -62,6 +62,12 @@ namespace Collection.WorldGI
         [Tooltip("Weight of real-time sky irradiance for unoccluded far-field cones (0 if URP ambient already provides sky).")]
         [Range(0.0f, 2.0f)] public float farSkyStrength = 0.35f;
 
+        [Tooltip("Override sky irradiance color when scene RenderSettings ambient is set to black for pure dynamic caves.")]
+        public bool overrideFarSkyColor;
+
+        [Tooltip("Linear/sRGB outdoor sky color used by unoccluded far-field cones when overrideFarSkyColor is enabled.")]
+        public Color farSkyColor = new Color(0.32f, 0.50f, 0.82f);
+
         [Header("Specular GI / Hi-Z SSR (M3)")]
         [Tooltip("Enable half-resolution Hi-Z screen-space reflections with voxel clipmap far-field fallback.")]
         public bool enableSpecularGi = true;

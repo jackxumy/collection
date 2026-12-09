@@ -51,7 +51,7 @@ float ComputeScreenRadius(float3 posWS)
         float eyeDepth = max(0.05, -mul(_WorldGiView, float4(posWS, 1.0)).z);
         radius /= eyeDepth;
     }
-    return clamp(radius, 2.0 * _WorldGiScreenSize.w, 0.30);
+    return clamp(radius, 2.0 * _WorldGiScreenSize.w, 0.12);
 }
 
 float3 SampleReprojectedRadiance(float3 samplePosWS, float maxDistError)
@@ -100,8 +100,10 @@ void ComputeSsilvb(uint3 id : SV_DispatchThreadID)
     float2 aspectScale = float2(_WorldGiScreenSize.y * _WorldGiScreenSize.z, 1.0);
     float2 screenRadius = float2(screenRadiusY, screenRadiusY) * aspectScale;
 
-    float phiBase = WorldGiIgn(float2(id.xy), _WorldGiFrameIndex) * WORLDGI_PI;
-    float stepJitter = WorldGiHash(id.xy, _WorldGiFrameIndex);
+    // Smooth low-discrepancy spatial IGN (no white-noise hash spikes) -> silky-smooth, zero-grain, zero-shimmer contact shadows.
+    float ign = WorldGiIgn(float2(id.xy), 0u);
+    float phiBase = ign * WORLDGI_PI;
+    float stepJitter = frac(ign * 2.0 + 0.25);
 
     float visibilitySum = 0.0;
     float weightSum = 0.0;
@@ -155,10 +157,9 @@ void ComputeSsilvb(uint3 id : SV_DispatchThreadID)
                 if (any(sampleUV <= 0.0) || any(sampleUV >= 1.0))
                     break;
 
-                // Select Hi-Z mip according to step footprint in pixels for cache coherence.
-                float pixelRadius = t * screenRadiusY * _WorldGiScreenSize.y;
-                float mipLevel = clamp(floor(log2(max(1.0, pixelRadius * 0.25))), 0.0, 3.0);
-                float sampleDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, sampleUV, mipLevel);
+                // Sample exact Mip 0 depth so grazing flat floors/walls never suffer closest-depth Hi-Z mip inflation
+                // or discontinuous mip-level popping as the camera moves.
+                float sampleDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, sampleUV, 0.0);
                 if (!WorldGiIsValidDepth(sampleDepth))
                     continue;
 
@@ -168,9 +169,16 @@ void ComputeSsilvb(uint3 id : SV_DispatchThreadID)
                 if (dist < 0.015 || dist > nearRadius)
                     continue;
 
+                // Reject coplanar samples on the same flat wall/floor so multi-block flat planes never self-occlude.
+                float planeElevation = dot(delta, normalWS);
+                if (planeElevation <= 0.018 + dist * 0.025)
+                    continue;
+
                 float3 frontDir = delta / dist;
-                // Distance-adaptive thickness (Therrien 2023) keeps thin objects crisp while filling deeper corners.
-                float effThickness = thickness + dist * 0.12;
+                // Smooth distance attenuation near nearRadius prevents occlusion blobs from popping/warping as camera distance changes.
+                float distFalloff = smoothstep(nearRadius, nearRadius * 0.45, dist);
+                // Distance-adaptive thickness (Therrien 2023) keeps thin objects crisp while avoiding foreground-to-background halos.
+                float effThickness = (thickness + dist * 0.08) * distFalloff;
                 float3 backVec = delta - viewDirWS * effThickness;
                 float backLen = max(length(backVec), 1e-4);
                 float3 backDir = backVec / backLen;
@@ -247,8 +255,8 @@ void ComputeSsilvb(uint3 id : SV_DispatchThreadID)
         ? normalize(lerp(normalWS, bentNormalSum / bentLen, _WorldGiStrengthParams.x))
         : normalWS;
 
-    // Normalize near-field bounce to URP indirect diffuse convention (E / PI).
-    float3 nearBounce = (bounceSum * invWeight) * (_WorldGiStrengthParams.y * 1.5);
+    // Energy-conserving near-field bounce (strictly < 1.0 loop gain so removing lights/emissives decays cleanly to 0).
+    float3 nearBounce = (bounceSum * invWeight) * (_WorldGiStrengthParams.y * 0.75);
 
     _WorldGiNearBounceOut[id.xy] = float4(nearBounce, visibility);
     _WorldGiBentNormalOut[id.xy] = float4(bentNormalWS, rawDepth);

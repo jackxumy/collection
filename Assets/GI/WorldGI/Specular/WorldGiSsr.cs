@@ -13,7 +13,6 @@ namespace Collection.WorldGI
         private static readonly int HiZDepthId = Shader.PropertyToID("_WorldGiHiZDepth");
         private static readonly int PrevRadianceId = Shader.PropertyToID("_WorldGiPrevRadiance");
         private static readonly int PrevGeoId = Shader.PropertyToID("_WorldGiPrevGeo");
-        private static readonly int VoxelRadianceId = Shader.PropertyToID("_WorldGiVoxelRadiance");
         private static readonly int SpecularInputId = Shader.PropertyToID("_WorldGiSpecularInput");
         private static readonly int SpecularOutId = Shader.PropertyToID("_WorldGiSpecularOut");
 
@@ -64,7 +63,9 @@ namespace Collection.WorldGI
             Matrix4x4 vp = cameraData.GetGPUProjectionMatrix() * cameraData.GetViewMatrix();
             Matrix4x4 invVp = vp.inverse;
             Vector3 camPos = cameraData.camera.transform.position;
-            Color skyColor = RenderSettings.ambientSkyColor.linear * RenderSettings.ambientIntensity;
+            Color skyColor = settings.overrideFarSkyColor
+                ? settings.farSkyColor.linear
+                : RenderSettings.ambientSkyColor.linear * RenderSettings.ambientIntensity;
 
             Vector4 halfSize = new Vector4(halfW, halfH, 1.0f / halfW, 1.0f / halfH);
 
@@ -87,11 +88,11 @@ namespace Collection.WorldGI
                 state.FrameIndex));
             cmd.SetComputeVectorParam(ssrCompute, SkyColorId, skyColor);
 
-            if (farFieldActive && clipmap != null && clipmap.CurrentRadiance != null)
+            if (farFieldActive && clipmap != null && clipmap.HasRadianceResources)
             {
                 cmd.SetComputeVectorArrayParam(ssrCompute, LevelParamsId, clipmap.LevelParams);
                 cmd.SetComputeVectorArrayParam(ssrCompute, LevelOriginsId, clipmap.LevelOrigins);
-                cmd.SetComputeTextureParam(ssrCompute, traceKernel, VoxelRadianceId, clipmap.CurrentRadiance);
+                clipmap.BindComputeSamplingTextures(cmd, ssrCompute, traceKernel);
             }
 
             cmd.SetComputeTextureParam(ssrCompute, traceKernel, HiZDepthId, state.HiZDepth);

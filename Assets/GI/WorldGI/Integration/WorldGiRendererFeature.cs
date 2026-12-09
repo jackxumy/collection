@@ -18,6 +18,7 @@ namespace Collection.WorldGI
 
         [Header("Far-Field Voxel Clipmap Shaders (M2)")]
         [SerializeField] private Shader voxelizeShader;
+        [SerializeField] private ComputeShader voxelizeChunkCompute;
         [SerializeField] private ComputeShader injectLightCompute;
         [SerializeField] private ComputeShader propagateCompute;
 
@@ -33,6 +34,8 @@ namespace Collection.WorldGI
         private WorldGiNearField nearField;
         private WorldGiVoxelClipmap voxelClipmap;
         private MeshVoxelSource meshVoxelSource;
+        private ChunkVoxelSource chunkVoxelSource;
+        private CompositeVoxelSource compositeVoxelSource;
         private WorldGiSsr ssr;
 
         private NearFieldPass nearFieldPass;
@@ -53,10 +56,12 @@ namespace Collection.WorldGI
             nearField = new WorldGiNearField(ssilvbCompute, temporalCompute);
             voxelClipmap = new WorldGiVoxelClipmap(injectLightCompute, propagateCompute);
             meshVoxelSource = new MeshVoxelSource(voxelizeShader);
+            chunkVoxelSource = new ChunkVoxelSource(voxelizeChunkCompute);
+            compositeVoxelSource = new CompositeVoxelSource(meshVoxelSource, chunkVoxelSource);
             ssr = new WorldGiSsr(ssrCompute);
 
             nearFieldPass = new NearFieldPass(depthAndCapture, nearField, deferredRenderer);
-            compositePass = new CompositeAndCapturePass(depthAndCapture, voxelClipmap, meshVoxelSource, ssr, compositeMaterial, deferredRenderer);
+            compositePass = new CompositeAndCapturePass(depthAndCapture, voxelClipmap, compositeVoxelSource, ssr, compositeMaterial, deferredRenderer);
             debugPass = new DebugPass(compositeMaterial);
         }
 
@@ -126,6 +131,9 @@ namespace Collection.WorldGI
             voxelClipmap = null;
             meshVoxelSource?.Dispose();
             meshVoxelSource = null;
+            chunkVoxelSource?.Dispose();
+            chunkVoxelSource = null;
+            compositeVoxelSource = null;
             ssr = null;
 
             statePool?.Dispose();
@@ -210,7 +218,7 @@ namespace Collection.WorldGI
 
             private readonly WorldGiDepthAndCapture depthAndCapture;
             private readonly WorldGiVoxelClipmap voxelClipmap;
-            private readonly MeshVoxelSource meshVoxelSource;
+            private readonly CompositeVoxelSource voxelSource;
             private readonly WorldGiSsr ssr;
             private readonly Material compositeMaterial;
             private readonly bool deferred;
@@ -226,14 +234,14 @@ namespace Collection.WorldGI
             public CompositeAndCapturePass(
                 WorldGiDepthAndCapture depthAndCapture,
                 WorldGiVoxelClipmap voxelClipmap,
-                MeshVoxelSource meshVoxelSource,
+                CompositeVoxelSource voxelSource,
                 WorldGiSsr ssr,
                 Material compositeMaterial,
                 bool deferred)
             {
                 this.depthAndCapture = depthAndCapture;
                 this.voxelClipmap = voxelClipmap;
-                this.meshVoxelSource = meshVoxelSource;
+                this.voxelSource = voxelSource;
                 this.ssr = ssr;
                 this.compositeMaterial = compositeMaterial;
                 this.deferred = deferred;
@@ -263,12 +271,13 @@ namespace Collection.WorldGI
                 using (new ProfilingScope(cmd, sampler))
                 {
                     bool farFieldActive = settings.enableFarField && voxelClipmap != null && voxelClipmap.IsValid &&
-                                          meshVoxelSource != null && meshVoxelSource.IsValid;
+                                          voxelSource != null && voxelSource.IsValid;
                     if (farFieldActive)
                     {
                         using (new ProfilingScope(cmd, farFieldSampler))
                         {
-                            voxelClipmap.Update(cmd, ref renderingData, settings, meshVoxelSource);
+                            voxelSource.BeginFrame();
+                            voxelClipmap.Update(cmd, ref renderingData, settings, voxelSource);
                         }
                     }
 
@@ -314,7 +323,9 @@ namespace Collection.WorldGI
                         hasForwardAlbedo = true;
                     }
 
-                    Color skyColor = RenderSettings.ambientSkyColor.linear * RenderSettings.ambientIntensity;
+                    Color skyColor = settings.overrideFarSkyColor
+                        ? settings.farSkyColor.linear
+                        : RenderSettings.ambientSkyColor.linear * RenderSettings.ambientIntensity;
                     cmd.SetGlobalMatrix(InvVpId, invVp);
                     cmd.SetGlobalVector(FarParamsId, new Vector4(
                         farFieldActive ? 1.0f : 0.0f,

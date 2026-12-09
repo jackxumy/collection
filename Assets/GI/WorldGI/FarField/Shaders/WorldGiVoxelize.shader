@@ -96,10 +96,10 @@ Shader "Hidden/Collection/WorldGI/Voxelize"
                 output.normalWS = TransformObjectToWorldNormal(input.normalOS);
                 output.uv = input.uv * _BaseMap_ST.xy + _BaseMap_ST.zw;
 
-                // Map world position into normalized [0, 1]^3 clipmap grid space.
+                // Map world position into normalized [0, 1]^3 uniform voxel grid space (128 x 64 x 128).
                 float3 levelMin = _WorldGiVoxLevelMinAndSize.xyz;
                 float voxelSize = _WorldGiVoxLevelMinAndSize.w;
-                float3 gridSize = float3(64.0, 32.0, 64.0) * voxelSize;
+                float3 gridSize = float3(128.0, 64.0, 128.0) * voxelSize;
                 float3 norm = (posWS - levelMin) / gridSize; // [0..1]
                 float3 ndc = norm * 2.0 - 1.0;               // [-1..1]
 
@@ -128,17 +128,16 @@ Shader "Hidden/Collection/WorldGI/Voxelize"
                 float voxelSize = _WorldGiVoxLevelMinAndSize.w;
                 int3 logical = (int3)floor((posWS - levelMin) / voxelSize);
 
-                if (logical.x < 0 || logical.x >= 64 ||
-                    logical.y < 0 || logical.y >= 32 ||
-                    logical.z < 0 || logical.z >= 64)
+                if (logical.x < 0 || logical.x >= 128 ||
+                    logical.y < 0 || logical.y >= 64 ||
+                    logical.z < 0 || logical.z >= 128)
                     discard;
 
                 int3 origin = _WorldGiVoxLevelOriginAndIdx.xyz;
-                int level = _WorldGiVoxLevelOriginAndIdx.w;
                 int3 phys;
-                phys.x = (logical.x + origin.x) & 63;
-                phys.y = (logical.y + origin.y) & 31;
-                phys.z = ((logical.z + origin.z) & 63) + level * 64;
+                phys.x = (logical.x + origin.x) & 127;
+                phys.y = (logical.y + origin.y) & 63;
+                phys.z = (logical.z + origin.z) & 127;
 
                 float4 tex = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv);
                 float3 albedo = saturate(tex.rgb * _BaseColor.rgb);

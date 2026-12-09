@@ -63,6 +63,7 @@ Shader "Hidden/Collection/WorldGI/Composite"
             TEXTURE2D_X(_GBuffer0);
             TEXTURE2D_X(_GBuffer1);
             TEXTURE2D_X(_GBuffer2);
+            TEXTURE2D_X(_CameraNormalsTexture);
 
             half4 FragComposite(Varyings input) : SV_Target
             {
@@ -76,23 +77,9 @@ Shader "Hidden/Collection/WorldGI/Composite"
                 float3 posWS = WorldGiReconstructWorldPos(input.uv, depth, _WorldGiInvVP);
                 float3 bentNormalWS = normalize(SAMPLE_TEXTURE2D_LOD(_WorldGiBentNormalRaw, sampler_WorldGi_point_clamp, input.uv, 0).xyz);
 
-                // Far-field dynamic voxel cone tracing: G_diffuse = ΔG_near + V * G_far(N_bent)
-                float3 farIrradiance = 0.0;
-                if (_WorldGiFarParams.x > 0.5 && _WorldGiFarParams.y > 1e-4)
-                {
-                    float3 sky = _WorldGiSkyColor.rgb * _WorldGiFarParams.z;
-                    farIrradiance = WorldGiTraceFarFieldDiffuse(posWS, bentNormalWS, bentNormalWS, sky) * _WorldGiFarParams.y;
-                }
-
-                float3 combinedDiffuse = nearBounce + visibility * farIrradiance;
-                float3 stylizedBounce = WorldGiStylizeBounce(combinedDiffuse, _WorldGiStylizeParams.x);
-
-                // Optional stylized dark-corner tint (0 by default = physically neutral PBR).
-                float3 stylizedTint = _WorldGiShadowTint.rgb * ((1.0 - visibility) * _WorldGiStylizeParams.y);
-                float3 irradiance = stylizedBounce + stylizedTint;
-
                 half3 diffuseAlbedo = half3(0.5, 0.5, 0.5);
                 half3 specularF0 = half3(0.04, 0.04, 0.04);
+                float3 surfaceNormalWS = bentNormalWS;
                 bool gotAlbedo = false;
 
                 if (_WorldGiStylizeParams.w > 0.5)
@@ -105,34 +92,82 @@ Shader "Hidden/Collection/WorldGI/Composite"
                     }
                 }
 
-                if (!gotAlbedo && _WorldGiStylizeParams.z > 0.5)
+                if (_WorldGiStylizeParams.z > 0.5)
                 {
                     half4 g0 = SAMPLE_TEXTURE2D_X_LOD(_GBuffer0, sampler_WorldGi_point_clamp, input.uv, 0);
                     half4 g1 = SAMPLE_TEXTURE2D_X_LOD(_GBuffer1, sampler_WorldGi_point_clamp, input.uv, 0);
                     half4 g2 = SAMPLE_TEXTURE2D_X_LOD(_GBuffer2, sampler_WorldGi_point_clamp, input.uv, 0);
-                    BRDFData brdf = BRDFDataFromGbuffer(g0, g1, g2);
-                    diffuseAlbedo = brdf.diffuse;
-                    specularF0 = brdf.specular;
+                    #if defined(_GBUFFER_NORMALS_OCT)
+                        half2 remapped = half2(Unpack888ToFloat2(g2.xyz));
+                        half2 oct = remapped * half(2.0) - half(1.0);
+                        surfaceNormalWS = normalize((float3)UnpackNormalOctQuadEncode(oct));
+                    #else
+                        surfaceNormalWS = normalize(g2.xyz * 2.0 - 1.0);
+                    #endif
+                    if (!gotAlbedo)
+                    {
+                        BRDFData brdf = BRDFDataFromGbuffer(g0, g1, g2);
+                        diffuseAlbedo = brdf.diffuse;
+                        specularF0 = brdf.specular;
+                    }
                 }
+
+                // Decode pure geometric face normal from DepthNormals prepass so multi-block flat floors/walls/ceilings
+                // share one continuous plane and cone basis (unaffected by per-tile LabPBR bevel normal maps).
+                float3 geoNormalWS = surfaceNormalWS;
+                {
+                    half4 packedGeo = SAMPLE_TEXTURE2D_X_LOD(_CameraNormalsTexture, sampler_WorldGi_point_clamp, input.uv, 0);
+                    #if defined(_GBUFFER_NORMALS_OCT)
+                        half2 remappedGeo = half2(Unpack888ToFloat2(packedGeo.xyz));
+                        half2 octGeo = remappedGeo * half(2.0) - half(1.0);
+                        float3 decodedGeo = (float3)UnpackNormalOctQuadEncode(octGeo);
+                        if (dot(decodedGeo, decodedGeo) > 1e-4)
+                            geoNormalWS = normalize(decodedGeo);
+                    #else
+                        float3 decodedGeo = (float3)packedGeo.xyz;
+                        if (dot(decodedGeo, decodedGeo) > 1e-4)
+                            geoNormalWS = normalize(decodedGeo);
+                    #endif
+                }
+
+                // Far-field dynamic 6-face voxel cone tracing around pure geometric normal (100% camera-invariant & tile-seam-free).
+                float3 farIrradiance = 0.0;
+                if (_WorldGiFarParams.x > 0.5 && _WorldGiFarParams.y > 1e-4)
+                {
+                    float3 sky = _WorldGiSkyColor.rgb * _WorldGiFarParams.z;
+                    farIrradiance = WorldGiTraceFarFieldDiffuse(posWS, geoNormalWS, surfaceNormalWS, sky) * _WorldGiFarParams.y;
+                }
+
+                // Gentle contact AO modulation (0.55..1.0) prevents screen-space SSILVB from causing moving bands on flat walls.
+                float farVis = lerp(0.55, 1.0, visibility);
+                float3 combinedDiffuse = nearBounce + farVis * farIrradiance;
+                float3 stylizedBounce = WorldGiStylizeBounce(combinedDiffuse, _WorldGiStylizeParams.x);
+
+                // Optional stylized dark-corner tint (0 by default = physically neutral PBR).
+                float3 stylizedTint = _WorldGiShadowTint.rgb * ((1.0 - visibility) * _WorldGiStylizeParams.y);
+                float3 irradiance = stylizedBounce + stylizedTint;
 
                 float3 outColor = diffuseAlbedo * irradiance;
 
-                // Indirect Specular GI (Hi-Z SSR + Voxel Fallback) modulated by Schlick Fresnel & Lagarde Specular Occlusion.
+                // Indirect Specular GI (Hi-Z SSR + Voxel Fallback) modulated by Schlick Fresnel,
+                // PBR roughness energy falloff (smoothness^2), and Lagarde Specular Occlusion.
                 if (_WorldGiFarParams.w > 1e-4)
                 {
                     float4 specSample = SAMPLE_TEXTURE2D_LOD(_WorldGiSpecularFiltered, sampler_WorldGi_linear_clamp, input.uv, 0);
                     float smoothness = saturate(specSample.a);
-                    if (smoothness > 0.05)
+                    if (smoothness > 0.45)
                     {
                         float perceptualRoughness = 1.0 - smoothness;
                         float roughness = max(0.04, perceptualRoughness * perceptualRoughness);
                         float3 viewDirWS = normalize(_WorldSpaceCameraPos - posWS);
-                        float nDotV = saturate(dot(bentNormalWS, viewDirWS));
+                        float nDotV = saturate(dot(surfaceNormalWS, viewDirWS));
 
                         // Grazing Fresnel with roughness attenuation (Sébastien Lagarde)
                         float3 fresnel = specularF0 + (max(smoothness.xxx, specularF0) - specularF0) * pow(1.0 - nDotV, 5.0);
                         float specOcc = WorldGiSpecularOcclusion(nDotV, visibility, roughness);
-                        outColor += specSample.rgb * fresnel * (specOcc * _WorldGiFarParams.w);
+                        // Smooth fade above matte/satin threshold so rough tiles never show wavy half-res SSR blotches.
+                        float roughEnergy = smoothstep(0.45, 0.78, smoothness) * smoothness;
+                        outColor += specSample.rgb * fresnel * (specOcc * roughEnergy * _WorldGiFarParams.w);
                     }
                 }
 

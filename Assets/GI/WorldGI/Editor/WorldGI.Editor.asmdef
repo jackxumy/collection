@@ -3,6 +3,7 @@
   "rootNamespace": "Collection.WorldGI.Editor",
   "references": [
     "Collection.WorldGI.Runtime",
+    "Collection.VoxelSandbox",
     "Unity.RenderPipelines.Core.Runtime",
     "Unity.RenderPipelines.Universal.Runtime",
     "Unity.RenderPipelines.Universal.Editor"

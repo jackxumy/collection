@@ -10,7 +10,6 @@ namespace Collection.WorldGI.Editor
 {
     public static class WorldGiSetupUtility
     {
-        private const string TemplateRendererPath = "Assets/Settings/URP-EnhancedGI-Deferred.asset";
         private const string TargetRendererPath = "Assets/Settings/URP-WorldGI-Deferred.asset";
         private const string PipelineAssetPath = "Assets/Settings/URP-HighFidelity.asset";
 
@@ -20,6 +19,7 @@ namespace Collection.WorldGI.Editor
         private const string CompositePath = "Assets/GI/WorldGI/Integration/WorldGiComposite.shader";
 
         private const string VoxelizePath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiVoxelize.shader";
+        private const string VoxelizeChunkPath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiVoxelizeChunk.compute";
         private const string InjectLightPath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiInjectLight.compute";
         private const string PropagatePath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiPropagate.compute";
         private const string SsrPath = "Assets/GI/WorldGI/Specular/Shaders/WorldGiSsr.compute";
@@ -30,18 +30,9 @@ namespace Collection.WorldGI.Editor
             var rendererData = AssetDatabase.LoadAssetAtPath<UniversalRendererData>(TargetRendererPath);
             if (rendererData == null)
             {
-                if (File.Exists(TemplateRendererPath))
-                {
-                    AssetDatabase.CopyAsset(TemplateRendererPath, TargetRendererPath);
-                    AssetDatabase.Refresh();
-                    rendererData = AssetDatabase.LoadAssetAtPath<UniversalRendererData>(TargetRendererPath);
-                }
-                else
-                {
-                    rendererData = ScriptableObject.CreateInstance<UniversalRendererData>();
-                    rendererData.renderingMode = RenderingMode.Deferred;
-                    AssetDatabase.CreateAsset(rendererData, TargetRendererPath);
-                }
+                rendererData = ScriptableObject.CreateInstance<UniversalRendererData>();
+                rendererData.renderingMode = RenderingMode.Deferred;
+                AssetDatabase.CreateAsset(rendererData, TargetRendererPath);
             }
 
             if (rendererData == null)
@@ -91,6 +82,9 @@ namespace Collection.WorldGI.Editor
             featureSo.FindProperty("temporalCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(TemporalPath);
             featureSo.FindProperty("compositeShader").objectReferenceValue = AssetDatabase.LoadAssetAtPath<Shader>(CompositePath);
             featureSo.FindProperty("voxelizeShader").objectReferenceValue = AssetDatabase.LoadAssetAtPath<Shader>(VoxelizePath);
+            var chunkProp = featureSo.FindProperty("voxelizeChunkCompute");
+            if (chunkProp != null)
+                chunkProp.objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(VoxelizeChunkPath);
             featureSo.FindProperty("injectLightCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(InjectLightPath);
             featureSo.FindProperty("propagateCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(PropagatePath);
             featureSo.FindProperty("ssrCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(SsrPath);
@@ -273,6 +267,7 @@ namespace Collection.WorldGI.Editor
             var temporal = AssetDatabase.LoadAssetAtPath<ComputeShader>(TemporalPath);
             var composite = AssetDatabase.LoadAssetAtPath<Shader>(CompositePath);
             var voxelize = AssetDatabase.LoadAssetAtPath<Shader>(VoxelizePath);
+            var voxelizeChunk = AssetDatabase.LoadAssetAtPath<ComputeShader>(VoxelizeChunkPath);
             var inject = AssetDatabase.LoadAssetAtPath<ComputeShader>(InjectLightPath);
             var propagate = AssetDatabase.LoadAssetAtPath<ComputeShader>(PropagatePath);
             var ssr = AssetDatabase.LoadAssetAtPath<ComputeShader>(SsrPath);
@@ -287,12 +282,104 @@ namespace Collection.WorldGI.Editor
                 throw new InvalidOperationException("WorldGiComposite.shader missing or unsupported.");
             if (!voxelize || !voxelize.isSupported)
                 throw new InvalidOperationException("WorldGiVoxelize.shader missing or unsupported.");
+            if (!voxelizeChunk || !voxelizeChunk.HasKernel("InjectChunkVoxels"))
+                throw new InvalidOperationException("WorldGiVoxelizeChunk.compute missing or failed to compile.");
             if (!inject || !inject.HasKernel("ClearVoxelRegion") || !inject.HasKernel("InjectDirectLight"))
                 throw new InvalidOperationException("WorldGiInjectLight.compute missing or failed to compile.");
             if (!propagate || !propagate.HasKernel("PropagateMultiBounce"))
                 throw new InvalidOperationException("WorldGiPropagate.compute missing or failed to compile.");
             if (!ssr || !ssr.HasKernel("TraceSsr") || !ssr.HasKernel("FilterSsr"))
                 throw new InvalidOperationException("WorldGiSsr.compute missing or failed to compile.");
+        }
+
+        [MenuItem("Tools/WorldGI/Clean Legacy Pipeline & Scene References")]
+        public static void CleanLegacyReferences()
+        {
+            string[] rendererAssets =
+            {
+                "Assets/Settings/URP-HighFidelity-Renderer.asset",
+                "Assets/Settings/URP-Balanced-Renderer.asset",
+                "Assets/Settings/URP-Performant-Renderer.asset",
+                TargetRendererPath
+            };
+
+            foreach (var path in rendererAssets)
+            {
+                var r = AssetDatabase.LoadAssetAtPath<UniversalRendererData>(path);
+                if (r == null) continue;
+                var so = new SerializedObject(r);
+                var features = so.FindProperty("m_RendererFeatures");
+                var map = so.FindProperty("m_RendererFeatureMap");
+                bool changed = false;
+                for (int i = features.arraySize - 1; i >= 0; i--)
+                {
+                    if (features.GetArrayElementAtIndex(i).objectReferenceValue == null)
+                    {
+                        features.DeleteArrayElementAtIndex(i);
+                        if (map != null && i < map.arraySize)
+                            map.DeleteArrayElementAtIndex(i);
+                        changed = true;
+                    }
+                }
+                if (changed)
+                {
+                    so.ApplyModifiedPropertiesWithoutUndo();
+                    EditorUtility.SetDirty(r);
+                }
+            }
+
+            string[] pipelineAssets =
+            {
+                "Assets/Settings/URP-HighFidelity.asset",
+                "Assets/Settings/URP-Balanced.asset",
+                "Assets/Settings/URP-Performant.asset"
+            };
+
+            var worldGiRenderer = CreateOrUpdateDeferredRenderer();
+            foreach (var path in pipelineAssets)
+            {
+                var p = AssetDatabase.LoadAssetAtPath<UniversalRenderPipelineAsset>(path);
+                if (p == null) continue;
+                var so = new SerializedObject(p);
+                var list = so.FindProperty("m_RendererDataList");
+                bool changed = false;
+                for (int i = list.arraySize - 1; i >= 0; i--)
+                {
+                    if (list.GetArrayElementAtIndex(i).objectReferenceValue == null)
+                    {
+                        list.DeleteArrayElementAtIndex(i);
+                        changed = true;
+                    }
+                }
+                if (changed)
+                {
+                    so.ApplyModifiedPropertiesWithoutUndo();
+                    EditorUtility.SetDirty(p);
+                }
+                EnsureRegisteredInPipeline(path, worldGiRenderer);
+            }
+
+            // Clean missing legacy GI scripts on GIScene MainCamera and wire it to WorldGI.
+            if (File.Exists("Assets/Scenes/GIScene.unity"))
+            {
+                var scene = EditorSceneManager.OpenScene("Assets/Scenes/GIScene.unity", OpenSceneMode.Single);
+                foreach (var root in scene.GetRootGameObjects())
+                {
+                    foreach (var t in root.GetComponentsInChildren<Transform>(true))
+                        GameObjectUtility.RemoveMonoBehavioursWithMissingScript(t.gameObject);
+                }
+                SwitchActiveCameraToWorldGi();
+                EditorSceneManager.SaveScene(scene);
+            }
+
+            AssetDatabase.SaveAssets();
+            Debug.Log("[WorldGI] Legacy GI references cleaned from URP assets and GIScene.unity.");
+        }
+
+        public static void BatchCleanAndFinalAudit()
+        {
+            CleanLegacyReferences();
+            WorldGiValidation.RunFinalAudit();
         }
 
         private static int EnsureRegisteredInPipeline(string pipelinePath, ScriptableRendererData target)

@@ -114,9 +114,10 @@ void TraceSsr(uint3 id : SV_DispatchThreadID)
     {
         int maxSteps = clamp((int)_WorldGiSsrParams.x, 8, 32);
         float maxDist = _WorldGiSsrParams.y;
-        float jitter = WorldGiIgn(float2(id.xy), (uint)_WorldGiSsrFlags.w);
+        // Static spatial blue-noise dither (frame-invariant) prevents 60Hz reflection flicker on smooth metals.
+        float jitter = WorldGiIgn(float2(id.xy), 0u);
 
-        float3 rayOrigin = posWS + normalWS * 0.035;
+        float3 rayOrigin = posWS + normalWS * 0.06;
         float stepDist = maxDist / float(maxSteps);
 
         // Adaptive exponential-linear march in world space projected to Hi-Z screen space.

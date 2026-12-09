@@ -52,9 +52,9 @@ namespace Collection.WorldGI
         {
             if (dummyTarget != null)
                 return;
-            dummyTarget = new RenderTexture(64, 64, 0, GraphicsFormat.R8G8B8A8_UNorm)
+            dummyTarget = new RenderTexture(128, 128, 0, GraphicsFormat.R8G8B8A8_UNorm)
             {
-                name = "WorldGI_VoxelizeDummy64",
+                name = "WorldGI_VoxelizeDummy128",
                 hideFlags = HideFlags.HideAndDontSave
             };
             dummyTarget.Create();
@@ -63,6 +63,8 @@ namespace Collection.WorldGI
         public void RefreshSceneRenderersIfNeeded(bool force = false)
         {
             var activeScene = SceneManager.GetActiveScene();
+            if (WorldGiEditNotifier.ConsumeRenderersDirty())
+                force = true;
             if (!force && activeScene.handle == lastSceneHandle && Time.frameCount - lastScanFrame < 120 && tracked.Count > 0)
                 return;
 
@@ -75,6 +77,8 @@ namespace Collection.WorldGI
             {
                 var r = all[i];
                 if (!r.enabled || !r.gameObject.activeInHierarchy)
+                    continue;
+                if (WorldGiEditNotifier.ActiveChunkProvider != null && r.GetComponent<WorldGiChunkMeshTag>() != null)
                     continue;
                 if (!r.TryGetComponent(out MeshFilter mf) || mf.sharedMesh == null)
                     continue;

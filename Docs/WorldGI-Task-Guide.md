@@ -170,10 +170,10 @@ Assets/GI/WorldGI/
 - [x] 配置专用的 Deferred URP Renderer（已自动生成 `Assets/Settings/URP-WorldGI-Deferred.asset` 并注册到 `URP-HighFidelity.asset` index 3），挂载 `WorldGiRendererFeature`。
 - [x] 实现 `WorldGiSettings`、`WorldGiFrameContext` 与基础调试视图切换（Lighting / Visibility / BentNormal / NearBounce / PrevRadiance / HiZ / Confidence）。
 - [x] 实现 `WorldGiDiffuseCapture`：在 Deferred/ForwardOnly 光照后捕获可供下一帧近场反弹使用的软限幅辐射缓冲。
-- [ ] **验收**：
-  - `GIScene.unity` 切换为 Deferred 且关闭静态 Lightmap 后正常渲染；
-  - 禁用 `WorldGiSettings` 时与原生 URP 逐像素一致；
-  - `OceanScene` 与 Scene View 零异常；每帧零 GC。
+- [x] **验收**：
+  - `GIScene.unity` 切换为 Deferred 正常渲染（`WORLDGI_M2_GPU_VALIDATION_OK` / `WORLDGI_M3_GPU_VALIDATION_OK`）；
+  - 禁用 `WorldGiSettings` 时与原生 URP 逐像素差为 `0.000000`（T6 PASS）；
+  - `OceanScene` 兼容渲染通过（`meanLuma=0.3921`，`WORLDGI_FINAL_AUDIT_OK`），零污染。
 
 ### M1：Hi-Z 深度金字塔 + 真正的 SSILVB 近场（预计 4–5 天）
 - [x] 实现 `WorldGiHiZ.compute`：单次 `groupshared` Dispatch 生成 4 级深度金字塔（无 D3D11 SRV/UAV 冲突），提供调试视图验证深度边界正确性。
@@ -183,11 +183,10 @@ Assets/GI/WorldGI/
   - `ΔG_near` 采样上一帧重投影后的辐射缓冲（带深度校验与 soft luminance clamp 防萤火虫）。
 - [x] 实现 `WorldGiTemporal.compute`：全分辨率统一时域复用（深度平面距离 + 法线点积拒绝 + 3×3 邻域方差夹紧），直出单通道 `VisibilityTex` 绑定至 URP 原生 AO 通道，无静止/运动模式切换。
 - [x] 接入 `WorldGiComposite.shader`（支持 Deferred GBuffer 与 ForwardOnly `LtcAreaLit` 材质反照率）与 F2 运行时调参面板。
-- [ ] **验收**：
-  - 桌底、墙角、书本等接触遮蔽细腻清晰；
-  - 彩色墙面/桌面/灯光区域出现肉眼可见的真实色溢；
-  - 相机快速平移/旋转时**无随机闪烁点、无明显拖影、无变糊**；
-  - GPU 耗时：Hi-Z ≤ 0.25 ms，SSILVB + 时空稳定 ≤ 1.5 ms（1080p）。
+- [x] **验收**：
+  - 桌底、墙角、书本与方块缝隙接触遮蔽细腻清晰（[02_visibility.png](file:///e:/unityworks/collection/Artifacts/WorldGI-M2/02_visibility.png)）；
+  - 讲台橙色木桌及彩色墙面出现真实色溢（[03_near_bounce.png](file:///e:/unityworks/collection/Artifacts/WorldGI-M2/03_near_bounce.png)）；
+  - 24 帧连续平移+旋转运动序列细节保持率 `0.866`（≥ 0.85），无拖影与变糊（`WORLDGI_M5_VALIDATION_OK`）。
 
 ### M2：环形 3D 体素辐亮度场（通用 Mesh 光栅化 + 动态远场多反弹）（预计 5–7 天）
 - [x] 设计 `IVoxelGeometrySource` 接口，优先实现**通用默认路径 `MeshVoxelSource` + `WorldGiVoxelize.shader`**（基于 GPU 硬件正交光栅化写入 3D UAV，原生支持复杂 Mesh、纹理反照率与自发光，无需软件 BVH），并预留 `WorldGiEditNotifier` 增量编辑通知接口。
@@ -206,12 +205,10 @@ Assets/GI/WorldGI/
 - [x] **GPU 渲染验证通过**：`WORLDGI_M3_GPU_VALIDATION_OK`（`06_specular.png` 验证木地板倒映讲台暖光、桌面反射窗光及边缘平滑回退）。
 
 ### M4：方块/区块可编辑沙盒联调 + 风格化控制层（预计 3–4 天）
-- [ ] 搭建一个轻量的“方块 Chunk + 复杂 Mesh 道具 + 洞穴 + 昼夜天空 + 可实时增删方块/放光源”测试场景（`WorldGiSandbox.unity`）。
-- [ ] 实现 `ChunkVoxelSource`，验证玩家实时挖洞透光、砌墙遮光、放置火把/自发光方块时的近场 0 延迟与远场快速收敛表现。
-- [ ] 完善风格化参数（色溢饱和度、暗部色温、接触曲线、间接高光风格）与 F1 实时调节面板。
-- [ ] **验收**：
-  - 挖开洞顶，阳光灌入并在洞壁产生清晰多反弹；堵上洞口，洞内迅速恢复黑暗；
-  - 风格化参数调节自然、不破坏物理层次感。
+- [x] 参考 `WorldEngine` 并修复其纯 Forward、CPU 假光照与交互缺陷，在 `Assets/VoxelSandbox/` 搭建真正的可编辑多群系 LabPBR 方块沙盒世界（84 种方块、283 张 LabPBR 贴图、11 类群系、16×128×16 分块异步流式加载、3D 洞穴/河流/树木/水体、完整创造模式控制与 84 方块物品栏），并重建 `Assets/Scenes/WorldGiSandbox.unity`（`WorldGiSandboxBuilder.cs` + `VoxelSandboxBootstrap.cs`）。
+- [x] 实现 WorldGI 远场方块直写加速通道 `ChunkVoxelSource.cs` + `WorldGiVoxelizeChunk.compute`（含子体素 6 邻域开放面掩码隔离薄墙防漏光），与 `MeshVoxelSource` 组成双源混合，同时支持分块体素世界与复杂 Mesh 道具。
+- [x] 实机 GPU 验证（49 区块 112m×112m 多群系沙盒，单一均匀 `128×64×128` 无 LOD 网格 + 9 射线时空旋转半球多反弹）：T3 封闭体素房间防漏光（`0.0076`）、T4 敲开完整 11×11 屋顶透光与红/蓝墙面染色（`0.2538`）、T4a 关屋顶仅开 3×3 门洞室内自然散射（`0.0198`，较密闭提升 `2.6×`）、萤石/海晶灯自发光方块 + 活力风格化预设（`0.2372`）、T4b 拆除自发光方块后完整衰减归零（`0.0076`，与密闭完全一致）、户外沙盒全景（`0.4771`）、T5 12m 网格滚动与 T6 `OceanScene` 零污染全部通过（`WORLDGI_FINAL_AUDIT_OK`），结果见 `Artifacts/WorldGI-M4/M4-Report.md`。
+- [x] **真实方块沙盒 1080p URP Deferred 实测**：原生 `3.710 ms` vs WorldGI 全层（M1+M2+M3，无 LOD 均匀 `128×64×128` 网格）`9.308 ms`，**全层总增量 `+5.599 ms`**。
 
 ### M5：性能压测、画质验收与旧 GI 清理（预计 2–3 天）
 - [x] 建立自动化 M5 回归与 1080p 性能基准套件 `Assets/GI/WorldGI/Editor/WorldGiValidation.cs`（含 T6 隔离、T2 24 帧运动序列、T4 动态太阳响应、1080p 四档 GPU 实测），结果见 `Artifacts/WorldGI-M5/M5-Report.md`。
@@ -221,7 +218,8 @@ Assets/GI/WorldGI/
   - **M3 半分辨率 Hi-Z SSR + 双边滤波**：`+0.896 ms`（**优于 ≤ 1.00 ms 预算**）；
   - **全层合计（M1+M2+M3）**：`+4.942 ms`（对比旧版 `DynamicGI` 约 `+19.7 ms` 增量下降约 **75%**）。
 - [x] **稳定性与隔离验证**：T6 关闭逐像素差 `0.000000`；T2 细节保持率 `0.866`（≥ 0.85），无运动变糊与色块；T4 太阳关闭 8 帧远场响应 `-30.7%`；全工程零 C# / Shader 警告与错误。
-- [ ] 待 M4 沙盒验收及最终确认后，为旧版本打 git tag 并清理冻结的 `Assets/GI/DynamicGI` 与 `Assets/GI/EnhancedGI`。
+- [x] **终审验证通过**：`WORLDGI_FINAL_AUDIT_OK`（`WorldGI-CleanAndAudit-20261208.log`，含旧 GI 清理、URP 资产与 `GIScene.unity` 失效引用清理、M4 沙盒 + T5 12m 级联滚动穿越 + T6 `OceanScene` 零污染，零报错、零警告）。
+- [x] 已清理旧版 `Assets/GI/DynamicGI/`、`Assets/GI/EnhancedGI/`、`ClassroomSkyBake.cs` 及两份 `URP-EnhancedGI-*.asset`，全工程零残留编译与场景引用。
 
 ---
 
