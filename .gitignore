@@ -62,3 +62,7 @@ Desktop.ini
 !/Assets/GI/EnhancedGI/**/*.meta
 !/Assets/Settings/URP-EnhancedGI-Forward.asset.meta
 !/Assets/Settings/URP-EnhancedGI-Deferred.asset.meta
+
+# Keep the WorldGI far-field compute reference stable.
+!/Assets/GI/WorldGI/FarField/Shaders/WorldGiFarTrace.compute.meta
+!/Assets/GI/WorldGI/FarField/Shaders/WorldGiFarTraceSampling.hlsl.meta

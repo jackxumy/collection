@@ -270,7 +270,7 @@ MonoBehaviour:
   maxBounceRadiance: 6
   enableFarField: 1
   voxelBaseSize: 1
-  farFieldStrength: 1.35
+  farFieldStrength: 1.15
   farBounceDecay: 0.82
   farSkyStrength: 0.75
   overrideFarSkyColor: 1

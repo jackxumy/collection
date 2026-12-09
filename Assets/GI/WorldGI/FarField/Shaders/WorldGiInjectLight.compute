@@ -44,7 +44,7 @@ float4 _WorldGiClearMax;
 
 float4 _WorldGiSunDir;
 float4 _WorldGiSunColor;
-float4 _WorldGiSkyColor;
+float4 _WorldGiEnergyParams; // x = albedo exponent, y = direct injection gain
 float4 _WorldGiPropagateParams; // x = bounceDecay, y = temporalBlend, z = maxRadiance, w = unused
 
 static const float3 CardinalNormals[6] =
@@ -201,7 +201,7 @@ float4 ComputeFaceDirect(float3 posWS, float voxelSize, uint faceMask, uint face
         return 0.0;
 
     float3 direct = EvaluateFaceDirectIrradiance(posWS, voxelSize, CardinalNormals[faceIdx], sunDir);
-    float3 rad = WorldGiSoftClampRadiance(bounceAlbedo * (direct * 2.20) + emissive, _WorldGiPropagateParams.z);
+    float3 rad = WorldGiSoftClampRadiance(bounceAlbedo * (direct * _WorldGiEnergyParams.y) + emissive, _WorldGiPropagateParams.z);
     return float4(rad, 1.0);
 }
 
@@ -253,19 +253,14 @@ void InjectDirectLight(uint3 id : SV_DispatchThreadID)
 
     int3 phys = (int3)id;
     uint packedAlbedo = _WorldGiVoxelAlbedoSrv[phys];
+    // Geometry and direct radiance are reset together on region updates.
     if ((packedAlbedo >> 24u) == 0u)
-    {
-        _WorldGiVoxelOpacity[phys] = 0.0;
-        _WorldGiVoxelRadWritePosX[phys] = 0.0;
-        _WorldGiVoxelRadWriteNegX[phys] = 0.0;
-        _WorldGiVoxelRadWritePosY[phys] = 0.0;
-        _WorldGiVoxelRadWriteNegY[phys] = 0.0;
-        _WorldGiVoxelRadWritePosZ[phys] = 0.0;
-        _WorldGiVoxelRadWriteNegZ[phys] = 0.0;
         return;
-    }
 
     _WorldGiVoxelOpacity[phys] = 1.0;
+    uint faceMask = _WorldGiVoxelNormalMaskSrv[phys];
+    if (faceMask == 0u)
+        return;
 
     int3 origin = (int3)_WorldGiClipmapOrigins[0].xyz;
     int3 logical;
@@ -279,10 +274,9 @@ void InjectDirectLight(uint3 id : SV_DispatchThreadID)
 
     float3 albedo = UnpackRgba8(packedAlbedo).rgb;
     float3 emissive = UnpackEmissiveHdr(_WorldGiVoxelEmissiveSrv[phys]);
-    uint faceMask = _WorldGiVoxelNormalMaskSrv[phys];
 
     float3 sunDir = normalize(_WorldGiSunDir.xyz);
-    float3 bounceAlbedo = pow(max(albedo, 1e-4), 0.65);
+    float3 bounceAlbedo = _WorldGiEnergyParams.x == 1.0 ? albedo : pow(albedo, _WorldGiEnergyParams.x);
 
     _WorldGiVoxelRadWritePosX[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 0u, bounceAlbedo, emissive, sunDir);
     _WorldGiVoxelRadWriteNegX[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 1u, bounceAlbedo, emissive, sunDir);

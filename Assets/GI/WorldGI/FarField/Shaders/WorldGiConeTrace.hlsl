@@ -8,15 +8,7 @@ TEXTURE3D(_WorldGiVoxelRadNegY);
 TEXTURE3D(_WorldGiVoxelRadPosZ);
 TEXTURE3D(_WorldGiVoxelRadNegZ);
 
-TEXTURE3D(_WorldGiVoxelRadMip1PosX);
-TEXTURE3D(_WorldGiVoxelRadMip1NegX);
-TEXTURE3D(_WorldGiVoxelRadMip1PosY);
-TEXTURE3D(_WorldGiVoxelRadMip1NegY);
-TEXTURE3D(_WorldGiVoxelRadMip1PosZ);
-TEXTURE3D(_WorldGiVoxelRadMip1NegZ);
-
 TEXTURE3D(_WorldGiVoxelOpacity);
-TEXTURE3D(_WorldGiVoxelOpacityMip1);
 SAMPLER(sampler_WorldGiVoxelRadPosX);
 
 float4 _WorldGiClipmapLevels[3];  // [0]: xyz = minWS, w = voxelSize (single uniform 128x64x128 grid, zero LOD)
@@ -164,7 +156,8 @@ float3 WorldGiTraceSingleCone(float3 originWS, float3 dirWS, float voxelSize, fl
         t += stepLen;
     }
 
-    float skyVis = saturate(1.0 - accumAlpha);
+    // Do not add residual sky behind a ray that terminated against opaque geometry.
+    float skyVis = saturate((0.94 - accumAlpha) / 0.94);
     float skyHemi = saturate(dirWS.y * 0.5 + 0.5);
     accumRadiance += skyColor * (skyVis * (0.40 + 0.60 * skyHemi));
 
@@ -238,7 +231,7 @@ float3 WorldGiTraceSpecularCone(float3 posWS, float3 normalWS, float3 reflDirWS,
         t += voxelSize * stepScale;
     }
 
-    float skyVis = saturate(1.0 - accumAlpha);
+    float skyVis = saturate((0.96 - accumAlpha) / 0.96);
     accumRadiance += fallbackSky * skyVis;
     return lerp(fallbackSky, accumRadiance, edgeWeight);
 }

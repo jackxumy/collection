@@ -95,7 +95,7 @@ void TraceSsr(uint3 id : SV_DispatchThreadID)
     float smoothness;
     SampleNormalAndSmoothness(uv, normalWS, smoothness);
 
-    if (smoothness < 0.05)
+    if (smoothness <= WORLDGI_MIN_SPECULAR_SMOOTHNESS)
     {
         _WorldGiSpecularOut[id.xy] = 0.0;
         return;
@@ -219,7 +219,7 @@ void FilterSsr(uint3 id : SV_DispatchThreadID)
     float centerDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, uv, 0);
     float4 center = _WorldGiSpecularInput.Load(int3(id.xy, 0));
 
-    if (!WorldGiIsValidDepth(centerDepth) || center.a < 0.05)
+    if (!WorldGiIsValidDepth(centerDepth) || center.a <= WORLDGI_MIN_SPECULAR_SMOOTHNESS)
     {
         _WorldGiSpecularOut[id.xy] = center;
         return;

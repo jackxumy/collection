@@ -47,14 +47,23 @@ namespace Collection.WorldGI
         [Range(1.0f, 16.0f)] public float maxBounceRadiance = 6.0f;
 
         [Header("Far-Field Voxel Radiance Clipmap (M2)")]
-        [Tooltip("Enable 3-level toroidal 3D voxel radiance clipmap for fully dynamic multi-bounce far-field GI.")]
+        [Tooltip("Enable the toroidal 3D voxel radiance clipmap for fully dynamic multi-bounce far-field GI.")]
         public bool enableFarField = true;
 
         [Tooltip("Level 0 voxel size in meters (0.25m recommended for indoor complex Mesh scenes, 0.5m for huge open worlds).")]
         [Range(0.15f, 1.0f)] public float voxelBaseSize = 0.30f;
 
-        [Tooltip("Multiplier for far-field diffuse irradiance G_far(N_bent).")]
+        [Tooltip("Multiplier for far-field diffuse irradiance.")]
         [Range(0.0f, 3.0f)] public float farFieldStrength = 1.0f;
+
+        [Tooltip("Minimum far-field visibility after contact occlusion.")]
+        [Range(0f, 1f)] public float farOcclusionFloor = 0.35f;
+
+        [Tooltip("Diffuse albedo boost. 1 uses linear material reflectance.")]
+        [Range(1f, 2f)] public float albedoBoost = 1f;
+
+        [Tooltip("Gain applied to direct light injected into the voxel radiance field.")]
+        [Range(0f, 3f)] public float directInjectionGain = 1f;
 
         [Tooltip("Multi-bounce energy preservation per propagation hop in the voxel clipmap.")]
         [Range(0.0f, 0.9f)] public float farBounceDecay = 0.65f;
@@ -67,6 +76,11 @@ namespace Collection.WorldGI
 
         [Tooltip("Linear/sRGB outdoor sky color used by unoccluded far-field cones when overrideFarSkyColor is enabled.")]
         public Color farSkyColor = new Color(0.32f, 0.50f, 0.82f);
+
+        // Native probes already supply ambient diffuse when no explicit GI sky is configured.
+        internal Color FarDiffuseSkyRadiance => overrideFarSkyColor
+            ? farSkyColor.linear * farSkyStrength
+            : Color.clear;
 
         [Header("Specular GI / Hi-Z SSR (M3)")]
         [Tooltip("Enable half-resolution Hi-Z screen-space reflections with voxel clipmap far-field fallback.")]

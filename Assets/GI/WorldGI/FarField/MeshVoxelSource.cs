@@ -20,6 +20,7 @@ namespace Collection.WorldGI
             public Bounds LastBounds;
             public Matrix4x4 LastMatrix;
             public MaterialPropertyBlock[] SubmeshBlocks;
+            public int ScanVersion;
         }
 
         private static readonly int LevelMinAndSizeId = Shader.PropertyToID("_WorldGiVoxLevelMinAndSize");
@@ -36,6 +37,12 @@ namespace Collection.WorldGI
         private readonly Material voxelMaterial;
         private readonly List<TrackedRenderer> tracked = new List<TrackedRenderer>(256);
         private readonly List<Material> sharedMaterialsTemp = new List<Material>(8);
+        private readonly List<GameObject> sceneRoots = new List<GameObject>(64);
+        private readonly List<MeshRenderer> sceneMeshes = new List<MeshRenderer>(256);
+        private readonly Dictionary<MeshRenderer, TrackedRenderer> rendererCache = new Dictionary<MeshRenderer, TrackedRenderer>(256);
+        private readonly List<MeshRenderer> staleRenderers = new List<MeshRenderer>(32);
+        private readonly List<Bounds> scanDirtyBounds = new List<Bounds>(32);
+        private int scanVersion;
         private RenderTexture dummyTarget;
         private int lastScanFrame = -1000;
         private int lastSceneHandle = -1;
@@ -52,7 +59,7 @@ namespace Collection.WorldGI
         {
             if (dummyTarget != null)
                 return;
-            dummyTarget = new RenderTexture(128, 128, 0, GraphicsFormat.R8G8B8A8_UNorm)
+            dummyTarget = new RenderTexture(WorldGiVoxelClipmap.ResXZ, WorldGiVoxelClipmap.ResXZ, 0, GraphicsFormat.R8G8B8A8_UNorm)
             {
                 name = "WorldGI_VoxelizeDummy128",
                 hideFlags = HideFlags.HideAndDontSave
@@ -65,72 +72,149 @@ namespace Collection.WorldGI
             var activeScene = SceneManager.GetActiveScene();
             if (WorldGiEditNotifier.ConsumeRenderersDirty())
                 force = true;
-            if (!force && activeScene.handle == lastSceneHandle && Time.frameCount - lastScanFrame < 120 && tracked.Count > 0)
+            if (!force && activeScene.handle == lastSceneHandle && Time.frameCount - lastScanFrame < 120)
                 return;
 
             lastSceneHandle = activeScene.handle;
             lastScanFrame = Time.frameCount;
             tracked.Clear();
 
-            var all = UnityEngine.Object.FindObjectsOfType<MeshRenderer>(false);
-            for (int i = 0; i < all.Length; i++)
+            scanVersion++;
+            for (int sceneIndex = 0; sceneIndex < SceneManager.sceneCount; sceneIndex++)
             {
-                var r = all[i];
-                if (!r.enabled || !r.gameObject.activeInHierarchy)
+                Scene scene = SceneManager.GetSceneAt(sceneIndex);
+                if (scene.isLoaded)
+                    ScanScene(scene);
+            }
+
+            // Objects can persist outside SceneManager's loaded scene list in play mode.
+            if (force || scanVersion == 1)
+            {
+                var all = UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsSortMode.None);
+                for (int i = 0; i < all.Length; i++)
+                    TrackRenderer(all[i]);
+            }
+
+            staleRenderers.Clear();
+            foreach (var pair in rendererCache)
+            {
+                if (pair.Value.ScanVersion == scanVersion)
                     continue;
-                if (WorldGiEditNotifier.ActiveChunkProvider != null && r.GetComponent<WorldGiChunkMeshTag>() != null)
-                    continue;
-                if (!r.TryGetComponent(out MeshFilter mf) || mf.sharedMesh == null)
+                if (pair.Key != null && pair.Key.gameObject.scene.buildIndex == -1 &&
+                    pair.Key.gameObject.scene.name == "DontDestroyOnLoad")
                     continue;
 
-                r.GetSharedMaterials(sharedMaterialsTemp);
-                if (sharedMaterialsTemp.Count == 0)
-                    continue;
+                scanDirtyBounds.Add(pair.Value.LastBounds);
+                staleRenderers.Add(pair.Key);
+            }
+            for (int i = 0; i < staleRenderers.Count; i++)
+                rendererCache.Remove(staleRenderers[i]);
 
-                // Skip transparent / sky / overlay renderers.
-                bool anyOpaque = false;
-                var blocks = new MaterialPropertyBlock[sharedMaterialsTemp.Count];
-                for (int s = 0; s < sharedMaterialsTemp.Count; s++)
+            // Enumerate persistent objects after the cache walk to avoid changing the dictionary in place.
+            foreach (var pair in rendererCache)
+            {
+                if (pair.Value.ScanVersion != scanVersion && pair.Key.enabled && pair.Key.gameObject.activeInHierarchy)
+                    tracked.Add(pair.Value);
+            }
+        }
+
+        private void ScanScene(Scene scene)
+        {
+            if (sceneRoots.Capacity < scene.rootCount)
+                sceneRoots.Capacity = scene.rootCount;
+            scene.GetRootGameObjects(sceneRoots);
+            for (int i = 0; i < sceneRoots.Count; i++)
+            {
+                sceneRoots[i].GetComponentsInChildren(false, sceneMeshes);
+                for (int j = 0; j < sceneMeshes.Count; j++)
+                    TrackRenderer(sceneMeshes[j]);
+            }
+        }
+
+        private void TrackRenderer(MeshRenderer renderer)
+        {
+            if (!renderer.enabled || !renderer.gameObject.activeInHierarchy)
+                return;
+            if (WorldGiEditNotifier.ActiveChunkProvider != null && renderer.TryGetComponent<WorldGiChunkMeshTag>(out _))
+                return;
+            if (!renderer.TryGetComponent(out MeshFilter meshFilter) || meshFilter.sharedMesh == null)
+                return;
+
+            bool cached = rendererCache.TryGetValue(renderer, out var item);
+            if (cached && item.ScanVersion == scanVersion)
+                return;
+
+            renderer.GetSharedMaterials(sharedMaterialsTemp);
+            bool anyOpaque = false;
+            for (int s = 0; s < sharedMaterialsTemp.Count; s++)
+            {
+                var material = sharedMaterialsTemp[s];
+                if (material != null && material.renderQueue < 2600)
                 {
-                    var mat = sharedMaterialsTemp[s];
-                    if (mat == null || mat.renderQueue >= 2600)
-                        continue;
-
                     anyOpaque = true;
-                    var mpb = new MaterialPropertyBlock();
-                    Texture tex = mat.HasProperty(BaseMapId) ? mat.GetTexture(BaseMapId)
-                        : (mat.HasProperty(MainTexId) ? mat.GetTexture(MainTexId) : null);
-                    mpb.SetTexture(BaseMapId, tex != null ? tex : Texture2D.whiteTexture);
+                    break;
+                }
+            }
+            if (!anyOpaque)
+                return;
 
-                    Color col = mat.HasProperty(BaseColorId) ? mat.GetColor(BaseColorId)
-                        : (mat.HasProperty(ColorId) ? mat.GetColor(ColorId) : Color.white);
-                    mpb.SetColor(BaseColorId, col);
+            var mesh = meshFilter.sharedMesh;
+            if (!cached)
+            {
+                item = new TrackedRenderer
+                {
+                    Renderer = renderer,
+                    Mesh = mesh,
+                    LastBounds = renderer.bounds,
+                    LastMatrix = renderer.localToWorldMatrix
+                };
+                rendererCache.Add(renderer, item);
+                scanDirtyBounds.Add(item.LastBounds);
+            }
+            else if (item.Mesh != mesh)
+            {
+                scanDirtyBounds.Add(item.LastBounds);
+                item.Mesh = mesh;
+                item.LastBounds = renderer.bounds;
+                scanDirtyBounds.Add(item.LastBounds);
+            }
 
-                    Color emissive = (mat.HasProperty(EmissionColorId) && mat.IsKeywordEnabled("_EMISSION"))
-                        ? mat.GetColor(EmissionColorId)
-                        : Color.black;
-                    mpb.SetColor(EmissionColorId, emissive);
-                    blocks[s] = mpb;
+            if (item.SubmeshBlocks == null || item.SubmeshBlocks.Length != sharedMaterialsTemp.Count)
+                item.SubmeshBlocks = new MaterialPropertyBlock[sharedMaterialsTemp.Count];
+            for (int s = 0; s < sharedMaterialsTemp.Count; s++)
+            {
+                var material = sharedMaterialsTemp[s];
+                if (material == null || material.renderQueue >= 2600)
+                {
+                    item.SubmeshBlocks[s] = null;
+                    continue;
                 }
 
-                if (!anyOpaque)
-                    continue;
+                var block = item.SubmeshBlocks[s] ??= new MaterialPropertyBlock();
+                Texture tex = material.HasProperty(BaseMapId) ? material.GetTexture(BaseMapId)
+                    : (material.HasProperty(MainTexId) ? material.GetTexture(MainTexId) : null);
+                block.SetTexture(BaseMapId, tex != null ? tex : Texture2D.whiteTexture);
 
-                tracked.Add(new TrackedRenderer
-                {
-                    Renderer = r,
-                    Mesh = mf.sharedMesh,
-                    LastBounds = r.bounds,
-                    LastMatrix = r.localToWorldMatrix,
-                    SubmeshBlocks = blocks
-                });
+                Color col = material.HasProperty(BaseColorId) ? material.GetColor(BaseColorId)
+                    : (material.HasProperty(ColorId) ? material.GetColor(ColorId) : Color.white);
+                block.SetColor(BaseColorId, col);
+
+                Color emissive = (material.HasProperty(EmissionColorId) && material.IsKeywordEnabled("_EMISSION"))
+                    ? material.GetColor(EmissionColorId)
+                    : Color.black;
+                block.SetColor(EmissionColorId, emissive);
             }
+
+            item.ScanVersion = scanVersion;
+            tracked.Add(item);
         }
 
         public void CollectDirtyRegions(List<Bounds> outDirtyBounds)
         {
             RefreshSceneRenderersIfNeeded(false);
             WorldGiEditNotifier.DrainPendingEdits(outDirtyBounds);
+            outDirtyBounds.AddRange(scanDirtyBounds);
+            scanDirtyBounds.Clear();
 
             for (int i = tracked.Count - 1; i >= 0; i--)
             {
@@ -179,7 +263,6 @@ namespace Collection.WorldGI
             dirtyBox.SetMinMax(dirtyMinWS, dirtyMaxWS);
 
             cmd.SetRenderTarget(dummyTarget);
-            cmd.SetViewport(new Rect(0, 0, 64, 64));
             cmd.SetRandomWriteTarget(1, albedoOpacityTex);
             cmd.SetRandomWriteTarget(2, emissiveTex);
             cmd.SetRandomWriteTarget(3, normalMaskTex);
@@ -192,6 +275,8 @@ namespace Collection.WorldGI
             // Rasterize along 3 orthographic axes (Z, X, Y) for watertight coverage of arbitrary triangles.
             for (int axis = 0; axis < 3; axis++)
             {
+                int height = axis == 2 ? WorldGiVoxelClipmap.ResXZ : WorldGiVoxelClipmap.ResY;
+                cmd.SetViewport(new Rect(0, 0, WorldGiVoxelClipmap.ResXZ, height));
                 cmd.SetGlobalInt(AxisId, axis);
 
                 for (int i = 0; i < tracked.Count; i++)

@@ -22,6 +22,7 @@ namespace Collection.WorldGI.Editor
         private const string VoxelizeChunkPath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiVoxelizeChunk.compute";
         private const string InjectLightPath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiInjectLight.compute";
         private const string PropagatePath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiPropagate.compute";
+        private const string FarTracePath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiFarTrace.compute";
         private const string SsrPath = "Assets/GI/WorldGI/Specular/Shaders/WorldGiSsr.compute";
 
         [MenuItem("Tools/WorldGI/Create or Update Deferred Renderer")]
@@ -87,6 +88,7 @@ namespace Collection.WorldGI.Editor
                 chunkProp.objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(VoxelizeChunkPath);
             featureSo.FindProperty("injectLightCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(InjectLightPath);
             featureSo.FindProperty("propagateCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(PropagatePath);
+            featureSo.FindProperty("farTraceCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(FarTracePath);
             featureSo.FindProperty("ssrCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(SsrPath);
             featureSo.FindProperty("deferredRenderer").boolValue = true;
             featureSo.ApplyModifiedPropertiesWithoutUndo();
@@ -270,6 +272,7 @@ namespace Collection.WorldGI.Editor
             var voxelizeChunk = AssetDatabase.LoadAssetAtPath<ComputeShader>(VoxelizeChunkPath);
             var inject = AssetDatabase.LoadAssetAtPath<ComputeShader>(InjectLightPath);
             var propagate = AssetDatabase.LoadAssetAtPath<ComputeShader>(PropagatePath);
+            var farTrace = AssetDatabase.LoadAssetAtPath<ComputeShader>(FarTracePath);
             var ssr = AssetDatabase.LoadAssetAtPath<ComputeShader>(SsrPath);
 
             if (!hiz || !hiz.HasKernel("BuildHiZ4Mips"))
@@ -288,6 +291,8 @@ namespace Collection.WorldGI.Editor
                 throw new InvalidOperationException("WorldGiInjectLight.compute missing or failed to compile.");
             if (!propagate || !propagate.HasKernel("PropagateMultiBounce"))
                 throw new InvalidOperationException("WorldGiPropagate.compute missing or failed to compile.");
+            if (!farTrace || !farTrace.HasKernel("TraceFarIrradiance"))
+                throw new InvalidOperationException("WorldGiFarTrace.compute missing or failed to compile.");
             if (!ssr || !ssr.HasKernel("TraceSsr") || !ssr.HasKernel("FilterSsr"))
                 throw new InvalidOperationException("WorldGiSsr.compute missing or failed to compile.");
         }

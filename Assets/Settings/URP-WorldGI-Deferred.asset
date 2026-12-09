@@ -104,5 +104,6 @@ MonoBehaviour:
     type: 3}
   injectLightCompute: {fileID: 7200000, guid: 19fcbde4cb2528f449b7b93c3a5ff25b, type: 3}
   propagateCompute: {fileID: 7200000, guid: 2e90776224026ed4d912f5718fff7fb4, type: 3}
+  farTraceCompute: {fileID: 7200000, guid: 4c936caa2ee94bd993498fbdd1141b76, type: 3}
   ssrCompute: {fileID: 7200000, guid: f8c1a9fd256622d429e81c88b8e769f9, type: 3}
   deferredRenderer: 1

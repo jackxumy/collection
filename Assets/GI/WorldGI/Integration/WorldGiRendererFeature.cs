@@ -21,6 +21,7 @@ namespace Collection.WorldGI
         [SerializeField] private ComputeShader voxelizeChunkCompute;
         [SerializeField] private ComputeShader injectLightCompute;
         [SerializeField] private ComputeShader propagateCompute;
+        [SerializeField] private ComputeShader farTraceCompute;
 
         [Header("Specular GI Shaders (M3)")]
         [SerializeField] private ComputeShader ssrCompute;
@@ -61,7 +62,7 @@ namespace Collection.WorldGI
             ssr = new WorldGiSsr(ssrCompute);
 
             nearFieldPass = new NearFieldPass(depthAndCapture, nearField, deferredRenderer);
-            compositePass = new CompositeAndCapturePass(depthAndCapture, voxelClipmap, compositeVoxelSource, ssr, compositeMaterial, deferredRenderer);
+            compositePass = new CompositeAndCapturePass(depthAndCapture, voxelClipmap, compositeVoxelSource, ssr, farTraceCompute, compositeMaterial, deferredRenderer);
             debugPass = new DebugPass(compositeMaterial);
         }
 
@@ -181,6 +182,14 @@ namespace Collection.WorldGI
                     (settings.nearBounceStrength > 1e-4f || (settings.enableFarField && settings.farFieldStrength > 1e-4f));
                 state.EnsureResources(renderingData.cameraData.cameraTargetDescriptor, needForwardAlbedo);
 
+                int lightingRevision = WorldGiEditNotifier.LightingRevision;
+                if (state.LightingRevision != lightingRevision)
+                {
+                    state.LightingRevision = lightingRevision;
+                    state.HistoryValid = false;
+                    state.RadianceValid = false;
+                }
+
                 var cmd = CommandBufferPool.Get();
                 using (new ProfilingScope(cmd, sampler))
                 {
@@ -213,6 +222,11 @@ namespace Collection.WorldGI
             private static readonly int FarParamsId = Shader.PropertyToID("_WorldGiFarParams");
             private static readonly int SkyColorId = Shader.PropertyToID("_WorldGiSkyColor");
             private static readonly int InvVpId = Shader.PropertyToID("_WorldGiInvVP");
+            private static readonly int FarScreenSizeId = Shader.PropertyToID("_WorldGiFarScreenSize");
+            private static readonly int FarIrradianceId = Shader.PropertyToID("_WorldGiFarIrradianceHalf");
+            private static readonly int HiZDepthId = Shader.PropertyToID("_WorldGiHiZDepth");
+            private static readonly int LevelParamsId = Shader.PropertyToID("_WorldGiClipmapLevels");
+            private static readonly int LevelOriginsId = Shader.PropertyToID("_WorldGiClipmapOrigins");
             private static readonly int SpecularFilteredId = Shader.PropertyToID("_WorldGiSpecularFiltered");
             private static readonly ShaderTagId EnhancedGiDiffuseSourceTag = new ShaderTagId("EnhancedGiDiffuseSource");
 
@@ -220,6 +234,8 @@ namespace Collection.WorldGI
             private readonly WorldGiVoxelClipmap voxelClipmap;
             private readonly CompositeVoxelSource voxelSource;
             private readonly WorldGiSsr ssr;
+            private readonly ComputeShader farTrace;
+            private readonly int farTraceKernel;
             private readonly Material compositeMaterial;
             private readonly bool deferred;
             private readonly ProfilingSampler sampler = new ProfilingSampler("WorldGI.CompositeAndCapture");
@@ -236,6 +252,7 @@ namespace Collection.WorldGI
                 WorldGiVoxelClipmap voxelClipmap,
                 CompositeVoxelSource voxelSource,
                 WorldGiSsr ssr,
+                ComputeShader farTrace,
                 Material compositeMaterial,
                 bool deferred)
             {
@@ -243,6 +260,9 @@ namespace Collection.WorldGI
                 this.voxelClipmap = voxelClipmap;
                 this.voxelSource = voxelSource;
                 this.ssr = ssr;
+                this.farTrace = farTrace;
+                farTraceKernel = farTrace != null && farTrace.HasKernel("TraceFarIrradiance")
+                    ? farTrace.FindKernel("TraceFarIrradiance") : -1;
                 this.compositeMaterial = compositeMaterial;
                 this.deferred = deferred;
                 renderPassEvent = RenderPassEvent.AfterRenderingOpaques;
@@ -281,6 +301,27 @@ namespace Collection.WorldGI
                         }
                     }
 
+                    bool traceFar = farFieldActive && farTraceKernel >= 0 && settings.farFieldStrength > 1e-4f;
+                    if (traceFar)
+                    {
+                        int width = state.Width;
+                        int height = state.Height;
+                        var screenSize = new Vector4(width, height, 1f / width, 1f / height);
+
+                        cmd.SetComputeMatrixParam(farTrace, InvVpId, invVp);
+                        cmd.SetComputeVectorParam(farTrace, FarScreenSizeId, screenSize);
+                        cmd.SetComputeVectorParam(farTrace, SkyColorId, settings.FarDiffuseSkyRadiance);
+                        cmd.SetComputeVectorArrayParam(farTrace, LevelParamsId, voxelClipmap.LevelParams);
+                        cmd.SetComputeVectorArrayParam(farTrace, LevelOriginsId, voxelClipmap.LevelOrigins);
+                        voxelClipmap.BindComputeSamplingTextures(cmd, farTrace, farTraceKernel);
+                        cmd.SetComputeTextureParam(farTrace, farTraceKernel, HiZDepthId, state.HiZDepth);
+                        cmd.SetComputeTextureParam(farTrace, farTraceKernel, FarIrradianceId, state.FarIrradianceHalf);
+                        cmd.DispatchCompute(farTrace, farTraceKernel, (width + 15) / 16, (height + 15) / 16, 1);
+
+                        cmd.SetGlobalVector(FarScreenSizeId, screenSize);
+                        cmd.SetGlobalTexture(FarIrradianceId, state.FarIrradianceHalf.nameID);
+                    }
+
                     bool specularActive = settings.enableSpecularGi && ssr != null && ssr.IsValid &&
                                           (settings.specularStrength * settings.stylizedSpecularScale > 1e-4f ||
                                            settings.debugView == WorldGiSettings.DebugView.Specular);
@@ -294,8 +335,7 @@ namespace Collection.WorldGI
                     }
 
                     bool doBounce = settings.nearBounceStrength > 1e-4f || settings.shadowTintStrength > 1e-4f ||
-                                    (farFieldActive && settings.farFieldStrength > 1e-4f) ||
-                                    (specularActive && settings.specularStrength * settings.stylizedSpecularScale > 1e-4f);
+                                    traceFar;
                     bool hasForwardAlbedo = false;
 
                     if (doBounce && settings.captureForwardOnlyAlbedo && state.ForwardAlbedo != null && state.ForwardCaptureDepth != null)
@@ -323,18 +363,15 @@ namespace Collection.WorldGI
                         hasForwardAlbedo = true;
                     }
 
-                    Color skyColor = settings.overrideFarSkyColor
-                        ? settings.farSkyColor.linear
-                        : RenderSettings.ambientSkyColor.linear * RenderSettings.ambientIntensity;
+                    cmd.SetGlobalTexture(HiZDepthId, state.HiZDepth.nameID);
                     cmd.SetGlobalMatrix(InvVpId, invVp);
                     cmd.SetGlobalVector(FarParamsId, new Vector4(
-                        farFieldActive ? 1.0f : 0.0f,
+                        traceFar ? 1.0f : 0.0f,
                         settings.farFieldStrength,
-                        settings.farSkyStrength,
+                        settings.farOcclusionFloor,
                         specularActive ? settings.specularStrength * settings.stylizedSpecularScale : 0.0f));
-                    cmd.SetGlobalVector(SkyColorId, skyColor);
 
-                    if (doBounce)
+                    if (doBounce || specularActive)
                     {
                         cmd.SetGlobalTexture(ResolvedBounceId, state.TemporalBounce[state.WriteIndex].nameID);
                         cmd.SetGlobalTexture(BentNormalRawId, state.BentNormalRaw.nameID);
@@ -345,8 +382,11 @@ namespace Collection.WorldGI
                             hasForwardAlbedo ? 1.0f : 0.0f));
                         cmd.SetGlobalVector(ShadowTintId, settings.shadowTint.linear);
 
-                        CoreUtils.SetRenderTarget(cmd, colorTarget, depthTarget);
-                        CoreUtils.DrawFullScreen(cmd, compositeMaterial, shaderPassId: 0);
+                        if (doBounce)
+                        {
+                            CoreUtils.SetRenderTarget(cmd, colorTarget, depthTarget);
+                            CoreUtils.DrawFullScreen(cmd, compositeMaterial, shaderPassId: 0);
+                        }
                     }
 
                     // Capture post-opaque + post-bounce color as next frame's multi-bounce radiance source.
@@ -354,6 +394,8 @@ namespace Collection.WorldGI
 
                     // Restore camera color/depth targets for subsequent passes (transparents, post-processing).
                     CoreUtils.SetRenderTarget(cmd, colorTarget, depthTarget);
+                    if (specularActive && settings.specularStrength * settings.stylizedSpecularScale > 1e-4f)
+                        CoreUtils.DrawFullScreen(cmd, compositeMaterial, shaderPassId: 3);
                 }
 
                 context.ExecuteCommandBuffer(cmd);

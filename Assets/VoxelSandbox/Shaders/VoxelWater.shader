@@ -27,7 +27,10 @@ Shader "Collection/VoxelSandbox/VoxelWater"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
+            #pragma multi_compile_fragment _ _SHADOWS_SOFT
 
+            #define _SURFACE_TYPE_TRANSPARENT 1
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
 
@@ -82,17 +85,22 @@ Shader "Collection/VoxelSandbox/VoxelWater"
                 float depthFactor = saturate(1.0 - exp(-waterDepth * 0.35));
 
                 half3 baseCol = lerp(_ShallowColor.rgb, _DeepColor.rgb, depthFactor) * lerp(half3(1, 1, 1), input.color.rgb * 1.35h, 0.45h);
-                Light mainLight = GetMainLight();
+                // URP transparent surfaces use the world-space shadow atlas even in screen-space mode.
+                float4 shadowCoord = TransformWorldToShadowCoord(input.positionWS);
+                Light mainLight = GetMainLight(shadowCoord);
+                half3 sun = mainLight.color * (mainLight.shadowAttenuation * mainLight.distanceAttenuation);
+                half3 ambient = max(0.0h, SampleSH(N));
                 float ndl = saturate(dot(N, mainLight.direction));
                 float3 H = normalize(mainLight.direction + V);
                 float spec = pow(saturate(dot(N, H)), 128.0) * 1.4;
                 float fresnel = pow(1.0 - saturate(dot(N, V)), 4.0);
-                half3 skyRefl = half3(0.32, 0.54, 0.85) * saturate(mainLight.direction.y * 2.0 + 0.25);
+                half3 skyRefl = max(0.0h, SampleSH(reflect(-V, N)));
 
-                half3 col = baseCol * (0.32 + 0.68 * ndl) * mainLight.color + skyRefl * fresnel * 0.65 + mainLight.color * spec;
+                half3 illumination = ambient + sun * ndl;
+                half3 col = baseCol * illumination + skyRefl * (fresnel * 0.65) + sun * spec;
                 // Subtle shore foam
                 float foam = saturate(1.0 - waterDepth * 3.0) * 0.28;
-                col = lerp(col, half3(0.85, 0.92, 0.95), foam);
+                col = lerp(col, half3(0.85, 0.92, 0.95) * illumination, foam);
 
                 half alpha = lerp(_ShallowColor.a, _DeepColor.a, depthFactor);
                 alpha = saturate(alpha + fresnel * 0.22);

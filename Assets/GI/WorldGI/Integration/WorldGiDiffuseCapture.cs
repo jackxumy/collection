@@ -20,6 +20,7 @@ namespace Collection.WorldGI
 
         private readonly ComputeShader hizCompute;
         private readonly int buildHiZKernel;
+        private readonly int[] hiZSize = new int[4];
 
         public bool IsValid => hizCompute != null && buildHiZKernel >= 0;
 
@@ -45,7 +46,9 @@ namespace Collection.WorldGI
             cmd.SetComputeTextureParam(hizCompute, buildHiZKernel, HiZMip1Id, state.HiZDepth, 1);
             cmd.SetComputeTextureParam(hizCompute, buildHiZKernel, HiZMip2Id, state.HiZDepth, 2);
             cmd.SetComputeTextureParam(hizCompute, buildHiZKernel, HiZMip3Id, state.HiZDepth, 3);
-            cmd.SetComputeIntParams(hizCompute, HiZSizeId, width, height, 0, 0);
+            hiZSize[0] = width;
+            hiZSize[1] = height;
+            cmd.SetComputeIntParams(hizCompute, HiZSizeId, hiZSize);
             cmd.DispatchCompute(hizCompute, buildHiZKernel, (width + 7) / 8, (height + 7) / 8, 1);
         }
 

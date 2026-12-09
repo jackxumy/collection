@@ -1,5 +1,4 @@
 #pragma kernel PropagateMultiBounce
-#pragma kernel DownsampleRadiance3D
 
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
 #include "../../Core/Shaders/WorldGiCommon.hlsl"
@@ -35,6 +34,7 @@ RWTexture3D<float4> _WorldGiVoxelRadWriteNegZ;
 float4 _WorldGiClipmapLevels[3];  // [0]: xyz = minWS, w = voxelSize
 float4 _WorldGiClipmapOrigins[3]; // [0]: xyz = toroidal origin
 float4 _WorldGiSkyColor;
+float4 _WorldGiEnergyParams; // x = albedo exponent, y = direct injection gain
 float4 _WorldGiPropagateParams;   // x = bounceDecay, y = temporalBlend, z = maxRadiance, w = frameIndex
 
 static const int3 CardinalOffsets[6] =
@@ -67,13 +67,13 @@ float3 SampleSixFaceHitRadiance(int3 nPhys, float3 rayDir)
     {
         if (hitFace.x >= 0.0)
         {
-            float4 r = _WorldGiVoxelRadReadPosX[nPhys];
+            float4 r = _WorldGiPropagateParams.w >= 0.0 ? _WorldGiVoxelRadReadPosX[nPhys] : 0.0;
             float4 d = _WorldGiVoxelDirectPosX[nPhys];
             sX = float4(max(r.rgb, d.rgb), max(r.a, d.a));
         }
         else
         {
-            float4 r = _WorldGiVoxelRadReadNegX[nPhys];
+            float4 r = _WorldGiPropagateParams.w >= 0.0 ? _WorldGiVoxelRadReadNegX[nPhys] : 0.0;
             float4 d = _WorldGiVoxelDirectNegX[nPhys];
             sX = float4(max(r.rgb, d.rgb), max(r.a, d.a));
         }
@@ -82,13 +82,13 @@ float3 SampleSixFaceHitRadiance(int3 nPhys, float3 rayDir)
     {
         if (hitFace.y >= 0.0)
         {
-            float4 r = _WorldGiVoxelRadReadPosY[nPhys];
+            float4 r = _WorldGiPropagateParams.w >= 0.0 ? _WorldGiVoxelRadReadPosY[nPhys] : 0.0;
             float4 d = _WorldGiVoxelDirectPosY[nPhys];
             sY = float4(max(r.rgb, d.rgb), max(r.a, d.a));
         }
         else
         {
-            float4 r = _WorldGiVoxelRadReadNegY[nPhys];
+            float4 r = _WorldGiPropagateParams.w >= 0.0 ? _WorldGiVoxelRadReadNegY[nPhys] : 0.0;
             float4 d = _WorldGiVoxelDirectNegY[nPhys];
             sY = float4(max(r.rgb, d.rgb), max(r.a, d.a));
         }
@@ -97,13 +97,13 @@ float3 SampleSixFaceHitRadiance(int3 nPhys, float3 rayDir)
     {
         if (hitFace.z >= 0.0)
         {
-            float4 r = _WorldGiVoxelRadReadPosZ[nPhys];
+            float4 r = _WorldGiPropagateParams.w >= 0.0 ? _WorldGiVoxelRadReadPosZ[nPhys] : 0.0;
             float4 d = _WorldGiVoxelDirectPosZ[nPhys];
             sZ = float4(max(r.rgb, d.rgb), max(r.a, d.a));
         }
         else
         {
-            float4 r = _WorldGiVoxelRadReadNegZ[nPhys];
+            float4 r = _WorldGiPropagateParams.w >= 0.0 ? _WorldGiVoxelRadReadNegZ[nPhys] : 0.0;
             float4 d = _WorldGiVoxelDirectNegZ[nPhys];
             sZ = float4(max(r.rgb, d.rgb), max(r.a, d.a));
         }
@@ -161,25 +161,18 @@ float3 GatherFaceHemisphere(int3 logical, int faceIdx, int3 origin, float rotAng
 
     float3 startLogical = float3(logical) + 0.5 + N * 0.55;
 
-    // 13-ray world-locked cosine-weighted hemispherical gather (100% camera-invariant).
+    // Integrate two elevation rings with three world-locked azimuths each.
     const float c38 = 0.7880108, s38 = 0.6156615;
     const float c70 = 0.3420201, s70 = 0.9396926;
+    const float sin60 = 0.8660254;
 
     float3 irradiance = 0.16 * TraceRadiosityRay(startLogical, N, origin);
-
-    irradiance += 0.08 * TraceRadiosityRay(startLogical, normalize(N * c38 + (Tr *  1.000000 + Br *  0.000000) * s38), origin);
-    irradiance += 0.08 * TraceRadiosityRay(startLogical, normalize(N * c38 + (Tr *  0.500000 + Br *  0.866025) * s38), origin);
-    irradiance += 0.08 * TraceRadiosityRay(startLogical, normalize(N * c38 + (Tr * -0.500000 + Br *  0.866025) * s38), origin);
-    irradiance += 0.08 * TraceRadiosityRay(startLogical, normalize(N * c38 + (Tr * -1.000000 + Br *  0.000000) * s38), origin);
-    irradiance += 0.08 * TraceRadiosityRay(startLogical, normalize(N * c38 + (Tr * -0.500000 + Br * -0.866025) * s38), origin);
-    irradiance += 0.08 * TraceRadiosityRay(startLogical, normalize(N * c38 + (Tr *  0.500000 + Br * -0.866025) * s38), origin);
-
-    irradiance += 0.06 * TraceRadiosityRay(startLogical, normalize(N * c70 + (Tr *  0.866025 + Br *  0.500000) * s70), origin);
-    irradiance += 0.06 * TraceRadiosityRay(startLogical, normalize(N * c70 + (Tr *  0.000000 + Br *  1.000000) * s70), origin);
-    irradiance += 0.06 * TraceRadiosityRay(startLogical, normalize(N * c70 + (Tr * -0.866025 + Br *  0.500000) * s70), origin);
-    irradiance += 0.06 * TraceRadiosityRay(startLogical, normalize(N * c70 + (Tr * -0.866025 + Br * -0.500000) * s70), origin);
-    irradiance += 0.06 * TraceRadiosityRay(startLogical, normalize(N * c70 + (Tr *  0.000000 + Br * -1.000000) * s70), origin);
-    irradiance += 0.06 * TraceRadiosityRay(startLogical, normalize(N * c70 + (Tr *  0.866025 + Br * -0.500000) * s70), origin);
+    irradiance += 0.16 * TraceRadiosityRay(startLogical, N * c38 + Tr * s38, origin);
+    irradiance += 0.16 * TraceRadiosityRay(startLogical, N * c38 + (-Tr * 0.5 + Br * sin60) * s38, origin);
+    irradiance += 0.16 * TraceRadiosityRay(startLogical, N * c38 + (-Tr * 0.5 - Br * sin60) * s38, origin);
+    irradiance += 0.12 * TraceRadiosityRay(startLogical, N * c70 - Tr * s70, origin);
+    irradiance += 0.12 * TraceRadiosityRay(startLogical, N * c70 + (Tr * 0.5 + Br * sin60) * s70, origin);
+    irradiance += 0.12 * TraceRadiosityRay(startLogical, N * c70 + (Tr * 0.5 - Br * sin60) * s70, origin);
 
     return irradiance;
 }
@@ -227,30 +220,29 @@ void PropagateMultiBounce(uint3 id : SV_DispatchThreadID)
         return;
 
     int3 phys = (int3)id;
-    uint packedAlbedo = _WorldGiVoxelAlbedo[phys];
-    if ((packedAlbedo >> 24u) == 0u)
-    {
-        _WorldGiVoxelRadWritePosX[phys] = 0.0;
-        _WorldGiVoxelRadWriteNegX[phys] = 0.0;
-        _WorldGiVoxelRadWritePosY[phys] = 0.0;
-        _WorldGiVoxelRadWriteNegY[phys] = 0.0;
-        _WorldGiVoxelRadWritePosZ[phys] = 0.0;
-        _WorldGiVoxelRadWriteNegZ[phys] = 0.0;
-        return;
-    }
+    int phase = (int)_WorldGiPropagateParams.w;
+    // Pack one parity into each half of the dispatch so whole thread groups
+    // take the propagation or copy path together.
+    if (phase >= 0)
+        phys.x = (phys.x & 63) * 2 + ((phys.x >> 6) ^ ((phys.y ^ phys.z ^ phase) & 1));
 
+    // Region clears initialize both buffers before geometry changes.
     uint faceMask = _WorldGiVoxelNormalMask[phys];
     if (faceMask == 0u)
+        return;
+
+    if (phase >= 0 && id.x >= 64u)
     {
-        _WorldGiVoxelRadWritePosX[phys] = 0.0;
-        _WorldGiVoxelRadWriteNegX[phys] = 0.0;
-        _WorldGiVoxelRadWritePosY[phys] = 0.0;
-        _WorldGiVoxelRadWriteNegY[phys] = 0.0;
-        _WorldGiVoxelRadWritePosZ[phys] = 0.0;
-        _WorldGiVoxelRadWriteNegZ[phys] = 0.0;
+        _WorldGiVoxelRadWritePosX[phys] = _WorldGiVoxelRadReadPosX[phys];
+        _WorldGiVoxelRadWriteNegX[phys] = _WorldGiVoxelRadReadNegX[phys];
+        _WorldGiVoxelRadWritePosY[phys] = _WorldGiVoxelRadReadPosY[phys];
+        _WorldGiVoxelRadWriteNegY[phys] = _WorldGiVoxelRadReadNegY[phys];
+        _WorldGiVoxelRadWritePosZ[phys] = _WorldGiVoxelRadReadPosZ[phys];
+        _WorldGiVoxelRadWriteNegZ[phys] = _WorldGiVoxelRadReadNegZ[phys];
         return;
     }
 
+    uint packedAlbedo = _WorldGiVoxelAlbedo[phys];
     int3 origin = (int3)_WorldGiClipmapOrigins[0].xyz;
     int3 logical;
     logical.x = (phys.x - origin.x + 128) & 127;
@@ -267,7 +259,7 @@ void PropagateMultiBounce(uint3 id : SV_DispatchThreadID)
     float rotAngle = float((uh ^ (uh >> 16u)) & 0xffffu) * (6.2831853 / 65536.0);
 
     float3 albedo = UnpackAlbedoRgb(packedAlbedo);
-    float3 bounceAlbedo = pow(max(albedo, 1e-4), 0.65);
+    float3 bounceAlbedo = _WorldGiEnergyParams.x == 1.0 ? albedo : pow(albedo, _WorldGiEnergyParams.x);
     float safeBounceGain = min(_WorldGiPropagateParams.x, 0.85);
     float temporalBlend = _WorldGiPropagateParams.y;
 
@@ -283,75 +275,4 @@ void PropagateMultiBounce(uint3 id : SV_DispatchThreadID)
         _WorldGiVoxelDirectPosZ[phys].rgb, _WorldGiVoxelRadReadPosZ[phys].rgb, bounceAlbedo, safeBounceGain, temporalBlend, rotAngle + 4.1887902);
     _WorldGiVoxelRadWriteNegZ[phys] = PropagateSingleFace(logical, origin, faceMask, 5,
         _WorldGiVoxelDirectNegZ[phys].rgb, _WorldGiVoxelRadReadNegZ[phys].rgb, bounceAlbedo, safeBounceGain, temporalBlend, rotAngle + 5.2359877);
-}
-
-// =========================================================================
-// 6-Face Independent 3D Mipmap Downsample + Opacity Downsample (7 SRVs, 7 UAVs <= 8)
-// Each face is downsampled strictly from itself -> 100% watertight at Mip1 too!
-// =========================================================================
-Texture3D<float4> _WorldGiDownsampleSrcPosX;
-Texture3D<float4> _WorldGiDownsampleSrcNegX;
-Texture3D<float4> _WorldGiDownsampleSrcPosY;
-Texture3D<float4> _WorldGiDownsampleSrcNegY;
-Texture3D<float4> _WorldGiDownsampleSrcPosZ;
-Texture3D<float4> _WorldGiDownsampleSrcNegZ;
-Texture3D<float> _WorldGiDownsampleSrcOpacity;
-
-RWTexture3D<float4> _WorldGiDownsampleDstPosX;
-RWTexture3D<float4> _WorldGiDownsampleDstNegX;
-RWTexture3D<float4> _WorldGiDownsampleDstPosY;
-RWTexture3D<float4> _WorldGiDownsampleDstNegY;
-RWTexture3D<float4> _WorldGiDownsampleDstPosZ;
-RWTexture3D<float4> _WorldGiDownsampleDstNegZ;
-RWTexture3D<float> _WorldGiDownsampleDstOpacity;
-
-float4 _WorldGiDownsampleDstSize; // xyz = dst dimensions, w = src mip level
-
-float4 ResolveDownsampleFace(float4 sum)
-{
-    float outAlpha = saturate((sum.a * 0.125) * 2.0);
-    float3 rgb = sum.a > 1e-4 ? (sum.rgb / sum.a) * outAlpha : 0.0;
-    return float4(rgb, outAlpha);
-}
-
-[numthreads(4, 4, 4)]
-void DownsampleRadiance3D(uint3 id : SV_DispatchThreadID)
-{
-    uint3 dstSize = (uint3)_WorldGiDownsampleDstSize.xyz;
-    if (id.x >= dstSize.x || id.y >= dstSize.y || id.z >= dstSize.z)
-        return;
-
-    int srcMip = (int)_WorldGiDownsampleDstSize.w;
-    int3 baseCoord = (int3)(id * 2u);
-    float4 sPX = 0.0, sNX = 0.0, sPY = 0.0, sNY = 0.0, sPZ = 0.0, sNZ = 0.0;
-    float sOp = 0.0;
-
-    [unroll]
-    for (int dz = 0; dz <= 1; dz++)
-    {
-        [unroll]
-        for (int dy = 0; dy <= 1; dy++)
-        {
-            [unroll]
-            for (int dx = 0; dx <= 1; dx++)
-            {
-                int4 c = int4(baseCoord + int3(dx, dy, dz), srcMip);
-                sPX += _WorldGiDownsampleSrcPosX.Load(c);
-                sNX += _WorldGiDownsampleSrcNegX.Load(c);
-                sPY += _WorldGiDownsampleSrcPosY.Load(c);
-                sNY += _WorldGiDownsampleSrcNegY.Load(c);
-                sPZ += _WorldGiDownsampleSrcPosZ.Load(c);
-                sNZ += _WorldGiDownsampleSrcNegZ.Load(c);
-                sOp += _WorldGiDownsampleSrcOpacity.Load(c);
-            }
-        }
-    }
-
-    _WorldGiDownsampleDstPosX[id] = ResolveDownsampleFace(sPX);
-    _WorldGiDownsampleDstNegX[id] = ResolveDownsampleFace(sNX);
-    _WorldGiDownsampleDstPosY[id] = ResolveDownsampleFace(sPY);
-    _WorldGiDownsampleDstNegY[id] = ResolveDownsampleFace(sNY);
-    _WorldGiDownsampleDstPosZ[id] = ResolveDownsampleFace(sPZ);
-    _WorldGiDownsampleDstNegZ[id] = ResolveDownsampleFace(sNZ);
-    _WorldGiDownsampleDstOpacity[id] = saturate((sOp * 0.125) * 2.0);
 }

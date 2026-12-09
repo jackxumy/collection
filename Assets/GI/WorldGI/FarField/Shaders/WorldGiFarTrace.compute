@@ -1,0 +1,33 @@
+#pragma kernel TraceFarIrradiance
+#pragma multi_compile _ _GBUFFER_NORMALS_OCT
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "WorldGiFarTraceSampling.hlsl"
+#include "WorldGiConeTrace.hlsl"
+
+RWTexture2D<float4> _WorldGiFarIrradianceHalf;
+float4 _WorldGiSkyColor;
+
+[numthreads(8, 8, 1)]
+void TraceFarIrradiance(uint3 id : SV_DispatchThreadID)
+{
+    uint2 halfSize = ((uint2)_WorldGiFarScreenSize.xy + 1u) / 2u;
+    if (any(id.xy >= halfSize))
+        return;
+
+    int2 pixel = WorldGiFarSourcePixel(id.xy);
+    float depth = LOAD_TEXTURE2D_LOD(_WorldGiHiZDepth, pixel, 0).r;
+    if (WorldGiIsValidDepth(depth))
+    {
+        float3 geoNormalWS = WorldGiFarGeometryNormal(pixel);
+        if (dot(geoNormalWS, geoNormalWS) > 0.5)
+        {
+            float3 posWS = WorldGiFarWorldPosition(pixel, depth);
+            float3 diffuse = WorldGiTraceFarFieldDiffuse(posWS, geoNormalWS, geoNormalWS, _WorldGiSkyColor.rgb);
+            _WorldGiFarIrradianceHalf[id.xy] = float4(diffuse, 1.0);
+            return;
+        }
+    }
+
+    _WorldGiFarIrradianceHalf[id.xy] = 0.0;
+}

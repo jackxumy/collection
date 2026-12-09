@@ -8,6 +8,7 @@
 // - Direct diffuse = albedo * lightColor * atten * NdotL (no 1/PI).
 // - Indirect diffuse (bakedGI / WorldGI) has semantics E / PI, multiplied by brdf.diffuse.
 
+static const float WORLDGI_MIN_SPECULAR_SMOOTHNESS = 0.45;
 static const float WORLDGI_PI = 3.14159265359;
 static const float WORLDGI_HALF_PI = 1.57079632679;
 static const float WORLDGI_TWO_PI = 6.28318530718;

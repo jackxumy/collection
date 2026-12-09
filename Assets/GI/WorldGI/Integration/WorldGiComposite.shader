@@ -8,14 +8,18 @@ Shader "Hidden/Collection/WorldGI/Composite"
         HLSLINCLUDE
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
-        #include "../Core/Shaders/WorldGiCommon.hlsl"
-        #include "../FarField/Shaders/WorldGiConeTrace.hlsl"
+        #include "../FarField/Shaders/WorldGiFarTraceSampling.hlsl"
+        #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+        #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/UnityGBuffer.hlsl"
 
         TEXTURE2D(_WorldGiResolvedBounce);
         TEXTURE2D(_WorldGiBentNormalRaw);
         TEXTURE2D(_WorldGiResolvedGeo);
         TEXTURE2D(_WorldGiPrevRadiance);
-        TEXTURE2D(_WorldGiHiZDepth);
+        TEXTURE2D(_WorldGiFarIrradianceHalf);
+        TEXTURE2D_X(_GBuffer0);
+        TEXTURE2D_X(_GBuffer1);
+        TEXTURE2D_X(_GBuffer2);
         TEXTURE2D(_WorldGiForwardAlbedo);
         TEXTURE2D(_WorldGiCaptureSource);
         TEXTURE2D(_WorldGiSpecularFiltered);
@@ -24,9 +28,7 @@ Shader "Hidden/Collection/WorldGI/Composite"
 
         float4 _WorldGiStylizeParams; // x = bounceSaturation, y = shadowTintStrength, z = isDeferred, w = hasForwardAlbedo
         float4 _WorldGiShadowTint;    // rgb = stylized dark tint
-        float4 _WorldGiFarParams;     // x = enableFarField, y = farFieldStrength, z = farSkyStrength, w = specularWeight
-        float4 _WorldGiSkyColor;      // rgb = linear sky irradiance
-        float4x4 _WorldGiInvVP;
+        float4 _WorldGiFarParams;     // x = enableFarField, y = farFieldStrength, z = farOcclusionFloor, w = specularWeight
         float _WorldGiMaxBounceRadiance;
         int _WorldGiDebugMode;
 
@@ -43,6 +45,70 @@ Shader "Hidden/Collection/WorldGI/Composite"
             output.uv = GetFullScreenTriangleTexCoord(id);
             return output;
         }
+
+        float3 SampleFarIrradiance(int2 pixel, float depth)
+        {
+            if (_WorldGiFarParams.x < 0.5)
+                return 0.0;
+
+            int2 halfPixel = pixel / 2;
+            if (all(WorldGiFarSourcePixel(halfPixel) == pixel))
+                return LOAD_TEXTURE2D_LOD(_WorldGiFarIrradianceHalf, halfPixel, 0).rgb * _WorldGiFarParams.y;
+
+            float3 posWS = WorldGiFarWorldPosition(pixel, depth);
+            float3 normalWS = WorldGiFarGeometryNormal(pixel);
+            int2 halfSize = ((int2)_WorldGiFarScreenSize.xy + 1) / 2;
+            int2 basePixel = (pixel - 1) >> 1;
+            float3 weightedIrradiance = 0.0;
+            float weightSum = 0.0;
+            float nearestDistSq = 1e20;
+            float3 nearest = 0.0;
+
+            [unroll]
+            for (int y = 0; y < 2; ++y)
+            {
+                [unroll]
+                for (int x = 0; x < 2; ++x)
+                {
+                    int2 samplePixel = basePixel + int2(x, y);
+                    if (any(samplePixel < 0) || any(samplePixel >= halfSize))
+                        continue;
+
+                    float4 sampleGI = LOAD_TEXTURE2D_LOD(_WorldGiFarIrradianceHalf, samplePixel, 0);
+                    if (sampleGI.a < 0.5)
+                        continue;
+
+                    int2 sourcePixel = WorldGiFarSourcePixel(samplePixel);
+                    float3 sampleNormal = WorldGiFarGeometryNormal(sourcePixel);
+                    float normalAgreement = dot(normalWS, sampleNormal);
+                    if (normalAgreement < 0.8)
+                        continue;
+
+                    float sampleDepth = LOAD_TEXTURE2D_LOD(_WorldGiHiZDepth, sourcePixel, 0).r;
+                    float3 delta = WorldGiFarWorldPosition(sourcePixel, sampleDepth) - posWS;
+                    float planeDist = max(abs(dot(delta, normalWS)), abs(dot(delta, sampleNormal)));
+                    // Reject disconnected surfaces before accumulating the bilateral weights.
+                    if (planeDist > 0.08)
+                        continue;
+
+                    float2 sampleOffset = abs(pixel - sourcePixel);
+                    float2 spatial = max(0.125, 1.0 - sampleOffset * 0.5);
+                    float agreementSq = normalAgreement * normalAgreement;
+                    float agreementFourth = agreementSq * agreementSq;
+                    float w = exp(-planeDist * 16.0) * agreementFourth * agreementFourth * spatial.x * spatial.y;
+                    weightedIrradiance += sampleGI.rgb * w;
+                    weightSum += w;
+                    float distSq = dot(delta, delta);
+                    if (distSq < nearestDistSq)
+                    {
+                        nearestDistSq = distSq;
+                        nearest = sampleGI.rgb;
+                    }
+                }
+            }
+
+            return (weightSum > 1e-5 ? weightedIrradiance / weightSum : nearest) * _WorldGiFarParams.y;
+        }
         ENDHLSL
 
         // Pass 0: Additive Near-Field Bounce & Stylized Tint Composite
@@ -57,29 +123,16 @@ Shader "Hidden/Collection/WorldGI/Composite"
             #pragma vertex Vert
             #pragma fragment FragComposite
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
-            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
-            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/UnityGBuffer.hlsl"
-
-            TEXTURE2D_X(_GBuffer0);
-            TEXTURE2D_X(_GBuffer1);
-            TEXTURE2D_X(_GBuffer2);
-            TEXTURE2D_X(_CameraNormalsTexture);
-
             half4 FragComposite(Varyings input) : SV_Target
             {
-                float depth = SampleSceneDepth(input.uv);
+                int2 pixel = (int2)input.positionCS.xy;
+                float depth = LOAD_TEXTURE2D_LOD(_WorldGiHiZDepth, pixel, 0).r;
                 if (!WorldGiIsValidDepth(depth))
                     return 0;
 
                 float4 resolved = SAMPLE_TEXTURE2D_LOD(_WorldGiResolvedBounce, sampler_WorldGi_linear_clamp, input.uv, 0);
-                float3 nearBounce = resolved.rgb;
                 float visibility = saturate(resolved.a);
-                float3 posWS = WorldGiReconstructWorldPos(input.uv, depth, _WorldGiInvVP);
-                float3 bentNormalWS = normalize(SAMPLE_TEXTURE2D_LOD(_WorldGiBentNormalRaw, sampler_WorldGi_point_clamp, input.uv, 0).xyz);
-
                 half3 diffuseAlbedo = half3(0.5, 0.5, 0.5);
-                half3 specularF0 = half3(0.04, 0.04, 0.04);
-                float3 surfaceNormalWS = bentNormalWS;
                 bool gotAlbedo = false;
 
                 if (_WorldGiStylizeParams.w > 0.5)
@@ -92,86 +145,19 @@ Shader "Hidden/Collection/WorldGI/Composite"
                     }
                 }
 
-                if (_WorldGiStylizeParams.z > 0.5)
+                if (_WorldGiStylizeParams.z > 0.5 && !gotAlbedo)
                 {
                     half4 g0 = SAMPLE_TEXTURE2D_X_LOD(_GBuffer0, sampler_WorldGi_point_clamp, input.uv, 0);
                     half4 g1 = SAMPLE_TEXTURE2D_X_LOD(_GBuffer1, sampler_WorldGi_point_clamp, input.uv, 0);
                     half4 g2 = SAMPLE_TEXTURE2D_X_LOD(_GBuffer2, sampler_WorldGi_point_clamp, input.uv, 0);
-                    #if defined(_GBUFFER_NORMALS_OCT)
-                        half2 remapped = half2(Unpack888ToFloat2(g2.xyz));
-                        half2 oct = remapped * half(2.0) - half(1.0);
-                        surfaceNormalWS = normalize((float3)UnpackNormalOctQuadEncode(oct));
-                    #else
-                        surfaceNormalWS = normalize(g2.xyz * 2.0 - 1.0);
-                    #endif
-                    if (!gotAlbedo)
-                    {
-                        BRDFData brdf = BRDFDataFromGbuffer(g0, g1, g2);
-                        diffuseAlbedo = brdf.diffuse;
-                        specularF0 = brdf.specular;
-                    }
+                    diffuseAlbedo = BRDFDataFromGbuffer(g0, g1, g2).diffuse;
                 }
 
-                // Decode pure geometric face normal from DepthNormals prepass so multi-block flat floors/walls/ceilings
-                // share one continuous plane and cone basis (unaffected by per-tile LabPBR bevel normal maps).
-                float3 geoNormalWS = surfaceNormalWS;
-                {
-                    half4 packedGeo = SAMPLE_TEXTURE2D_X_LOD(_CameraNormalsTexture, sampler_WorldGi_point_clamp, input.uv, 0);
-                    #if defined(_GBUFFER_NORMALS_OCT)
-                        half2 remappedGeo = half2(Unpack888ToFloat2(packedGeo.xyz));
-                        half2 octGeo = remappedGeo * half(2.0) - half(1.0);
-                        float3 decodedGeo = (float3)UnpackNormalOctQuadEncode(octGeo);
-                        if (dot(decodedGeo, decodedGeo) > 1e-4)
-                            geoNormalWS = normalize(decodedGeo);
-                    #else
-                        float3 decodedGeo = (float3)packedGeo.xyz;
-                        if (dot(decodedGeo, decodedGeo) > 1e-4)
-                            geoNormalWS = normalize(decodedGeo);
-                    #endif
-                }
-
-                // Far-field dynamic 6-face voxel cone tracing around pure geometric normal (100% camera-invariant & tile-seam-free).
-                float3 farIrradiance = 0.0;
-                if (_WorldGiFarParams.x > 0.5 && _WorldGiFarParams.y > 1e-4)
-                {
-                    float3 sky = _WorldGiSkyColor.rgb * _WorldGiFarParams.z;
-                    farIrradiance = WorldGiTraceFarFieldDiffuse(posWS, geoNormalWS, surfaceNormalWS, sky) * _WorldGiFarParams.y;
-                }
-
-                // Gentle contact AO modulation (0.55..1.0) prevents screen-space SSILVB from causing moving bands on flat walls.
-                float farVis = lerp(0.55, 1.0, visibility);
-                float3 combinedDiffuse = nearBounce + farVis * farIrradiance;
-                float3 stylizedBounce = WorldGiStylizeBounce(combinedDiffuse, _WorldGiStylizeParams.x);
-
-                // Optional stylized dark-corner tint (0 by default = physically neutral PBR).
-                float3 stylizedTint = _WorldGiShadowTint.rgb * ((1.0 - visibility) * _WorldGiStylizeParams.y);
-                float3 irradiance = stylizedBounce + stylizedTint;
-
-                float3 outColor = diffuseAlbedo * irradiance;
-
-                // Indirect Specular GI (Hi-Z SSR + Voxel Fallback) modulated by Schlick Fresnel,
-                // PBR roughness energy falloff (smoothness^2), and Lagarde Specular Occlusion.
-                if (_WorldGiFarParams.w > 1e-4)
-                {
-                    float4 specSample = SAMPLE_TEXTURE2D_LOD(_WorldGiSpecularFiltered, sampler_WorldGi_linear_clamp, input.uv, 0);
-                    float smoothness = saturate(specSample.a);
-                    if (smoothness > 0.45)
-                    {
-                        float perceptualRoughness = 1.0 - smoothness;
-                        float roughness = max(0.04, perceptualRoughness * perceptualRoughness);
-                        float3 viewDirWS = normalize(_WorldSpaceCameraPos - posWS);
-                        float nDotV = saturate(dot(surfaceNormalWS, viewDirWS));
-
-                        // Grazing Fresnel with roughness attenuation (Sébastien Lagarde)
-                        float3 fresnel = specularF0 + (max(smoothness.xxx, specularF0) - specularF0) * pow(1.0 - nDotV, 5.0);
-                        float specOcc = WorldGiSpecularOcclusion(nDotV, visibility, roughness);
-                        // Smooth fade above matte/satin threshold so rough tiles never show wavy half-res SSR blotches.
-                        float roughEnergy = smoothstep(0.45, 0.78, smoothness) * smoothness;
-                        outColor += specSample.rgb * fresnel * (specOcc * roughEnergy * _WorldGiFarParams.w);
-                    }
-                }
-
-                return half4(outColor, 0);
+                float farVis = lerp(_WorldGiFarParams.z, 1.0, visibility);
+                float3 combinedDiffuse = resolved.rgb + farVis * SampleFarIrradiance(pixel, depth);
+                float3 bounce = WorldGiStylizeBounce(combinedDiffuse, _WorldGiStylizeParams.x);
+                float3 tint = _WorldGiShadowTint.rgb * ((1.0 - visibility) * _WorldGiStylizeParams.y);
+                return half4(diffuseAlbedo * (bounce + tint), 0);
             }
             ENDHLSL
         }
@@ -208,6 +194,7 @@ Shader "Hidden/Collection/WorldGI/Composite"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment FragDebug
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
 
             half4 FragDebug(Varyings input) : SV_Target
             {
@@ -245,14 +232,10 @@ Shader "Hidden/Collection/WorldGI/Composite"
                 }
                 if (_WorldGiDebugMode == 7) // FarField Voxel Cone Irradiance
                 {
-                    float depth = SampleSceneDepth(input.uv);
-                    if (!WorldGiIsValidDepth(depth))
-                        return half4(0, 0, 0, 1);
-                    float3 posWS = WorldGiReconstructWorldPos(input.uv, depth, _WorldGiInvVP);
-                    float3 bentNormalWS = normalize(SAMPLE_TEXTURE2D_LOD(_WorldGiBentNormalRaw, sampler_WorldGi_point_clamp, input.uv, 0).xyz);
-                    float3 sky = _WorldGiSkyColor.rgb * _WorldGiFarParams.z;
-                    float3 farG = WorldGiTraceFarFieldDiffuse(posWS, bentNormalWS, bentNormalWS, sky) * _WorldGiFarParams.y;
-                    return half4(farG, 1.0);
+                    int2 pixel = (int2)input.positionCS.xy;
+                    float depth = LOAD_TEXTURE2D_LOD(_WorldGiHiZDepth, pixel, 0).r;
+                    float3 farGI = WorldGiIsValidDepth(depth) ? SampleFarIrradiance(pixel, depth) : 0.0;
+                    return half4(farGI, 1.0);
                 }
                 if (_WorldGiDebugMode == 8) // Specular GI (Hi-Z SSR + Voxel Fallback)
                 {
@@ -260,6 +243,56 @@ Shader "Hidden/Collection/WorldGI/Composite"
                     return half4(spec.rgb, 1.0);
                 }
                 return half4(1, 0, 1, 1);
+            }
+            ENDHLSL
+        }
+
+        // Pass 3: Add specular after capturing the next frame's diffuse source.
+        Pass
+        {
+            Name "WorldGI Composite Specular"
+            Blend One One
+            ColorMask RGB
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex Vert
+            #pragma fragment FragSpecular
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+
+            half4 FragSpecular(Varyings input) : SV_Target
+            {
+                float4 spec = SAMPLE_TEXTURE2D_LOD(_WorldGiSpecularFiltered, sampler_WorldGi_linear_clamp, input.uv, 0);
+                float smoothness = saturate(spec.a);
+                if (smoothness <= WORLDGI_MIN_SPECULAR_SMOOTHNESS)
+                    return 0;
+
+                float depth = SampleSceneDepth(input.uv);
+                if (!WorldGiIsValidDepth(depth))
+                    return 0;
+
+                float3 posWS = WorldGiReconstructWorldPos(input.uv, depth, _WorldGiInvVP);
+                half3 specularF0 = half3(0.04, 0.04, 0.04);
+                float3 normalWS = WorldGiFarGeometryNormal((int2)input.positionCS.xy);
+                if (_WorldGiStylizeParams.z > 0.5)
+                {
+                    half4 g2 = SAMPLE_TEXTURE2D_X_LOD(_GBuffer2, sampler_WorldGi_point_clamp, input.uv, 0);
+                    if (g2.a <= WORLDGI_MIN_SPECULAR_SMOOTHNESS)
+                        return 0;
+                    half4 g0 = SAMPLE_TEXTURE2D_X_LOD(_GBuffer0, sampler_WorldGi_point_clamp, input.uv, 0);
+                    half4 g1 = SAMPLE_TEXTURE2D_X_LOD(_GBuffer1, sampler_WorldGi_point_clamp, input.uv, 0);
+                    normalWS = normalize(UnpackNormal(g2.xyz));
+                    specularF0 = BRDFDataFromGbuffer(g0, g1, g2).specular;
+                }
+
+                float3 viewWS = normalize(_WorldSpaceCameraPos - posWS);
+                float nDotV = saturate(dot(normalWS, viewWS));
+                float visibility = SAMPLE_TEXTURE2D_LOD(_WorldGiResolvedBounce, sampler_WorldGi_linear_clamp, input.uv, 0).a;
+                float roughness = max(0.04, (1.0 - smoothness) * (1.0 - smoothness));
+                float3 fresnel = specularF0 + (max(smoothness.xxx, specularF0) - specularF0) * pow(1.0 - nDotV, 5.0);
+                float specOcc = WorldGiSpecularOcclusion(nDotV, visibility, roughness);
+                float roughEnergy = smoothstep(WORLDGI_MIN_SPECULAR_SMOOTHNESS, 0.78, smoothness) * smoothness;
+                return half4(spec.rgb * fresnel * (specOcc * roughEnergy * _WorldGiFarParams.w), 0);
             }
             ENDHLSL
         }

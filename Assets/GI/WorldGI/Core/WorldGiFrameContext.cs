@@ -13,16 +13,17 @@ namespace Collection.WorldGI
     /// </summary>
     internal sealed class WorldGiCameraState : IDisposable
     {
-        public const int HiZMipCount = 6;
+        public const int HiZMipCount = 4;
 
         public Camera Camera;
         public int LastUsedFrame = -100;
         public int FrameIndex;
+        public int LightingRevision;
 
         public int Width;
         public int Height;
 
-        // Hi-Z depth pyramid (mip 0 = full-res linear/raw closest depth, mips 1..5 downsampled).
+        // Hi-Z depth pyramid (mip 0 = full-res raw depth, mips 1..3 downsampled).
         public RTHandle HiZDepth;
 
         // Raw current-frame SSILVB outputs:
@@ -42,7 +43,10 @@ namespace Collection.WorldGI
         // Previous-frame opaque radiance capture (RGB = soft-clamped radiance, A = valid/depth)
         public RTHandle PreviousRadiance;
 
-        // Half-resolution Specular GI (Hi-Z SSR + Voxel Fallback) ping-pong textures
+        // Half-resolution diffuse irradiance and validity mask.
+        public RTHandle FarIrradianceHalf;
+
+        // Half-resolution Specular GI (Hi-Z SSR + Voxel Fallback) ping-pong textures.
         public RTHandle SpecularRaw;
         public RTHandle SpecularFiltered;
 
@@ -115,6 +119,8 @@ namespace Collection.WorldGI
             var halfDesc = colorDesc;
             halfDesc.width = Mathf.Max(1, (width + 1) / 2);
             halfDesc.height = Mathf.Max(1, (height + 1) / 2);
+            resized |= RenderingUtils.ReAllocateIfNeeded(ref FarIrradianceHalf, halfDesc,
+                FilterMode.Point, TextureWrapMode.Clamp, name: "_WorldGiFarIrradianceHalf");
             resized |= RenderingUtils.ReAllocateIfNeeded(ref SpecularRaw, halfDesc,
                 FilterMode.Bilinear, TextureWrapMode.Clamp, name: "_WorldGiSpecularRaw");
             resized |= RenderingUtils.ReAllocateIfNeeded(ref SpecularFiltered, halfDesc,
@@ -162,6 +168,7 @@ namespace Collection.WorldGI
             NearBounceRaw?.Release();
             BentNormalRaw?.Release();
             VisibilityTex?.Release();
+            FarIrradianceHalf?.Release();
             SpecularRaw?.Release();
             SpecularFiltered?.Release();
             PreviousRadiance?.Release();
@@ -178,6 +185,7 @@ namespace Collection.WorldGI
             NearBounceRaw = null;
             BentNormalRaw = null;
             VisibilityTex = null;
+            FarIrradianceHalf = null;
             SpecularRaw = null;
             SpecularFiltered = null;
             PreviousRadiance = null;

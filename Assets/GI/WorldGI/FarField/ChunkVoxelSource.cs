@@ -18,6 +18,12 @@ namespace Collection.WorldGI
         bool TrySampleClipmapVoxel(float wx, float wy, float wz, float voxelSize, out Color32 linearAlbedo, out Vector3 hdrEmissive, out uint faceMask);
     }
 
+    public interface IWorldGiVoxelColumnProvider : IWorldGiVoxelProvider
+    {
+        void PrepareClipmapColumn(float wx, float wz, float voxelSize);
+        bool TrySampleClipmapColumnVoxel(float wy, out Color32 linearAlbedo, out Vector3 hdrEmissive, out uint faceMask);
+    }
+
     /// <summary>
     /// Marker component placed on chunk MeshRenderer GameObjects that are already injected
     /// via IWorldGiVoxelProvider, so MeshVoxelSource skips redundant 3-axis rasterization
@@ -80,6 +86,13 @@ namespace Collection.WorldGI
         public static void InvalidateClipmap()
         {
             fullClipmapInvalidated = true;
+        }
+
+        internal static int LightingRevision { get; private set; }
+
+        public static void InvalidateLightingHistory()
+        {
+            LightingRevision++;
         }
 
         internal static bool ConsumeRenderersDirty()
@@ -206,24 +219,31 @@ namespace Collection.WorldGI
             float baseY = levelMinWS.y + minY * voxelSize + half;
             float baseZ = levelMinWS.z + minZ * voxelSize + half;
 
-            int idx = 0;
+            var columnProvider = provider as IWorldGiVoxelColumnProvider;
             for (int dz = 0; dz < sizeZ; dz++)
             {
                 float wz = baseZ + dz * voxelSize;
-                for (int dy = 0; dy < sizeY; dy++)
+                for (int dx = 0; dx < sizeX; dx++)
                 {
-                    float wy = baseY + dy * voxelSize;
-                    for (int dx = 0; dx < sizeX; dx++)
+                    float wx = baseX + dx * voxelSize;
+                    columnProvider?.PrepareClipmapColumn(wx, wz, voxelSize);
+
+                    for (int dy = 0; dy < sizeY; dy++)
                     {
-                        float wx = baseX + dx * voxelSize;
-                        if (provider.TrySampleClipmapVoxel(wx, wy, wz, voxelSize, out Color32 albedo, out Vector3 emissive, out uint faceMask))
+                        float wy = baseY + dy * voxelSize;
+                        int idx = dx + sizeX * (dy + sizeY * dz);
+                        Color32 albedo;
+                        Vector3 emissive;
+                        uint faceMask;
+                        bool occupied = columnProvider != null
+                            ? columnProvider.TrySampleClipmapColumnVoxel(wy, out albedo, out emissive, out faceMask)
+                            : provider.TrySampleClipmapVoxel(wx, wy, wz, voxelSize, out albedo, out emissive, out faceMask);
+                        if (occupied)
                         {
-                            uint packedAlbedo = (uint)albedo.r | ((uint)albedo.g << 8) | ((uint)albedo.b << 16) | (255u << 24);
-                            uint packedEmissive = PackEmissiveHdr(emissive);
                             stagingCpu[idx] = new PackedVoxelCell
                             {
-                                AlbedoOpacity = packedAlbedo,
-                                EmissiveHdr = packedEmissive,
+                                AlbedoOpacity = (uint)albedo.r | ((uint)albedo.g << 8) | ((uint)albedo.b << 16) | (255u << 24),
+                                EmissiveHdr = PackEmissiveHdr(emissive),
                                 NormalMask = faceMask
                             };
                             anyWritten = true;
@@ -232,7 +252,6 @@ namespace Collection.WorldGI
                         {
                             stagingCpu[idx] = default;
                         }
-                        idx++;
                     }
                 }
             }

@@ -35,7 +35,6 @@ namespace Collection.WorldGI
         private static readonly int VoxelEmissiveId = Shader.PropertyToID("_WorldGiVoxelEmissive");
         private static readonly int VoxelNormalMaskId = Shader.PropertyToID("_WorldGiVoxelNormalMask");
         private static readonly int VoxelOpacityId = Shader.PropertyToID("_WorldGiVoxelOpacity");
-        private static readonly int VoxelOpacityMip1Id = Shader.PropertyToID("_WorldGiVoxelOpacityMip1");
 
         private static readonly int VoxelAlbedoSrvId = Shader.PropertyToID("_WorldGiVoxelAlbedoSrv");
         private static readonly int VoxelEmissiveSrvId = Shader.PropertyToID("_WorldGiVoxelEmissiveSrv");
@@ -44,14 +43,7 @@ namespace Collection.WorldGI
         private static readonly int[] RadWriteIds = BuildFacePropertyIds("_WorldGiVoxelRadWrite");
         private static readonly int[] RadReadIds = BuildFacePropertyIds("_WorldGiVoxelRadRead");
         private static readonly int[] DirectIds = BuildFacePropertyIds("_WorldGiVoxelDirect");
-        private static readonly int[] DownsampleSrcIds = BuildFacePropertyIds("_WorldGiDownsampleSrc");
-        private static readonly int[] DownsampleDstIds = BuildFacePropertyIds("_WorldGiDownsampleDst");
         private static readonly int[] GlobalRadIds = BuildFacePropertyIds("_WorldGiVoxelRad");
-        private static readonly int[] GlobalRadMip1Ids = BuildFacePropertyIds("_WorldGiVoxelRadMip1");
-
-        private static readonly int DownsampleSrcOpacityId = Shader.PropertyToID("_WorldGiDownsampleSrcOpacity");
-        private static readonly int DownsampleDstOpacityId = Shader.PropertyToID("_WorldGiDownsampleDstOpacity");
-        private static readonly int DownsampleDstSizeId = Shader.PropertyToID("_WorldGiDownsampleDstSize");
 
         private static readonly int LevelParamsId = Shader.PropertyToID("_WorldGiClipmapLevels");
         private static readonly int LevelOriginsId = Shader.PropertyToID("_WorldGiClipmapOrigins");
@@ -64,6 +56,7 @@ namespace Collection.WorldGI
         private static readonly int SunDirId = Shader.PropertyToID("_WorldGiSunDir");
         private static readonly int SunColorId = Shader.PropertyToID("_WorldGiSunColor");
         private static readonly int SkyColorId = Shader.PropertyToID("_WorldGiSkyColor");
+        private static readonly int EnergyParamsId = Shader.PropertyToID("_WorldGiEnergyParams");
         private static readonly int PropagateParamsId = Shader.PropertyToID("_WorldGiPropagateParams");
 
         private static int[] BuildFacePropertyIds(string prefix)
@@ -80,20 +73,23 @@ namespace Collection.WorldGI
         private readonly int clearRadKernel;
         private readonly int injectKernel;
         private readonly int propagateKernel;
-        private readonly int downsampleKernel;
 
         private RenderTexture albedoOpacityTex;
         private RenderTexture emissiveTex;
         private RenderTexture normalMaskTex;
         private RenderTexture opacityTex;
-        private RenderTexture opacityMip1Tex;
 
         // [bufferIdx 0=ping0, 1=ping1, 2=direct][face 0..5]
         private readonly RenderTexture[,] radianceFaces = new RenderTexture[3, FaceCount];
-        private readonly RenderTexture[] radianceMip1Faces = new RenderTexture[FaceCount];
 
         private GraphicsBuffer localLightBuffer;
         private readonly GpuLocalLight[] localLightsCpu = new GpuLocalLight[MaxLocalLights];
+        private readonly GpuLocalLight[] injectedLocalLights = new GpuLocalLight[MaxLocalLights];
+        private int injectedLocalLightCount = -1;
+        private Vector3 injectedSunDirection;
+        private Color injectedSunColor;
+        private Vector4 injectedEnergyParams;
+        private float injectedMaxRadiance;
 
         private readonly Vector4[] levelParams = new Vector4[3];     // [0]: xyz = minWS, w = voxelSize
         private readonly Vector4[] levelOrigins = new Vector4[3];    // [0]: xyz = toroidal origin [0..Res), w = 0
@@ -102,7 +98,12 @@ namespace Collection.WorldGI
 
         private float allocatedBaseVoxelSize = -1f;
         private int currentRadiance;
-        private int frameCounter;
+        private const int SettleFrames = 16;
+        private int stableFrames;
+        private int propagationParity;
+        private Color propagationSky;
+        private float propagationDecay;
+        private int lightingRevision;
         private bool initialized;
 
         public bool IsValid => injectCompute != null && propagateCompute != null &&
@@ -118,14 +119,8 @@ namespace Collection.WorldGI
                 return;
 
             for (int f = 0; f < FaceCount; f++)
-            {
                 cmd.SetComputeTextureParam(compute, kernel, GlobalRadIds[f], radianceFaces[currentRadiance, f]);
-                if (radianceMip1Faces[f] != null)
-                    cmd.SetComputeTextureParam(compute, kernel, GlobalRadMip1Ids[f], radianceMip1Faces[f]);
-            }
             cmd.SetComputeTextureParam(compute, kernel, VoxelOpacityId, opacityTex);
-            if (opacityMip1Tex != null)
-                cmd.SetComputeTextureParam(compute, kernel, VoxelOpacityMip1Id, opacityMip1Tex);
         }
 
         public WorldGiVoxelClipmap(ComputeShader injectCompute, ComputeShader propagateCompute)
@@ -140,8 +135,6 @@ namespace Collection.WorldGI
                 ? injectCompute.FindKernel("InjectDirectLight") : -1;
             propagateKernel = (propagateCompute != null && propagateCompute.HasKernel("PropagateMultiBounce"))
                 ? propagateCompute.FindKernel("PropagateMultiBounce") : -1;
-            downsampleKernel = (propagateCompute != null && propagateCompute.HasKernel("DownsampleRadiance3D"))
-                ? propagateCompute.FindKernel("DownsampleRadiance3D") : -1;
         }
 
         private void EnsureAllocated()
@@ -153,7 +146,6 @@ namespace Collection.WorldGI
             emissiveTex = CreateVolume("WorldGI_VoxelEmissive", GraphicsFormat.R32_UInt, FilterMode.Point);
             normalMaskTex = CreateVolume("WorldGI_VoxelNormalMask", GraphicsFormat.R32_UInt, FilterMode.Point);
             opacityTex = CreateVolume("WorldGI_VoxelOpacity", GraphicsFormat.R8_UNorm, FilterMode.Trilinear);
-            opacityMip1Tex = CreateVolumeSized("WorldGI_VoxelOpacityMip1", ResXZ / 2, ResY / 2, TotalDepth / 2, GraphicsFormat.R8_UNorm, FilterMode.Trilinear);
 
             for (int f = 0; f < FaceCount; f++)
             {
@@ -161,7 +153,6 @@ namespace Collection.WorldGI
                 radianceFaces[0, f] = CreateVolume($"WorldGI_VoxelRad0_{suffix}", GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Trilinear);
                 radianceFaces[1, f] = CreateVolume($"WorldGI_VoxelRad1_{suffix}", GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Trilinear);
                 radianceFaces[2, f] = CreateVolume($"WorldGI_VoxelDirect_{suffix}", GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Point);
-                radianceMip1Faces[f] = CreateVolumeSized($"WorldGI_VoxelRadMip1_{suffix}", ResXZ / 2, ResY / 2, TotalDepth / 2, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Trilinear);
             }
 
             localLightBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxLocalLights, sizeof(float) * 12);
@@ -215,6 +206,10 @@ namespace Collection.WorldGI
             bool fullInvalidated = WorldGiEditNotifier.ConsumeFullInvalidation();
             bool forceFullRebuild = !initialized || !Mathf.Approximately(baseVoxelSize, allocatedBaseVoxelSize) || fullInvalidated;
             allocatedBaseVoxelSize = baseVoxelSize;
+            int currentLightingRevision = WorldGiEditNotifier.LightingRevision;
+            bool resetRadiance = forceFullRebuild || lightingRevision != currentLightingRevision;
+            bool geometryChanged = forceFullRebuild;
+            lightingRevision = currentLightingRevision;
 
             Vector3 camPos = renderingData.cameraData.camera.transform.position;
 
@@ -222,7 +217,7 @@ namespace Collection.WorldGI
             for (int level = 0; level < LevelCount; level++)
             {
                 float voxelSize = baseVoxelSize * (1 << level);
-                // Scroll in steps of 4 voxels (always even so Mip1 2x2x2 downsampling aligns cleanly with toroidal origin).
+                // Scroll four voxels at a time to amortize slab updates.
                 const int scrollVoxels = 4;
                 float step = voxelSize * scrollVoxels;
                 Vector3Int newCell = Vector3Int.FloorToInt(camPos / step);
@@ -247,6 +242,7 @@ namespace Collection.WorldGI
                 }
                 else if (newCell != snappedCells[level])
                 {
+                    geometryChanged = true;
                     Vector3Int deltaCells = newCell - snappedCells[level];
                     Vector3Int deltaVoxels = deltaCells * scrollVoxels;
                     snappedCells[level] = newCell;
@@ -300,6 +296,7 @@ namespace Collection.WorldGI
                         Vector3 cMax = Vector3.Min(maxWS, dirty.max + Vector3.one * voxelSize);
                         if (cMin.x < cMax.x && cMin.y < cMax.y && cMin.z < cMax.z)
                         {
+                            geometryChanged = true;
                             Vector3Int origin = new Vector3Int(
                                 (int)levelOrigins[level].x, (int)levelOrigins[level].y, (int)levelOrigins[level].z);
                             ClearAndVoxelizeRegion(cmd, level, minWS, voxelSize, origin, cMin, cMax, geometrySource);
@@ -312,71 +309,95 @@ namespace Collection.WorldGI
 
             // 3. Upload active lights & run 6-Face Direct Light Injection + Multi-Bounce Propagation.
             int lightCount = GatherLocalLights(ref renderingData, camPos);
-            if (lightCount > 0)
-                localLightBuffer.SetData(localLightsCpu, 0, 0, lightCount);
-
             GetMainSun(ref renderingData, out Vector3 sunDir, out Color sunColor);
-            Color skyColor = settings.overrideFarSkyColor
-                ? settings.farSkyColor.linear
-                : RenderSettings.ambientSkyColor.linear * RenderSettings.ambientIntensity;
+            Vector4 energyParams = new Vector4(1f / Mathf.Max(1f, settings.albedoBoost), settings.directInjectionGain, 0f, 0f);
 
             int prevIdx = currentRadiance;
             int nextIdx = 1 - currentRadiance;
             const int directIdx = 2;
 
-            // Step A: Inject pure current-frame direct light + emissive into 6 face direct volumes + opacity volume.
-            cmd.SetComputeVectorArrayParam(injectCompute, LevelParamsId, levelParams);
-            cmd.SetComputeVectorArrayParam(injectCompute, LevelOriginsId, levelOrigins);
-            cmd.SetComputeBufferParam(injectCompute, injectKernel, LocalLightsId, localLightBuffer);
-            cmd.SetComputeIntParam(injectCompute, LocalLightCountId, lightCount);
-            cmd.SetComputeVectorParam(injectCompute, SunDirId, sunDir);
-            cmd.SetComputeVectorParam(injectCompute, SunColorId, sunColor);
-            cmd.SetComputeVectorParam(injectCompute, SkyColorId, skyColor);
-            cmd.SetComputeVectorParam(injectCompute, PropagateParamsId, new Vector4(
-                settings.farBounceDecay,
-                forceFullRebuild ? 1.0f : 0.50f,
-                settings.maxBounceRadiance,
-                0f));
+            // The direct field has no temporal state. Reuse it until geometry,
+            // the visible light set, or an injection parameter changes.
+            bool directChanged = geometryChanged || !injectedSunDirection.Equals(sunDir) ||
+                !injectedSunColor.Equals(sunColor) || !injectedEnergyParams.Equals(energyParams) ||
+                injectedMaxRadiance != settings.maxBounceRadiance || LocalLightsChanged(lightCount);
 
-            cmd.SetComputeTextureParam(injectCompute, injectKernel, VoxelAlbedoSrvId, albedoOpacityTex);
-            cmd.SetComputeTextureParam(injectCompute, injectKernel, VoxelEmissiveSrvId, emissiveTex);
-            cmd.SetComputeTextureParam(injectCompute, injectKernel, VoxelNormalMaskSrvId, normalMaskTex);
-            cmd.SetComputeTextureParam(injectCompute, injectKernel, VoxelOpacityId, opacityTex);
-            for (int f = 0; f < FaceCount; f++)
-                cmd.SetComputeTextureParam(injectCompute, injectKernel, RadWriteIds[f], radianceFaces[directIdx, f]);
-            cmd.DispatchCompute(injectCompute, injectKernel, ResXZ / 4, ResY / 4, TotalDepth / 4);
-
-            // Step B: 6-face watertight Jacobi multi-bounce radiosity with world-locked hemisphere sampling.
-            frameCounter++;
-            cmd.SetComputeVectorArrayParam(propagateCompute, LevelParamsId, levelParams);
-            cmd.SetComputeVectorArrayParam(propagateCompute, LevelOriginsId, levelOrigins);
-            cmd.SetComputeVectorParam(propagateCompute, SkyColorId, skyColor);
-            cmd.SetComputeVectorParam(propagateCompute, PropagateParamsId, new Vector4(
-                settings.farBounceDecay,
-                forceFullRebuild ? 1.0f : 0.28f,
-                settings.maxBounceRadiance,
-                (float)(frameCounter & 1023)));
-            cmd.SetComputeTextureParam(propagateCompute, propagateKernel, VoxelAlbedoId, albedoOpacityTex);
-            cmd.SetComputeTextureParam(propagateCompute, propagateKernel, VoxelEmissiveId, emissiveTex);
-            cmd.SetComputeTextureParam(propagateCompute, propagateKernel, VoxelNormalMaskId, normalMaskTex);
-            for (int f = 0; f < FaceCount; f++)
+            if (directChanged)
             {
-                cmd.SetComputeTextureParam(propagateCompute, propagateKernel, DirectIds[f], radianceFaces[directIdx, f]);
-                cmd.SetComputeTextureParam(propagateCompute, propagateKernel, RadReadIds[f], radianceFaces[prevIdx, f]);
-                cmd.SetComputeTextureParam(propagateCompute, propagateKernel, RadWriteIds[f], radianceFaces[nextIdx, f]);
-            }
-            cmd.DispatchCompute(propagateCompute, propagateKernel, ResXZ / 4, ResY / 4, TotalDepth / 4);
+                if (lightCount > 0)
+                    localLightBuffer.SetData(localLightsCpu, 0, 0, lightCount);
 
-            currentRadiance = nextIdx;
+                Array.Copy(localLightsCpu, injectedLocalLights, lightCount);
+                injectedLocalLightCount = lightCount;
+                injectedSunDirection = sunDir;
+                injectedSunColor = sunColor;
+                injectedEnergyParams = energyParams;
+                injectedMaxRadiance = settings.maxBounceRadiance;
+
+                cmd.SetComputeVectorArrayParam(injectCompute, LevelParamsId, levelParams);
+                cmd.SetComputeVectorArrayParam(injectCompute, LevelOriginsId, levelOrigins);
+                cmd.SetComputeBufferParam(injectCompute, injectKernel, LocalLightsId, localLightBuffer);
+                cmd.SetComputeIntParam(injectCompute, LocalLightCountId, lightCount);
+                cmd.SetComputeVectorParam(injectCompute, SunDirId, sunDir);
+                cmd.SetComputeVectorParam(injectCompute, SunColorId, sunColor);
+                cmd.SetComputeVectorParam(injectCompute, EnergyParamsId, energyParams);
+                cmd.SetComputeVectorParam(injectCompute, PropagateParamsId,
+                    new Vector4(0f, 0f, settings.maxBounceRadiance, 0f));
+
+                cmd.SetComputeTextureParam(injectCompute, injectKernel, VoxelAlbedoSrvId, albedoOpacityTex);
+                cmd.SetComputeTextureParam(injectCompute, injectKernel, VoxelEmissiveSrvId, emissiveTex);
+                cmd.SetComputeTextureParam(injectCompute, injectKernel, VoxelNormalMaskSrvId, normalMaskTex);
+                cmd.SetComputeTextureParam(injectCompute, injectKernel, VoxelOpacityId, opacityTex);
+                for (int f = 0; f < FaceCount; f++)
+                    cmd.SetComputeTextureParam(injectCompute, injectKernel, RadWriteIds[f], radianceFaces[directIdx, f]);
+                cmd.DispatchCompute(injectCompute, injectKernel, ResXZ / 4, ResY / 4, TotalDepth / 4);
+            }
+
+            Color bounceSky = settings.FarDiffuseSkyRadiance;
+            if (directChanged || resetRadiance || !propagationSky.Equals(bounceSky) || propagationDecay != settings.farBounceDecay)
+            {
+                stableFrames = 0;
+                propagationSky = bounceSky;
+                propagationDecay = settings.farBounceDecay;
+            }
+            else
+            {
+                stableFrames = stableFrames == SettleFrames ? SettleFrames - 1 : stableFrames + 1;
+            }
+
+            // Keep full checkerboard cadence after changes, then continue convergence
+            // every other frame while the voxel field and its lighting sources are stable.
+            if (stableFrames < SettleFrames)
+            {
+                // Step B: 6-face watertight Jacobi multi-bounce radiosity with world-locked hemisphere sampling.
+                propagationParity ^= 1;
+                cmd.SetComputeVectorArrayParam(propagateCompute, LevelParamsId, levelParams);
+                cmd.SetComputeVectorArrayParam(propagateCompute, LevelOriginsId, levelOrigins);
+                cmd.SetComputeVectorParam(propagateCompute, SkyColorId, propagationSky);
+                cmd.SetComputeVectorParam(propagateCompute, EnergyParamsId, energyParams);
+                cmd.SetComputeVectorParam(propagateCompute, PropagateParamsId, new Vector4(
+                    propagationDecay,
+                    resetRadiance ? 1.0f : 0.48f,
+                    settings.maxBounceRadiance,
+                    resetRadiance ? -1f : propagationParity));
+                cmd.SetComputeTextureParam(propagateCompute, propagateKernel, VoxelAlbedoId, albedoOpacityTex);
+                cmd.SetComputeTextureParam(propagateCompute, propagateKernel, VoxelEmissiveId, emissiveTex);
+                cmd.SetComputeTextureParam(propagateCompute, propagateKernel, VoxelNormalMaskId, normalMaskTex);
+                for (int f = 0; f < FaceCount; f++)
+                {
+                    cmd.SetComputeTextureParam(propagateCompute, propagateKernel, DirectIds[f], radianceFaces[directIdx, f]);
+                    cmd.SetComputeTextureParam(propagateCompute, propagateKernel, RadReadIds[f], radianceFaces[prevIdx, f]);
+                    cmd.SetComputeTextureParam(propagateCompute, propagateKernel, RadWriteIds[f], radianceFaces[nextIdx, f]);
+                }
+                cmd.DispatchCompute(propagateCompute, propagateKernel, ResXZ / 4, ResY / 4, TotalDepth / 4);
+
+                currentRadiance = nextIdx;
+            }
 
             // Bind global clipmap resources for 6-face face-aligned Mip0 cone tracing in composite / SSR passes.
             for (int f = 0; f < FaceCount; f++)
-            {
                 cmd.SetGlobalTexture(GlobalRadIds[f], radianceFaces[currentRadiance, f]);
-                cmd.SetGlobalTexture(GlobalRadMip1Ids[f], radianceMip1Faces[f]);
-            }
             cmd.SetGlobalTexture(VoxelOpacityId, opacityTex);
-            cmd.SetGlobalTexture(VoxelOpacityMip1Id, opacityMip1Tex);
             cmd.SetGlobalVectorArray(LevelParamsId, levelParams);
             cmd.SetGlobalVectorArray(LevelOriginsId, levelOrigins);
             cmd.SetGlobalVector(SunDirId, sunDir);
@@ -424,8 +445,8 @@ namespace Collection.WorldGI
             cmd.SetComputeTextureParam(injectCompute, clearKernel, VoxelOpacityId, opacityTex);
             cmd.DispatchCompute(injectCompute, clearKernel, gx, gy, gz);
 
-            // Clear ping-pong 0 & 1 6-face radiance buffers (6 UAVs each <= 8)
-            for (int buf = 0; buf < 2; buf++)
+            // Clear the ping-pong and direct radiance buffers (6 UAVs per dispatch).
+            for (int buf = 0; buf < radianceFaces.GetLength(0); buf++)
             {
                 for (int f = 0; f < FaceCount; f++)
                     cmd.SetComputeTextureParam(injectCompute, clearRadKernel, RadWriteIds[f], radianceFaces[buf, f]);
@@ -435,6 +456,23 @@ namespace Collection.WorldGI
             geometrySource.VoxelizeRegion(
                 cmd, level, levelMinWS, voxelSize, origin, dirtyMinWS, dirtyMaxWS,
                 albedoOpacityTex, emissiveTex, normalMaskTex);
+        }
+
+        private bool LocalLightsChanged(int count)
+        {
+            if (count != injectedLocalLightCount)
+                return true;
+
+            for (int i = 0; i < count; i++)
+            {
+                ref var current = ref localLightsCpu[i];
+                ref var injected = ref injectedLocalLights[i];
+                if (!current.PositionAndRange.Equals(injected.PositionAndRange) ||
+                    !current.ColorAndType.Equals(injected.ColorAndType) ||
+                    !current.DirectionAndSpot.Equals(injected.DirectionAndSpot))
+                    return true;
+            }
+            return false;
         }
 
         private int GatherLocalLights(ref RenderingData renderingData, Vector3 camPos)
@@ -502,7 +540,6 @@ namespace Collection.WorldGI
             CoreUtils.Destroy(emissiveTex);
             CoreUtils.Destroy(normalMaskTex);
             CoreUtils.Destroy(opacityTex);
-            CoreUtils.Destroy(opacityMip1Tex);
             for (int b = 0; b < 3; b++)
             {
                 for (int f = 0; f < FaceCount; f++)
@@ -511,17 +548,11 @@ namespace Collection.WorldGI
                     radianceFaces[b, f] = null;
                 }
             }
-            for (int f = 0; f < FaceCount; f++)
-            {
-                CoreUtils.Destroy(radianceMip1Faces[f]);
-                radianceMip1Faces[f] = null;
-            }
             localLightBuffer?.Dispose();
             albedoOpacityTex = null;
             emissiveTex = null;
             normalMaskTex = null;
             opacityTex = null;
-            opacityMip1Tex = null;
             localLightBuffer = null;
             initialized = false;
         }
