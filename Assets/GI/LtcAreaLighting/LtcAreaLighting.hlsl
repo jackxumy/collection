@@ -77,7 +77,7 @@ float3 LtcDirectLight(InputData inputData, SurfaceData surface)
         float3 offset = _LtcCenters[i].xyz - inputData.positionWS;
         float range = _LtcCenters[i].w;
         float distanceSquared = dot(offset, offset);
-        if (distanceSquared >= range * range)
+        if (range > 0.0 && distanceSquared >= range * range)
             continue;
         float3 right = _LtcRight[i].xyz;
         float3 up = _LtcUp[i].xyz;
@@ -93,10 +93,14 @@ float3 LtcDirectLight(InputData inputData, SurfaceData surface)
         #if !defined(_SPECULARHIGHLIGHTS_OFF)
         response += fresnel * LtcCosinePolygon(vertices, inverseLobe);
         #endif
-        // URP punctual lights use a quartic fade. The polygon integral already accounts for distance.
-        float rangeFactor = distanceSquared / (range * range);
-        float attenuation = saturate(1.0 - rangeFactor * rangeFactor);
-        result += response * _LtcRadiance[i].rgb * attenuation * attenuation;
+        // The solid angle already falls with distance. Only finite lights need an edge fade.
+        if (range > 0.0)
+        {
+            float rangeFactor = distanceSquared / (range * range);
+            float attenuation = saturate(1.0 - rangeFactor * rangeFactor);
+            response *= attenuation * attenuation;
+        }
+        result += response * _LtcRadiance[i].rgb;
     }
     return result;
 }
@@ -152,9 +156,21 @@ half3 DynamicGIIndirect(InputData inputData, SurfaceData surfaceData)
     return EnvironmentBRDF(brdf, diffuse, specular, Pow4(1.0 - nv)) * (ao.indirectAmbientOcclusion * _DynamicGIIntensity);
 }
 
+float _ClassroomNight;
+float _ClassroomGiOff;
+
 half4 LtcUniversalFragmentPBR(InputData inputData, SurfaceData surfaceData)
 {
-    if (_DynamicGIEnabled > 0.5)
+    // Only attenuate the static daytime bake and environment reflections.
+    // Realtime fixtures and the LTC strip remain independent.
+    inputData.bakedGI *= lerp(1.0, half3(0.018, 0.032, 0.076), _ClassroomNight);
+    surfaceData.occlusion *= lerp(1.0, 0.16, _ClassroomNight);
+    if (_ClassroomGiOff > 0.5)
+    {
+        inputData.bakedGI = 0;
+        surfaceData.occlusion = 0;
+    }
+    else if (_DynamicGIEnabled > 0.5)
     {
         // The traced GI replaces URP's unoccluded SH ambient and reflection probes (Lumen-style ownership of indirect light).
         half3 indirect = DynamicGIIndirect(inputData, surfaceData);

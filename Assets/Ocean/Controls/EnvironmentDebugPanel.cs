@@ -1,4 +1,5 @@
 using System;
+using UnityEngine.Rendering.Universal;
 using UnityEngine;
 
 namespace Water
@@ -26,6 +27,117 @@ namespace Water
         private GUIStyle panelStyle, titleStyle, labelStyle, mutedStyle, buttonStyle, selectedStyle, sectionStyle;
         private Texture2D panelTexture, buttonTexture, selectedTexture;
         private Font font;
+
+        [SerializeField] private UnityEngine.Rendering.Volume classroomVolume;
+        [SerializeField] private Light corridorLight;
+        private static readonly string[] ClassroomTabs = { "教室", "云", "天空", "雾" };
+        private bool boardOptions;
+        private Light classroomSun;
+        private ClassroomLighting roomLights;
+        private ColorAdjustments colors;
+        private Bloom bloom;
+        private ColorLookup lookup;
+        private Vignette vignette;
+        private Quaternion sunRotation;
+        private float sunIntensity, sunShadow, corridorIntensity;
+        private float exposure, contrast, saturation, glow, colorMix, falloff;
+
+        private void BindClassroom()
+        {
+            classroomSun = RenderSettings.sun;
+            roomLights = GetComponent<ClassroomLighting>();
+            sunRotation = classroomSun.transform.rotation;
+            sunIntensity = classroomSun.intensity;
+            sunShadow = classroomSun.shadowStrength;
+            corridorIntensity = corridorLight.intensity;
+            // Volume.profile makes a runtime copy. Keep the authored grade unchanged.
+            var profile = classroomVolume.profile;
+            profile.TryGet(out colors);
+            profile.TryGet(out bloom);
+            profile.TryGet(out lookup);
+            profile.TryGet(out vignette);
+            exposure = colors.postExposure.value;
+            contrast = colors.contrast.value;
+            saturation = colors.saturation.value;
+            glow = bloom.intensity.value;
+            colorMix = lookup.contribution.value;
+            falloff = vignette.intensity.value;
+        }
+
+        private void GradeSlider(string title, UnityEngine.Rendering.FloatParameter parameter, float min, float max)
+        {
+            float value = parameter.value;
+            Slider(title, ref value, min, max);
+            if (value != parameter.value) parameter.value = value;
+        }
+
+        private void DrawClassroom()
+        {
+            GUILayout.Label("实时灯光", labelStyle);
+            if (roomLights != null)
+            {
+                bool gi = roomLights.GiEnabled;
+                Toggle("全局光照 (GI)", ref gi);
+                roomLights.GiEnabled = gi;
+            }
+            float intensity = classroomSun.intensity, shadow = classroomSun.shadowStrength;
+            const float maxFixtureIntensity = 20f;
+            float corridor = corridorLight.intensity;
+            Slider("太阳光强", ref intensity, 0, 9);
+            Slider("阴影强度", ref shadow, 0, 1);
+            if (roomLights != null)
+            {
+                float pendants = roomLights.PendantIntensity;
+                float hall = roomLights.FrontHallIntensity;
+                Slider("六盏吊灯", ref pendants, 0, maxFixtureIntensity);
+                float board = roomLights.BoardPointIntensity;
+                Slider("黑板灯强度（1 米基准）", ref board, 0, maxFixtureIntensity, "0.000");
+                var size = roomLights.BoardSize;
+                var tint = roomLights.BoardTint;
+                Foldout("黑板矩形灯参数", ref boardOptions);
+                if (boardOptions)
+                {
+                    Slider("发光面宽度", ref size.x, 0.02f, 5, "0.000", " m");
+                    Slider("发光面高度", ref size.y, 0.02f, 5, "0.000", " m");
+                    Slider("灯光 R", ref tint.r, 0, 1);
+                    Slider("灯光 G", ref tint.g, 0, 1);
+                    Slider("灯光 B", ref tint.b, 0, 1);
+                }
+                if (board != roomLights.BoardPointIntensity || size != roomLights.BoardSize ||
+                    tint != roomLights.BoardTint)
+                    roomLights.SetBoard(size, tint, board);
+                Slider("前门走廊灯", ref hall, 0, maxFixtureIntensity);
+                if (pendants != roomLights.PendantIntensity || hall != roomLights.FrontHallIntensity)
+                    roomLights.SetLights(pendants, roomLights.BoardIntensity, hall);
+            }
+            Slider("后门走廊灯", ref corridor, 0, maxFixtureIntensity);
+            if (intensity != classroomSun.intensity) classroomSun.intensity = intensity;
+            if (shadow != classroomSun.shadowStrength) classroomSun.shadowStrength = shadow;
+            if (corridor != corridorLight.intensity) corridorLight.intensity = corridor;
+            GUILayout.Label("天空页可调太阳高度。低于地平线进入夜景，室内灯光独立控制。", mutedStyle);
+            GUILayout.Space(8);
+            GUILayout.Label("画面调色", labelStyle);
+            GradeSlider("曝光 EV", colors.postExposure, -3, 3);
+            GradeSlider("对比度", colors.contrast, -60, 60);
+            GradeSlider("饱和度", colors.saturation, -100, 100);
+            GradeSlider("调色 LUT", lookup.contribution, 0, 1);
+            GradeSlider("泛光", bloom.intensity, 0, 1.5f);
+            GradeSlider("暗角", vignette.intensity, 0, 0.6f);
+        }
+
+        private void ResetClassroom()
+        {
+            if (roomLights != null) roomLights.RestoreLights();
+            classroomSun.intensity = sunIntensity;
+            classroomSun.shadowStrength = sunShadow;
+            corridorLight.intensity = corridorIntensity;
+            colors.postExposure.value = exposure;
+            colors.contrast.value = contrast;
+            colors.saturation.value = saturation;
+            bloom.intensity.value = glow;
+            lookup.contribution.value = colorMix;
+            vignette.intensity.value = falloff;
+        }
 
         private float Scale => Mathf.Clamp(Screen.width / 1600f, 0.8f, 1.25f);
         private Rect PanelRect => new Rect(12f, 12f, Mathf.Min(Width, Screen.width / Scale - 24f),
@@ -85,6 +197,7 @@ namespace Water
         {
             activePanel = this;
             BindTargets();
+            if (classroomVolume != null) BindClassroom();
         }
 
         private void Start() => cameraDemo = FindFirstObjectByType<ShoreInteractionDemo>();
@@ -107,7 +220,7 @@ namespace Water
 
         private void Update()
         {
-            if (Input.GetKeyDown(KeyCode.F1)) ToggleExpanded();
+            if (Input.GetKeyDown(KeyCode.F1) || (classroomVolume != null && Input.GetKeyDown(KeyCode.F2))) ToggleExpanded();
         }
 
         private static Texture2D Solid(Color color)
@@ -170,7 +283,7 @@ namespace Water
                 }
                 GUILayout.BeginArea(PanelRect, panelStyle);
                 GUILayout.BeginHorizontal();
-                GUILayout.Label("环境调试", titleStyle);
+                GUILayout.Label(classroomVolume != null ? "教室光照" : "环境调试", titleStyle);
                 if (GUILayout.Button("收起 ‹", buttonStyle, GUILayout.Width(76))) ToggleExpanded();
                 GUILayout.EndHorizontal();
                 GUILayout.Label("实时预览 · F1 折叠 / 展开", mutedStyle);
@@ -187,8 +300,9 @@ namespace Water
                 }
                 GUILayout.Space(10);
                 GUILayout.BeginHorizontal();
-                for (int i = 0; i < Tabs.Length; i++)
-                    if (GUILayout.Button(Tabs[i], i == tab ? selectedStyle : buttonStyle))
+                var tabs = classroomVolume != null ? ClassroomTabs : Tabs;
+                for (int i = 0; i < tabs.Length; i++)
+                    if (GUILayout.Button(tabs[i], i == tab ? selectedStyle : buttonStyle))
                     {
                         tab = i;
                         scroll = Vector2.zero;
@@ -199,7 +313,8 @@ namespace Water
                 scroll = GUILayout.BeginScrollView(scroll);
                 if (tab == 0)
                 {
-                    if (water != null && waterBound) DrawWater();
+                    if (classroomVolume != null) DrawClassroom();
+                    else if (water != null && waterBound) DrawWater();
                     else MissingTarget("没有找到水面组件");
                 }
                 else if (sky != null && skyBound)
@@ -399,6 +514,20 @@ namespace Water
         {
             environment = sky.GetDebugSettings();
             GUI.changed = false;
+            if (classroomVolume != null)
+            {
+                var angles = classroomSun.transform.eulerAngles;
+                float altitude = Mathf.DeltaAngle(0f, angles.x);
+                float azimuth = angles.y;
+                Slider("太阳高度", ref altitude, -89f, 89f, "0.0", "°");
+                GUILayout.Label(altitude < 0 ? "夜间" : "白天", mutedStyle);
+                Slider("太阳方位", ref azimuth, 0f, 360f, "0.0", "°");
+                if (GUI.changed) classroomSun.transform.rotation = Quaternion.Euler(altitude, azimuth, 0);
+                GUI.changed = false;
+                Slider("雨雾程度", ref environment.rain, 0f, 1f);
+                if (GUI.changed) sky.SetDebugSettings(environment);
+                return;
+            }
             float hours = environment.timeOfDay * 24f;
             Slider("昼夜时刻", ref hours, 0f, 24f, "0.00", " h");
             environment.timeOfDay = hours / 24f;
@@ -426,7 +555,8 @@ namespace Water
 
         private void ResetCurrentTab()
         {
-            if (tab == 0 && water != null && waterBound)
+            if (tab == 0 && classroomVolume != null) ResetClassroom();
+            else if (tab == 0 && water != null && waterBound)
             {
                 seaState = initialSeaState;
                 wind = initialWind.Copy();
@@ -451,6 +581,7 @@ namespace Water
                 }
                 else if (tab == 2)
                 {
+                    if (classroomVolume != null) classroomSun.transform.rotation = sunRotation;
                     environment.timeOfDay = initialEnvironment.timeOfDay;
                     environment.sunAzimuth = initialEnvironment.sunAzimuth;
                     environment.sunStrength = initialEnvironment.sunStrength;

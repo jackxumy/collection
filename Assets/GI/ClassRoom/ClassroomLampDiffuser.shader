@@ -36,7 +36,20 @@ Shader "Collection/Classroom Lamp Diffuser"
             // shared material is black so material import cannot strip the runtime glow.
             #define _EMISSION 1
             #include "Packages/com.unity.render-pipelines.universal/Shaders/LitInput.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            float _ClassroomNight;
+            float _ClassroomGiOff;
+            half4 ShadeLighting(InputData inputData, SurfaceData surfaceData)
+            {
+                inputData.bakedGI *= lerp(1.0, half3(0.018, 0.032, 0.076), _ClassroomNight);
+                surfaceData.occlusion *= lerp(1.0, 0.16, _ClassroomNight);
+                surfaceData.occlusion *= 1.0 - _ClassroomGiOff;
+                inputData.bakedGI *= 1.0 - _ClassroomGiOff;
+                return UniversalFragmentPBR(inputData, surfaceData);
+            }
+            #define UniversalFragmentPBR ShadeLighting
             #include "Packages/com.unity.render-pipelines.universal/Shaders/LitForwardPass.hlsl"
+            #undef UniversalFragmentPBR
             ENDHLSL
         }
 

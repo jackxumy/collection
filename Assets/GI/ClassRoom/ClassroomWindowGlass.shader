@@ -24,6 +24,8 @@ Shader "Collection/Classroom Window Glass"
             half4 _BaseColor;
             CBUFFER_END
 
+            float _ClassroomNight;
+            float _ClassroomGiOff;
             struct Attributes { float4 positionOS : POSITION; float3 normalOS : NORMAL; };
             struct Varyings { float4 positionCS : SV_POSITION; float3 positionWS : TEXCOORD0; float3 normalWS : TEXCOORD1; };
             Varyings Vert(Attributes input)
@@ -48,6 +50,8 @@ Shader "Collection/Classroom Window Glass"
                 float reflected = _BaseColor.a + (0.22 - _BaseColor.a) * edge * edge * edge * edge * edge;
                 float3 sky = GlossyEnvironmentReflection(reflect(-view, normal), input.positionWS, 0.2h, 1.0h,
                     GetNormalizedScreenSpaceUV(input.positionCS));
+                sky *= 1.0 - _ClassroomGiOff;
+                sky *= lerp(1.0, half3(0.035, 0.06, 0.12), _ClassroomNight);
                 return half4(sky * _BaseColor.rgb * reflected, reflected);
             }
             ENDHLSL

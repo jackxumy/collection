@@ -26,7 +26,8 @@ namespace Collection.Lighting
         [SerializeField] private Vector2 size = new Vector2(1f, 1f);
         [SerializeField, ColorUsage(false)] private Color color = Color.white;
         [SerializeField, InspectorName("Radiance"), Min(0f)] private float intensity = 12f;
-        [SerializeField, Min(0.01f)] private float range = 6f;
+        [SerializeField, Min(0f), Tooltip("Zero uses natural area light attenuation without a distance cutoff.")]
+        private float range = 6f;
 
         internal Vector2 Size => size;
         internal Color Tint => color;
@@ -122,7 +123,7 @@ namespace Collection.Lighting
                     continue;
                 Vector3 center = frame.position;
                 Color rgb = light.color.linear * light.intensity;
-                Centers[count] = new Vector4(center.x, center.y, center.z, Mathf.Max(0.01f, light.range));
+                Centers[count] = new Vector4(center.x, center.y, center.z, light.range);
                 Right[count] = right;
                 Up[count] = up;
                 Radiance[count] = new Vector4(rgb.r, rgb.g, rgb.b, 0f);
