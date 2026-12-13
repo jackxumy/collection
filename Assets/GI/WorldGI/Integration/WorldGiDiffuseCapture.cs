@@ -10,6 +10,7 @@ namespace Collection.WorldGI
     /// </summary>
     internal sealed class WorldGiDepthAndCapture
     {
+        private static readonly int PrepassDepthId = Shader.PropertyToID("_WorldGiPrepassDepth");
         private static readonly int HiZMip0Id = Shader.PropertyToID("_WorldGiHiZMip0");
         private static readonly int HiZMip1Id = Shader.PropertyToID("_WorldGiHiZMip1");
         private static readonly int HiZMip2Id = Shader.PropertyToID("_WorldGiHiZMip2");
@@ -20,9 +21,10 @@ namespace Collection.WorldGI
 
         private readonly ComputeShader hizCompute;
         private readonly int buildHiZKernel;
+        private readonly int buildFromAttachmentKernel;
         private readonly int[] hiZSize = new int[4];
 
-        public bool IsValid => hizCompute != null && buildHiZKernel >= 0;
+        public bool IsValid => hizCompute != null && buildHiZKernel >= 0 && buildFromAttachmentKernel >= 0;
 
         public WorldGiDepthAndCapture(ComputeShader hizCompute)
         {
@@ -30,9 +32,12 @@ namespace Collection.WorldGI
             buildHiZKernel = (hizCompute != null && hizCompute.HasKernel("BuildHiZ4Mips"))
                 ? hizCompute.FindKernel("BuildHiZ4Mips")
                 : -1;
+            buildFromAttachmentKernel = hizCompute != null && hizCompute.HasKernel("BuildHiZ4MipsFromAttachment")
+                ? hizCompute.FindKernel("BuildHiZ4MipsFromAttachment")
+                : -1;
         }
 
-        public void BuildHiZ(CommandBuffer cmd, WorldGiCameraState state)
+        public void BuildHiZ(CommandBuffer cmd, WorldGiCameraState state, RTHandle prepassDepth)
         {
             if (!IsValid || state.HiZDepth == null)
                 return;
@@ -40,16 +45,17 @@ namespace Collection.WorldGI
             int width = state.Width;
             int height = state.Height;
 
-            // _CameraDepthTexture is bound globally by URP; do NOT bind it via SetComputeTextureParam(int)
-            // because CommandBuffer treats an int RenderTargetIdentifier as a GetTemporaryRT lookup.
-            cmd.SetComputeTextureParam(hizCompute, buildHiZKernel, HiZMip0Id, state.HiZDepth, 0);
-            cmd.SetComputeTextureParam(hizCompute, buildHiZKernel, HiZMip1Id, state.HiZDepth, 1);
-            cmd.SetComputeTextureParam(hizCompute, buildHiZKernel, HiZMip2Id, state.HiZDepth, 2);
-            cmd.SetComputeTextureParam(hizCompute, buildHiZKernel, HiZMip3Id, state.HiZDepth, 3);
+            int kernel = prepassDepth != null ? buildFromAttachmentKernel : buildHiZKernel;
+            if (prepassDepth != null)
+                cmd.SetComputeTextureParam(hizCompute, kernel, PrepassDepthId, prepassDepth.nameID, 0, RenderTextureSubElement.Depth);
+            cmd.SetComputeTextureParam(hizCompute, kernel, HiZMip0Id, state.HiZDepth, 0);
+            cmd.SetComputeTextureParam(hizCompute, kernel, HiZMip1Id, state.HiZDepth, 1);
+            cmd.SetComputeTextureParam(hizCompute, kernel, HiZMip2Id, state.HiZDepth, 2);
+            cmd.SetComputeTextureParam(hizCompute, kernel, HiZMip3Id, state.HiZDepth, 3);
             hiZSize[0] = width;
             hiZSize[1] = height;
             cmd.SetComputeIntParams(hizCompute, HiZSizeId, hiZSize);
-            cmd.DispatchCompute(hizCompute, buildHiZKernel, (width + 7) / 8, (height + 7) / 8, 1);
+            cmd.DispatchCompute(hizCompute, kernel, (width + 7) / 8, (height + 7) / 8, 1);
         }
 
         public void CaptureOpaqueRadiance(CommandBuffer cmd, RTHandle cameraColor, WorldGiCameraState state,

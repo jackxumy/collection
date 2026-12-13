@@ -11,9 +11,9 @@ namespace Collection.VoxelSandbox
 {
     /// <summary>
     /// Streaming 16x128x16 voxel sandbox world with multi-threaded chunk generation & meshing,
-    /// exact DDA raycasting, live block editing, and direct WorldGI ChunkVoxelSource integration.
+    /// exact DDA raycasting, live block editing, and WorldGI mesh edit notifications.
     /// </summary>
-    public sealed class VoxelWorld : MonoBehaviour, IWorldGiVoxelColumnProvider
+    public sealed class VoxelWorld : MonoBehaviour
     {
         private struct CompletedChunkJob
         {
@@ -64,23 +64,23 @@ namespace Collection.VoxelSandbox
             Materials.Build();
             cts = new CancellationTokenSource();
             initialized = true;
-            WorldGiEditNotifier.RegisterChunkProvider(this);
+            WorldGiEditNotifier.NotifyRenderersChanged();
         }
 
         private void OnEnable()
         {
             if (initialized)
-                WorldGiEditNotifier.RegisterChunkProvider(this);
+                WorldGiEditNotifier.NotifyRenderersChanged();
         }
 
         private void OnDisable()
         {
-            WorldGiEditNotifier.UnregisterChunkProvider(this);
+            WorldGiEditNotifier.NotifyRenderersChanged();
         }
 
         private void OnDestroy()
         {
-            WorldGiEditNotifier.UnregisterChunkProvider(this);
+            WorldGiEditNotifier.NotifyRenderersChanged();
             cts?.Cancel();
             cts?.Dispose();
             cts = null;
@@ -120,6 +120,7 @@ namespace Collection.VoxelSandbox
             }
 
             lastCenter = center;
+            WorldGiEditNotifier.NotifyRenderersChanged();
             WorldGiEditNotifier.InvalidateClipmap();
         }
 
@@ -153,18 +154,34 @@ namespace Collection.VoxelSandbox
                 {
                     if (!chunks.ContainsKey(job.Coord))
                     {
-                        ApplyStoredEditsToChunk(job.Data);
+                        bool needsRemesh = ApplyStoredEditsToChunk(job.Data);
                         var chunk = CreateChunkObject(job.Coord, job.Data);
-                        chunk.ApplyMeshResult(job.Mesh, job.Version);
-                        if (job.Collision != null)
-                            chunk.ApplyCollisionResult(job.Collision, job.Version);
+                        if (needsRemesh)
+                        {
+                            chunk.RebuildImmediate(job.Collision != null);
+                        }
+                        else
+                        {
+                            chunk.ApplyMeshResult(job.Mesh, job.Version);
+                            if (job.Collision != null)
+                                chunk.ApplyCollisionResult(job.Collision, job.Version);
+                        }
                         chunks.Add(job.Coord, chunk);
+                        WorldGiEditNotifier.NotifyRenderersChanged();
                         uploaded++;
                     }
                 }
                 else if (chunks.TryGetValue(job.Coord, out var existing))
                 {
-                    existing.ApplyMeshResult(job.Mesh, job.Version);
+                    if (job.Version > existing.AppliedMeshVersion)
+                    {
+                        var renderer = existing.GetComponent<MeshRenderer>();
+                        Bounds changed = renderer.bounds;
+                        existing.ApplyMeshResult(job.Mesh, job.Version);
+                        changed.Encapsulate(renderer.bounds);
+                        WorldGiEditNotifier.NotifyWorldEdited(changed);
+                        WorldGiEditNotifier.NotifyRenderersChanged();
+                    }
                     if (job.Collision != null)
                         existing.ApplyCollisionResult(job.Collision, job.Version);
                     uploaded++;
@@ -237,6 +254,9 @@ namespace Collection.VoxelSandbox
                 Vector2Int key = tempRemove[i];
                 if (chunks.TryGetValue(key, out var chunk))
                 {
+                    WorldGiEditNotifier.NotifyWorldEdited(chunk.GetComponent<MeshRenderer>().bounds);
+                    WorldGiEditNotifier.NotifyRenderersChanged();
+                    chunk.gameObject.SetActive(false);
                     if (Application.isPlaying) Destroy(chunk.gameObject);
                     else DestroyImmediate(chunk.gameObject);
                     chunks.Remove(key);
@@ -255,20 +275,30 @@ namespace Collection.VoxelSandbox
             return chunk;
         }
 
-        private void ApplyStoredEditsToChunk(VoxelChunkData data)
+        private bool ApplyStoredEditsToChunk(VoxelChunkData data)
         {
-            if (edits.Count == 0) return;
+            if (edits.Count == 0) return false;
             int minX = data.Coordinate.x * VoxelChunkData.Size - 1;
             int maxX = minX + VoxelChunkData.Width - 1;
             int minZ = data.Coordinate.y * VoxelChunkData.Size - 1;
             int maxZ = minZ + VoxelChunkData.Width - 1;
 
+            bool changed = false;
             foreach (var pair in edits)
             {
                 Vector3Int p = pair.Key;
-                if (p.x >= minX && p.x <= maxX && p.z >= minZ && p.z <= maxZ)
-                    data.SetLocal(p.x - data.Coordinate.x * VoxelChunkData.Size, p.y, p.z - data.Coordinate.y * VoxelChunkData.Size, pair.Value);
+                if (p.x < minX || p.x > maxX || p.z < minZ || p.z > maxZ)
+                    continue;
+
+                int x = p.x - data.Coordinate.x * VoxelChunkData.Size;
+                int z = p.z - data.Coordinate.y * VoxelChunkData.Size;
+                if (data.GetLocal(x, p.y, z) == pair.Value)
+                    continue;
+
+                data.SetLocal(x, p.y, z, pair.Value);
+                changed = true;
             }
+            return changed;
         }
 
         public bool IsLoadedWithCollider(Vector3 worldPos)
@@ -355,18 +385,24 @@ namespace Collection.VoxelSandbox
 
         private bool TryFindOpenLightOffset(Vector3Int p, out Vector3 offset)
         {
-            // Prefer downward for ceiling lights, then horizontal sides, then up.
+            // A panel recessed into a thin ceiling may have sky above it too.
+            // Keep its source below the ceiling when all four sides are solid.
             var dirs = EmissiveLightFaceOffsets;
+            offset = Vector3.zero;
+            int first = -1;
             for (int i = 0; i < dirs.Length; i++)
             {
-                if (!VoxelBlockCatalog.Solid(GetBlock(p + dirs[i])))
+                if (VoxelBlockCatalog.Solid(GetBlock(p + dirs[i]))) continue;
+                if (first >= 0)
                 {
-                    offset = (Vector3)dirs[i] * 0.65f;
+                    if (dirs[first] != Vector3Int.down || dirs[i] != Vector3Int.up)
+                        offset = Vector3.zero;
                     return true;
                 }
+                first = i;
+                offset = (Vector3)dirs[i] * 0.65f;
             }
-            offset = Vector3.zero;
-            return false;
+            return first >= 0;
         }
 
         private void SyncEmissiveBlockLight(Vector3Int p, Block block)
@@ -395,6 +431,7 @@ namespace Collection.VoxelSandbox
                 go.transform.SetParent(transform, false);
                 light = go.AddComponent<Light>();
                 light.type = LightType.Point;
+                go.AddComponent<WorldGiEmissionProxy>();
                 light.shadows = LightShadows.Soft;
                 light.shadowStrength = 1.0f;
                 go.AddComponent<UniversalAdditionalLightData>().usePipelineSettings = false;
@@ -404,11 +441,11 @@ namespace Collection.VoxelSandbox
                 emissiveBlockLights[p] = light;
             }
 
-            // Place the point light just outside an open air face so the emissive block does not self-shadow,
-            // while any opaque block placed over it casts a real shadow (blocking specular reflection on the sphere too!).
+            // ShadowCaster and the GI visibility ray exclude only the source cell.
             if (TryFindOpenLightOffset(p, out Vector3 openOffset))
             {
                 light.transform.position = new Vector3(p.x + 0.5f, p.y + 0.5f, p.z + 0.5f) + openOffset;
+                light.GetComponent<WorldGiEmissionProxy>().centerOffset = -openOffset;
                 light.enabled = true;
             }
             else
@@ -420,7 +457,8 @@ namespace Collection.VoxelSandbox
             if (block == Block.WhiteLight)
             {
                 light.color = Color.white;
-                light.intensity = 1.8f; // Balanced direct light so GI red/blue wall bounce stands out clearly like a classic Cornell Box
+                // A freestanding lamp distributes its flux across multiple faces.
+                light.intensity = openOffset == Vector3.zero ? 4.5f : 1.8f;
                 light.range = 15.0f;
             }
             else if (block == Block.Glowstone)
@@ -550,118 +588,5 @@ namespace Collection.VoxelSandbox
         private static float AxisDistance(float origin, int cell, float dir, float delta) =>
             float.IsInfinity(delta) ? float.PositiveInfinity : (dir >= 0f ? cell + 1f - origin : origin - cell) * delta;
 
-        // =========================================================================
-        // IWorldGiVoxelProvider: Direct Chunk-to-Clipmap Injection for WorldGI FarField
-        // =========================================================================
-        private readonly struct ClipmapColumn
-        {
-            public readonly VoxelChunkData Data;
-            public readonly int Index;
-            public const int LayerStride = VoxelChunkData.Width * VoxelChunkData.Width;
-
-            public ClipmapColumn(VoxelChunkData data, int localX, int localZ)
-            {
-                Data = data;
-                Index = VoxelChunkData.Column(localX, localZ) + LayerStride;
-            }
-
-            public bool IsAir(int y)
-            {
-                if (y < 0)
-                    return false;
-                if (y >= VoxelChunkData.Height || Data == null)
-                    return true;
-                return VoxelBlockCatalog.IsTransparent[Data.Blocks[Index + y * LayerStride]];
-            }
-        }
-
-        private ClipmapColumn clipmapColumn;
-        private ClipmapColumn clipmapPositiveX;
-        private ClipmapColumn clipmapNegativeX;
-        private ClipmapColumn clipmapPositiveZ;
-        private ClipmapColumn clipmapNegativeZ;
-        private float clipmapVoxelSize;
-
-        private ClipmapColumn GetClipmapColumn(int x, int z, Vector2Int center, VoxelChunkData centerData)
-        {
-            Vector2Int coordinate = ChunkCoordAt(x, z);
-            VoxelChunkData data = centerData;
-            if (coordinate != center)
-                data = chunks.TryGetValue(coordinate, out var neighbor) ? neighbor.Data : null;
-            return new ClipmapColumn(data, x - coordinate.x * VoxelChunkData.Size, z - coordinate.y * VoxelChunkData.Size);
-        }
-
-        public void PrepareClipmapColumn(float wx, float wz, float voxelSize)
-        {
-            int bx = Mathf.FloorToInt(wx);
-            int bz = Mathf.FloorToInt(wz);
-            Vector2Int center = ChunkCoordAt(bx, bz);
-            VoxelChunkData data = chunks.TryGetValue(center, out var chunk) ? chunk.Data : null;
-            clipmapColumn = GetClipmapColumn(bx, bz, center, data);
-            clipmapPositiveX = GetClipmapColumn(Mathf.FloorToInt(wx + voxelSize), bz, center, data);
-            clipmapNegativeX = GetClipmapColumn(Mathf.FloorToInt(wx - voxelSize), bz, center, data);
-            clipmapPositiveZ = GetClipmapColumn(bx, Mathf.FloorToInt(wz + voxelSize), center, data);
-            clipmapNegativeZ = GetClipmapColumn(bx, Mathf.FloorToInt(wz - voxelSize), center, data);
-            clipmapVoxelSize = voxelSize;
-        }
-
-        public bool TrySampleClipmapVoxel(float wx, float wy, float wz, float voxelSize, out Color32 linearAlbedo, out Vector3 hdrEmissive, out uint faceMask)
-        {
-            PrepareClipmapColumn(wx, wz, voxelSize);
-            return TrySampleClipmapColumnVoxel(wy, out linearAlbedo, out hdrEmissive, out faceMask);
-        }
-
-        public bool TrySampleClipmapColumnVoxel(float wy, out Color32 linearAlbedo, out Vector3 hdrEmissive, out uint faceMask)
-        {
-            linearAlbedo = default;
-            hdrEmissive = Vector3.zero;
-            faceMask = 0u;
-
-            int by = Mathf.FloorToInt(wy);
-            var data = clipmapColumn.Data;
-            if (by < 0 || by >= VoxelChunkData.Height || data == null || Materials == null)
-                return false;
-
-            int bid = data.Blocks[clipmapColumn.Index + by * ClipmapColumn.LayerStride];
-            Block b = (Block)bid;
-
-            // Only solid opaque light-blocking blocks or emissive blocks populate the radiance clipmap.
-            // Skip porous tree foliage so canopies allow dappled sky GI instead of pitch-black solid holes
-            // (leaves still cast crisp direct alpha-cutout shadows via VoxelDeferred ShadowCaster).
-            if (!VoxelBlockCatalog.IsSolid[bid] && VoxelBlockCatalog.EmissionStrength[bid] <= 0.01f)
-                return false;
-            if (b == Block.Glass || b == Block.Ice || VoxelBlockCatalog.IsFoliage[bid])
-                return false;
-
-            int tile = VoxelBlockCatalog.FaceTile[bid, 2];
-            Color avgLin = Materials.AverageLinearAlbedo[tile];
-            Biome biome = data.Biomes[clipmapColumn.Index - ClipmapColumn.LayerStride];
-            Color tint = VoxelBlockCatalog.Tint(b, 2, biome).linear;
-            Color finalLin = new Color(
-                Mathf.Clamp01(avgLin.r * tint.r),
-                Mathf.Clamp01(avgLin.g * tint.g),
-                Mathf.Clamp01(avgLin.b * tint.b),
-                1f);
-
-            linearAlbedo = new Color32(
-                (byte)Mathf.RoundToInt(finalLin.r * 255f),
-                (byte)Mathf.RoundToInt(finalLin.g * 255f),
-                (byte)Mathf.RoundToInt(finalLin.b * 255f),
-                255);
-
-            hdrEmissive = VoxelBlockCatalog.EmissionColor[bid];
-
-            // Compute 6-bit open face mask at clipmap voxel resolution (wx ± voxelSize)
-            // so thin 1-block roofs/walls strictly separate sunlit exterior faces from dark interior faces!
-            uint mask = 0u;
-            if (clipmapPositiveX.IsAir(by)) mask |= 1u << 0; // +X
-            if (clipmapNegativeX.IsAir(by)) mask |= 1u << 1; // -X
-            if (clipmapColumn.IsAir(Mathf.FloorToInt(wy + clipmapVoxelSize))) mask |= 1u << 2; // +Y
-            if (clipmapColumn.IsAir(Mathf.FloorToInt(wy - clipmapVoxelSize))) mask |= 1u << 3; // -Y
-            if (clipmapPositiveZ.IsAir(by)) mask |= 1u << 4; // +Z
-            if (clipmapNegativeZ.IsAir(by)) mask |= 1u << 5; // -Z
-            faceMask = mask;
-            return true;
-        }
     }
 }

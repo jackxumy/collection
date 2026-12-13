@@ -20,6 +20,8 @@ namespace Collection.WorldGI
             public Bounds LastBounds;
             public Matrix4x4 LastMatrix;
             public MaterialPropertyBlock[] SubmeshBlocks;
+            public Material[] Materials;
+            public int[] VoxelPasses;
             public int ScanVersion;
         }
 
@@ -61,7 +63,7 @@ namespace Collection.WorldGI
                 return;
             dummyTarget = new RenderTexture(WorldGiVoxelClipmap.ResXZ, WorldGiVoxelClipmap.ResXZ, 0, GraphicsFormat.R8G8B8A8_UNorm)
             {
-                name = "WorldGI_VoxelizeDummy128",
+                name = "WorldGI_VoxelizeTarget",
                 hideFlags = HideFlags.HideAndDontSave
             };
             dummyTarget.Create();
@@ -135,8 +137,6 @@ namespace Collection.WorldGI
         {
             if (!renderer.enabled || !renderer.gameObject.activeInHierarchy)
                 return;
-            if (WorldGiEditNotifier.ActiveChunkProvider != null && renderer.TryGetComponent<WorldGiChunkMeshTag>(out _))
-                return;
             if (!renderer.TryGetComponent(out MeshFilter meshFilter) || meshFilter.sharedMesh == null)
                 return;
 
@@ -181,9 +181,16 @@ namespace Collection.WorldGI
 
             if (item.SubmeshBlocks == null || item.SubmeshBlocks.Length != sharedMaterialsTemp.Count)
                 item.SubmeshBlocks = new MaterialPropertyBlock[sharedMaterialsTemp.Count];
+            if (item.Materials == null || item.Materials.Length != sharedMaterialsTemp.Count)
+            {
+                item.Materials = new Material[sharedMaterialsTemp.Count];
+                item.VoxelPasses = new int[sharedMaterialsTemp.Count];
+            }
             for (int s = 0; s < sharedMaterialsTemp.Count; s++)
             {
                 var material = sharedMaterialsTemp[s];
+                item.Materials[s] = material;
+                item.VoxelPasses[s] = material != null ? material.FindPass("WorldGiVoxelize") : -1;
                 if (material == null || material.renderQueue >= 2600)
                 {
                     item.SubmeshBlocks[s] = null;
@@ -194,12 +201,25 @@ namespace Collection.WorldGI
                 Texture tex = material.HasProperty(BaseMapId) ? material.GetTexture(BaseMapId)
                     : (material.HasProperty(MainTexId) ? material.GetTexture(MainTexId) : null);
                 block.SetTexture(BaseMapId, tex != null ? tex : Texture2D.whiteTexture);
+                int textureProperty = material.HasProperty(BaseMapId) ? BaseMapId : MainTexId;
+                Vector2 scale = tex != null ? material.GetTextureScale(textureProperty) : Vector2.one;
+                Vector2 offset = tex != null ? material.GetTextureOffset(textureProperty) : Vector2.zero;
+                block.SetVector("_BaseMap_ST", new Vector4(scale.x, scale.y, offset.x, offset.y));
+                block.SetFloat("_VoxelAlphaCutoff", material.IsKeywordEnabled("_ALPHATEST_ON") && material.HasProperty("_Cutoff")
+                    ? material.GetFloat("_Cutoff") : 0f);
 
                 Color col = material.HasProperty(BaseColorId) ? material.GetColor(BaseColorId)
                     : (material.HasProperty(ColorId) ? material.GetColor(ColorId) : Color.white);
+                float metallic = material.HasProperty("_Metallic") ? material.GetFloat("_Metallic") : 0f;
+                float smoothness = material.HasProperty("_Smoothness") ? material.GetFloat("_Smoothness") : 0f;
+                bool metallicWorkflow = !material.HasProperty("_WorkflowMode") || material.GetFloat("_WorkflowMode") > 0.5f;
                 block.SetColor(BaseColorId, col);
+                block.SetFloat("_WorldGiMetalness", metallicWorkflow ? Mathf.Clamp01(metallic) : 0f);
+                block.SetFloat("_WorldGiSmoothness", Mathf.Clamp01(smoothness));
 
-                Color emissive = (material.HasProperty(EmissionColorId) && material.IsKeywordEnabled("_EMISSION"))
+                bool emissionEnabled = !material.shader.keywordSpace.FindKeyword("_EMISSION").isValid ||
+                    material.IsKeywordEnabled("_EMISSION");
+                Color emissive = material.HasProperty(EmissionColorId) && emissionEnabled
                     ? material.GetColor(EmissionColorId)
                     : Color.black;
                 block.SetColor(EmissionColorId, emissive);
@@ -246,9 +266,7 @@ namespace Collection.WorldGI
             Vector3Int levelOrigin,
             Vector3 dirtyMinWS,
             Vector3 dirtyMaxWS,
-            RenderTexture albedoOpacityTex,
-            RenderTexture emissiveTex,
-            RenderTexture normalMaskTex)
+            GraphicsBuffer voxelSamples)
         {
             if (!IsValid)
                 return;
@@ -263,9 +281,7 @@ namespace Collection.WorldGI
             dirtyBox.SetMinMax(dirtyMinWS, dirtyMaxWS);
 
             cmd.SetRenderTarget(dummyTarget);
-            cmd.SetRandomWriteTarget(1, albedoOpacityTex);
-            cmd.SetRandomWriteTarget(2, emissiveTex);
-            cmd.SetRandomWriteTarget(3, normalMaskTex);
+            cmd.SetRandomWriteTarget(1, voxelSamples, false);
 
             cmd.SetGlobalVector(LevelMinAndSizeId, new Vector4(levelMinWS.x, levelMinWS.y, levelMinWS.z, voxelSize));
             cmd.SetGlobalVector(LevelOriginAndIdxId, new Vector4(levelOrigin.x, levelOrigin.y, levelOrigin.z, level));
@@ -294,7 +310,11 @@ namespace Collection.WorldGI
                         var block = item.SubmeshBlocks[s];
                         if (block == null)
                             continue;
-                        cmd.DrawMesh(item.Mesh, l2w, voxelMaterial, s, 0, block);
+                        int pass = item.VoxelPasses[s];
+                        if (pass >= 0)
+                            cmd.DrawRenderer(item.Renderer, item.Materials[s], s, pass);
+                        else
+                            cmd.DrawMesh(item.Mesh, l2w, voxelMaterial, s, 0, block);
                     }
                 }
             }

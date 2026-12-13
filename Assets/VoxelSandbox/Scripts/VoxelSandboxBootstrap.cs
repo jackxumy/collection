@@ -54,21 +54,6 @@ namespace Collection.VoxelSandbox
             if (giSettings == null && mainCamera != null)
                 giSettings = mainCamera.GetComponent<WorldGiSettings>();
 
-            // Sync runtime GI defaults with the uniform 1.0m 128x64x128 2-sided no-LOD voxel grid even if the scene wasn't rebuilt yet.
-            if (giSettings != null && (giSettings.voxelBaseSize < 0.95f || giSettings.nearBounceStrength > 0.5f || giSettings.ssrMinSmoothness < 0.55f || giSettings.farSkyColor.r < 0.50f))
-            {
-                giSettings.voxelBaseSize = 1.0f;
-                giSettings.nearRadius = 0.75f;
-                giSettings.sliceCount = 3;
-                giSettings.occlusionStrength = 0.42f;
-                giSettings.nearBounceStrength = 0.28f;
-                giSettings.farFieldStrength = 1.35f;
-                giSettings.farBounceDecay = 0.82f;
-                giSettings.farSkyStrength = 0.75f;
-                giSettings.farSkyColor = new Color(0.58f, 0.64f, 0.72f);
-                giSettings.ssrMinSmoothness = 0.62f;
-            }
-
             if (sunLight != null)
             {
                 var urpLight = sunLight.GetComponent<UniversalAdditionalLightData>();
@@ -200,9 +185,9 @@ namespace Collection.VoxelSandbox
             if (giSettings == null)
                 return;
 
-            if (stylePreset == 0) // PBR Neutral (vivid physical color bleeding)
+            if (stylePreset == 0) // PBR Neutral (balanced physical color bleeding)
             {
-                giSettings.bounceSaturation = 1.25f;
+                giSettings.bounceSaturation = 1.0f;
                 giSettings.occlusionContrast = 1.0f;
                 giSettings.shadowTint = Color.black;
                 giSettings.shadowTintStrength = 0.0f;

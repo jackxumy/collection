@@ -18,15 +18,7 @@ SamplerState sampler_WorldGi_linear_clamp;
 float3 SampleSceneNormalCompute(float2 uv)
 {
     float4 packed = SAMPLE_TEXTURE2D_X_LOD(_CameraNormalsTexture, sampler_WorldGi_point_clamp, uv, 0);
-#if defined(_GBUFFER_NORMALS_OCT)
-    half2 remapped = half2(Unpack888ToFloat2(packed.xyz));
-    half2 oct = remapped * half(2.0) - half(1.0);
-    return normalize((float3)UnpackNormalOctQuadEncode(oct));
-#else
-    float3 n = packed.xyz;
-    float lenSq = dot(n, n);
-    return lenSq > 1e-6 ? n * rsqrt(lenSq) : float3(0.0, 1.0, 0.0);
-#endif
+    return WorldGiUnpackSceneNormal(packed.xyz);
 }
 
 float4x4 _WorldGiInvVP;
@@ -34,6 +26,7 @@ float4x4 _WorldGiView;
 float4x4 _WorldGiPrevVP;
 float4x4 _WorldGiPrevInvVP;
 
+float4 _WorldGiNearGrid;
 float4 _WorldGiScreenSize;     // xy = width, height; zw = 1/width, 1/height
 float4 _WorldGiCameraPos;      // xyz = camera world pos, w = projScaleY (>0 persp, <0 ortho)
 float4 _WorldGiCameraRight;    // xyz = camera right WS
@@ -75,10 +68,12 @@ float3 SampleReprojectedRadiance(float3 samplePosWS, float maxDistError)
 [numthreads(8, 8, 1)]
 void ComputeSsilvb(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= (uint)_WorldGiScreenSize.x || id.y >= (uint)_WorldGiScreenSize.y)
+    int2 screenSize = (int2)_WorldGiScreenSize.xy;
+    if (any(id.xy >= (uint2)_WorldGiNearGrid.xy))
         return;
 
-    float rawDepth = _WorldGiHiZDepth.Load(int3(id.xy, 0));
+    int2 sourcePixel = WorldGiSourcePixel(id.xy, screenSize, _WorldGiNearGrid);
+    float rawDepth = _WorldGiHiZDepth.Load(int3(sourcePixel, 0));
     if (!WorldGiIsValidDepth(rawDepth))
     {
         _WorldGiNearBounceOut[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
@@ -86,12 +81,14 @@ void ComputeSsilvb(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    float2 uv = (float2(id.xy) + 0.5) * _WorldGiScreenSize.zw;
+    float2 uv = (float2(sourcePixel) + 0.5) * _WorldGiScreenSize.zw;
     float3 posWS = WorldGiReconstructWorldPos(uv, rawDepth, _WorldGiInvVP);
     float3 normalWS = SampleSceneNormalCompute(uv);
     float3 viewDirWS = normalize(_WorldGiCameraPos.xyz - posWS);
 
     float nearRadius = _WorldGiNearParams.x;
+    float radiusSquared = nearRadius * nearRadius;
+    float4 receiverPlane = mul(float4(normalWS, -dot(normalWS, posWS)), _WorldGiInvVP);
     int sliceCount = clamp((int)_WorldGiNearParams.y, 1, 4);
     int stepsPerSide = clamp((int)_WorldGiNearParams.z, 3, 10);
     float thickness = _WorldGiNearParams.w;
@@ -100,10 +97,11 @@ void ComputeSsilvb(uint3 id : SV_DispatchThreadID)
     float2 aspectScale = float2(_WorldGiScreenSize.y * _WorldGiScreenSize.z, 1.0);
     float2 screenRadius = float2(screenRadiusY, screenRadiusY) * aspectScale;
 
-    // Smooth low-discrepancy spatial IGN (no white-noise hash spikes) -> silky-smooth, zero-grain, zero-shimmer contact shadows.
-    float ign = WorldGiIgn(float2(id.xy), 0u);
+    // Temporally-stable low-discrepancy spatial IGN eliminates frame-to-frame pixel boiling on
+    // stationary views, foliage, and block edges while the 2x2 bilateral upsample + temporal pass smooths spatial steps.
+    float ign = WorldGiIgn(float2(sourcePixel), 0u);
     float phiBase = ign * WORLDGI_PI;
-    float stepJitter = frac(ign * 2.0 + 0.25);
+    float stepJitter = 0.30 + 0.40 * frac(ign * 2.0 + 0.25);
 
     float visibilitySum = 0.0;
     float weightSum = 0.0;
@@ -119,6 +117,7 @@ void ComputeSsilvb(uint3 id : SV_DispatchThreadID)
         float cosPhi = cos(phi);
         float sinPhi = sin(phi);
         float2 sliceDirSS = float2(cosPhi, sinPhi);
+        float footprintScale = length(sliceDirSS * screenRadius * _WorldGiScreenSize.xy) * (2.0 / stepsPerSide);
 
         // Slice plane spanned by viewDirWS and sliceTangentWS.
         float3 sliceAxisWS = normalize(_WorldGiCameraRight.xyz * cosPhi + _WorldGiCameraUp.xyz * sinPhi);
@@ -157,20 +156,36 @@ void ComputeSsilvb(uint3 id : SV_DispatchThreadID)
                 if (any(sampleUV <= 0.0) || any(sampleUV >= 1.0))
                     break;
 
-                // Sample exact Mip 0 depth so grazing flat floors/walls never suffer closest-depth Hi-Z mip inflation
-                // or discontinuous mip-level popping as the camera moves.
+                // Use the closest depth to reject empty footprints. Confirm occluders at
+                // mip zero so an unrelated foreground texel cannot occlude a grazing floor.
+                float footprint = footprintScale * fracStep;
+                float mip = clamp(floor(log2(max(1.0, footprint))), 0.0, 3.0);
+                if (mip > 0.0 && !WorldGiIsValidDepth(_WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, sampleUV, mip)))
+                    continue;
                 float sampleDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, sampleUV, 0.0);
                 if (!WorldGiIsValidDepth(sampleDepth))
                     continue;
 
-                float3 samplePosWS = WorldGiReconstructWorldPos(sampleUV, sampleDepth, _WorldGiInvVP);
-                float3 delta = samplePosWS - posWS;
-                float dist = length(delta);
-                if (dist < 0.015 || dist > nearRadius)
+                float2 sampleNdc = sampleUV * 2.0 - 1.0;
+#if UNITY_UV_STARTS_AT_TOP
+                sampleNdc.y = -sampleNdc.y;
+#endif
+                float4 sampleClip = float4(sampleNdc, WorldGiReconstructClipDepth(sampleDepth), 1.0);
+                float absW = max(abs(dot(_WorldGiInvVP[3], sampleClip)), 1e-6);
+                float planeNumerator = dot(receiverPlane, sampleClip);
+                // Reject coplanar and hidden samples before reconstructing XYZ.
+                if (planeNumerator <= 0.018 * absW)
                     continue;
 
-                // Reject coplanar samples on the same flat wall/floor so multi-block flat planes never self-occlude.
-                float planeElevation = dot(delta, normalWS);
+                float invW = rcp(absW);
+                float3 samplePosWS = mul((float3x4)_WorldGiInvVP, sampleClip) * invW;
+                float3 delta = samplePosWS - posWS;
+                float distanceSquared = dot(delta, delta);
+                if (distanceSquared < 0.000225 || distanceSquared > radiusSquared)
+                    continue;
+
+                float dist = sqrt(distanceSquared);
+                float planeElevation = planeNumerator * invW;
                 if (planeElevation <= 0.018 + dist * 0.025)
                     continue;
 
@@ -205,17 +220,18 @@ void ComputeSsilvb(uint3 id : SV_DispatchThreadID)
 
                     if (useBounce)
                     {
-                        float nDotL = saturate(dot(normalWS, frontDir));
+                        float nDotL = saturate(planeElevation / dist);
                         if (nDotL > 1e-3)
                         {
                             float3 sampleNormalWS = SampleSceneNormalCompute(sampleUV);
                             float emitterFacing = saturate(dot(sampleNormalWS, -frontDir));
+                            // Quadratic distance falloff focuses near-field bounce on sub-voxel contact
+                            // (thin louvers, crevices, object bases) without double-counting the far-field voxel clipmap.
                             float distFade = saturate(1.0 - dist / nearRadius);
+                            distFade *= distFade;
                             float sectorWeight = float(countbits(newBits)) * (1.0 / 32.0);
-
-                            // Reproject hit point to previous frame's opaque color (supports Sun, Area, Point, Emissive & multi-bounce).
                             float3 hitRadiance = SampleReprojectedRadiance(samplePosWS, max(0.08, dist * 0.15));
-                            sliceBounce += hitRadiance * (sectorWeight * nDotL * (0.2 + 0.8 * emitterFacing) * distFade);
+                            sliceBounce += hitRadiance * (sectorWeight * nDotL * (0.15 + 0.85 * emitterFacing) * distFade);
                         }
                     }
                 }
@@ -228,20 +244,32 @@ void ComputeSsilvb(uint3 id : SV_DispatchThreadID)
         weightSum += projNormalLen;
         bounceSum += projNormalLen * sliceBounce;
 
-        // Bent normal: accumulate unoccluded sector directions (8 coarse 4-bit buckets for speed).
-        uint openBits = ~bitmask;
-        float3 sliceBent = 0.0;
-        [unroll]
-        for (int bucket = 0; bucket < 8; bucket++)
+        // In an open slice the symmetric buckets sum to sixteen times the
+        // projected normal. Occluded slices rotate precomputed coefficients
+        // instead of evaluating three trigonometric functions per bucket.
+        float3 sliceBent = projNormalUnit * 16.0;
+        if (bitmask != 0u)
         {
-            uint bucketBits = (openBits >> (bucket * 4)) & 0xfu;
-            if (bucketBits != 0u)
+            static const float2 offsets[8] =
             {
-                float angle = nAngle - WORLDGI_HALF_PI + ((float(bucket) + 0.5) * 0.125) * WORLDGI_PI;
-                float3 dir = viewDirWS * cos(angle) + orthoDir * sin(angle);
-                float cosW = max(0.0, cos(angle - nAngle));
-                sliceBent += dir * (float(countbits(bucketBits)) * cosW);
+                float2(0.19509032, -0.98078528), float2(0.55557023, -0.83146961),
+                float2(0.83146961, -0.55557023), float2(0.98078528, -0.19509032),
+                float2(0.98078528,  0.19509032), float2(0.83146961,  0.55557023),
+                float2(0.55557023,  0.83146961), float2(0.19509032,  0.98078528)
+            };
+
+            uint openBits = ~bitmask;
+            float2 coefficients = 0.0;
+            [unroll]
+            for (int bucket = 0; bucket < 8; bucket++)
+            {
+                uint visibleSectors = countbits((openBits >> (bucket * 4)) & 0xfu);
+                float2 offset = offsets[bucket];
+                coefficients += offset * (float(visibleSectors) * offset.x);
             }
+            float2 rotated = float2(cosN * coefficients.x - sinN * coefficients.y,
+                                    sinN * coefficients.x + cosN * coefficients.y);
+            sliceBent = viewDirWS * rotated.x + orthoDir * rotated.y;
         }
         bentNormalSum += sliceBent * projNormalLen;
     }

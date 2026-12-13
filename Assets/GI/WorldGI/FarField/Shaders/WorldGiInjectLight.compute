@@ -1,10 +1,13 @@
 #pragma kernel ClearVoxelRegion
 #pragma kernel ClearVoxelRadiance6
 #pragma kernel InjectDirectLight
+#pragma kernel FinalizeVoxelGeometry
+#pragma kernel SeedVoxelRadiance
 
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/CommonMaterial.hlsl"
 #include "../../Core/Shaders/WorldGiCommon.hlsl"
+#include "WorldGiClipmapGrid.hlsl"
 
 struct WorldGiLocalLight
 {
@@ -13,13 +16,18 @@ struct WorldGiLocalLight
     float4 directionAndSpot;    // xyz = spot forward dir, w = cos(outerHalfAngle)
 };
 
-// ClearVoxelRegion UAVs (4 UAVs <= D3D11 limit of 8)
+RWStructuredBuffer<WorldGiVoxelSamples> _WorldGiVoxelSamples;
+StructuredBuffer<WorldGiVoxelSamples> _WorldGiVoxelSamplesSrv;
+
 RWTexture3D<uint> _WorldGiVoxelAlbedo;
 RWTexture3D<uint> _WorldGiVoxelEmissive;
 RWTexture3D<uint> _WorldGiVoxelNormalMask;
 RWTexture3D<float> _WorldGiVoxelOpacity;
+RWTexture3D<float4> _WorldGiMetalReflectance;
+RWTexture3D<uint> _WorldGiSurfaceLight;
+RWTexture3D<float4> _WorldGiMetalLobe;
 
-// 6-face directional radiance UAVs (6 UAVs <= 8; plus _WorldGiVoxelOpacity = 7 UAVs in InjectDirectLight)
+// Six directional radiance UAVs.
 RWTexture3D<float4> _WorldGiVoxelRadWritePosX;
 RWTexture3D<float4> _WorldGiVoxelRadWriteNegX;
 RWTexture3D<float4> _WorldGiVoxelRadWritePosY;
@@ -29,14 +37,18 @@ RWTexture3D<float4> _WorldGiVoxelRadWriteNegZ;
 
 // Read-only SRVs for InjectDirectLight
 Texture3D<uint> _WorldGiVoxelAlbedoSrv;
-Texture3D<uint> _WorldGiVoxelEmissiveSrv;
 Texture3D<uint> _WorldGiVoxelNormalMaskSrv;
+Texture3D<float4> _WorldGiMetalReflectanceSrv;
 
 StructuredBuffer<WorldGiLocalLight> _WorldGiLocalLights;
 int _WorldGiLocalLightCount;
 
-float4 _WorldGiClipmapLevels[3];  // [0]: xyz = minWS, w = voxelSize (single uniform 128x64x128 grid)
-float4 _WorldGiClipmapOrigins[3]; // [0]: xyz = toroidal origin
+Texture3D<float4> _WorldGiVoxelDirectPosX;
+Texture3D<float4> _WorldGiVoxelDirectNegX;
+Texture3D<float4> _WorldGiVoxelDirectPosY;
+Texture3D<float4> _WorldGiVoxelDirectNegY;
+Texture3D<float4> _WorldGiVoxelDirectPosZ;
+Texture3D<float4> _WorldGiVoxelDirectNegZ;
 
 int _WorldGiClearLevel;
 float4 _WorldGiClearMin;
@@ -75,86 +87,83 @@ float3 UnpackEmissiveHdr(uint packed)
     return (q * q) * 32.0;
 }
 
-// 100% world-space camera-invariant voxel ray march toward the sun (zero dependency on URP camera shadow cascades!).
-float TraceSunVoxelVisibility(float3 posWS, float3 sunDir)
+float TraceVoxelVisibility(float3 originWS, float3 direction, float maxDistance, int firstLevel)
 {
-    float3 levelMin = _WorldGiClipmapLevels[0].xyz;
-    float voxelSize = _WorldGiClipmapLevels[0].w;
-    int3 origin = (int3)_WorldGiClipmapOrigins[0].xyz;
-
-    float t = voxelSize * 0.50;
+    float3 inverseDirection = rcp(max(abs(direction), 1e-6));
+    float t = 0.0;
+    float transmittance = 1.0;
     [loop]
-    for (int i = 0; i < 32; i++)
+    for (int i = 0; i < WORLDGI_MAX_DDA_STEPS; i++)
     {
-        float3 p = posWS + sunDir * t;
-        int3 logical = (int3)floor((p - levelMin) / voxelSize);
-        if (logical.x < 0 || logical.x >= 128 || logical.y < 0 || logical.y >= 64 || logical.z < 0 || logical.z >= 128)
-            break;
+        if (t >= maxDistance)
+            return transmittance;
 
-        int3 phys;
-        phys.x = (logical.x + origin.x) & 127;
-        phys.y = (logical.y + origin.y) & 63;
-        phys.z = (logical.z + origin.z) & 127;
-
-        uint packed = _WorldGiVoxelAlbedoSrv[phys];
-        if ((packed >> 24u) > 128u)
+        float3 p = originWS + direction * t;
+        // Never let the camera's finest grid change visibility on a coarse face.
+        int level = firstLevel;
+        float3 gridPosition;
+        int3 logical;
+        [loop]
+        for (; level < WORLDGI_LEVEL_COUNT; level++)
+        {
+            gridPosition = (p - _WorldGiClipmapLevels[level].xyz) / _WorldGiClipmapLevels[level].w;
+            logical = (int3)floor(gridPosition);
+            if (WorldGiInsideGrid(logical))
+                break;
+        }
+        if (level == WORLDGI_LEVEL_COUNT)
+            return transmittance;
+        int3 physical = WorldGiPhysicalCell(logical, (int3)_WorldGiClipmapOrigins[level].xyz, level);
+        uint alphaByte = _WorldGiVoxelAlbedoSrv[physical] >> 24u;
+        if (alphaByte >= 200u)
             return 0.0;
+        if (alphaByte > 0u)
+        {
+            transmittance *= (1.0 - float(alphaByte) * (1.0 / 255.0));
+            if (transmittance < 0.06)
+                return 0.0;
+        }
 
-        t += voxelSize * 0.75;
+        float3 fracCell = frac(gridPosition);
+        float3 next = lerp(fracCell, 1.0 - fracCell, step(0.0, direction)) * inverseDirection;
+        t += (min(next.x, min(next.y, next.z)) + 0.001) * _WorldGiClipmapLevels[level].w;
     }
-    return 1.0;
+    return transmittance;
 }
 
-// 10-step voxel ray march to prevent local lights from leaking through solid walls.
-float TraceLocalLightVisibility(float3 originWS, float3 targetWS)
+float TraceSunVoxelVisibility(float3 originWS, float3 direction, int level)
 {
-    float3 levelMin = _WorldGiClipmapLevels[0].xyz;
-    float voxelSize = _WorldGiClipmapLevels[0].w;
-    int3 origin = (int3)_WorldGiClipmapOrigins[0].xyz;
+    return TraceVoxelVisibility(originWS, direction, 1e6, level);
+}
 
+float TraceLocalLightVisibility(float3 originWS, float3 targetWS, int level, float emitterRadius)
+{
     float3 delta = targetWS - originWS;
-    float dist = length(delta);
-    if (dist <= voxelSize * 1.15)
-        return 1.0;
-
-    float3 dir = delta / dist;
-    float startT = voxelSize * 0.55;
-    float endT = max(startT, dist - voxelSize * 0.55);
-    const int steps = 10;
-    float stepLen = (endT - startT) / float(steps);
-
-    [unroll]
-    for (int i = 0; i < steps; i++)
-    {
-        float3 p = originWS + dir * (startT + (float(i) + 0.5) * stepLen);
-        int3 logical = (int3)floor((p - levelMin) / voxelSize);
-        if (logical.x < 0 || logical.x >= 128 || logical.y < 0 || logical.y >= 64 || logical.z < 0 || logical.z >= 128)
-            break;
-
-        int3 phys;
-        phys.x = (logical.x + origin.x) & 127;
-        phys.y = (logical.y + origin.y) & 63;
-        phys.z = (logical.z + origin.z) & 127;
-
-        uint packed = _WorldGiVoxelAlbedoSrv[phys];
-        if ((packed >> 24u) > 128u)
-            return 0.0;
-    }
-    return 1.0;
+    float distanceToLight = length(delta);
+    float3 dir = delta / max(distanceToLight, 1e-4);
+    // Stop at the first face of a centred emissive proxy. Keep all earlier blockers.
+    float3 axis = abs(dir);
+    float entry = emitterRadius / max(1e-4, max(axis.x, max(axis.y, axis.z)));
+    return TraceVoxelVisibility(originWS, dir, max(0.0, distanceToLight - entry - 0.01), level);
 }
 
 // Evaluates direct sunlight + local lights strictly for a single cardinal face normal.
-float3 EvaluateFaceDirectIrradiance(float3 posWS, float voxelSize, float3 faceNormal, float3 sunDir)
+float3 EvaluateFaceDirectIrradiance(float3 posWS, float voxelSize, float3 faceNormal, float3 sunDir, int level, out float3 incoming)
 {
-    float3 rayOrigin = posWS + faceNormal * (voxelSize * 0.55);
+    incoming = 0;
+    // An oblique mesh normal needs a longer offset to exit its own cell.
+    float3 axis = abs(faceNormal);
+    float3 rayOrigin = posWS + faceNormal * (voxelSize * 0.55 / max(axis.x, max(axis.y, axis.z)));
     float3 directIrradiance = 0.0;
 
     // 1. Main Directional Light (Sun) using 100% camera-independent world-space voxel occlusion.
+    // Exact 1.0x physical URP irradiance matching rendered direct lighting, local lights, and emissives.
     float sunNdotL = saturate(dot(faceNormal, sunDir));
     if (sunNdotL > 1e-3 && max(_WorldGiSunColor.r, max(_WorldGiSunColor.g, _WorldGiSunColor.b)) > 1e-4)
     {
-        float sunShadow = TraceSunVoxelVisibility(rayOrigin, sunDir);
+        float sunShadow = TraceSunVoxelVisibility(rayOrigin, sunDir, level);
         directIrradiance += _WorldGiSunColor.rgb * (sunNdotL * sunShadow);
+        incoming += sunDir * WorldGiLuminance(directIrradiance);
     }
 
     // 2. Active Local Lights (Point & Spot) with Voxel Occlusion
@@ -176,7 +185,7 @@ float3 EvaluateFaceDirectIrradiance(float3 posWS, float voxelSize, float3 faceNo
             continue;
 
         float smoothFade = saturate(1.0 - distNormSq * distNormSq);
-        float atten = (smoothFade * smoothFade) / (distSq + 0.25);
+        float atten = (smoothFade * smoothFade) / max(distSq, 1e-4);
 
         if (l.colorAndType.w > 0.5)
         {
@@ -187,21 +196,28 @@ float3 EvaluateFaceDirectIrradiance(float3 posWS, float voxelSize, float3 faceNo
 
         if (atten > 1e-4)
         {
-            float vis = TraceLocalLightVisibility(rayOrigin, l.positionAndInvRange.xyz);
-            directIrradiance += l.colorAndType.rgb * (nDotL * atten * vis);
+            float radius = l.colorAndType.w == 0 && l.directionAndSpot.w > 0 &&
+                all(abs(l.directionAndSpot.xyz - l.positionAndInvRange.xyz) < 1e-4)
+                ? l.directionAndSpot.w : 0;
+            float vis = TraceLocalLightVisibility(rayOrigin, l.positionAndInvRange.xyz, level, radius);
+            float3 lit = l.colorAndType.rgb * (nDotL * atten * vis);
+            directIrradiance += lit;
+            incoming += lightDir * WorldGiLuminance(lit);
         }
     }
 
     return directIrradiance;
 }
 
-float4 ComputeFaceDirect(float3 posWS, float voxelSize, uint faceMask, uint faceIdx, float3 bounceAlbedo, float3 emissive, float3 sunDir)
+float4 ComputeFaceDirect(float3 posWS, float voxelSize, uint faceMask, uint faceIdx, float3 bounceAlbedo, float3 emissive, float3 sunDir, int level)
 {
     if ((faceMask & (1u << faceIdx)) == 0u)
         return 0.0;
 
-    float3 direct = EvaluateFaceDirectIrradiance(posWS, voxelSize, CardinalNormals[faceIdx], sunDir);
-    float3 rad = WorldGiSoftClampRadiance(bounceAlbedo * (direct * _WorldGiEnergyParams.y) + emissive, _WorldGiPropagateParams.z);
+    float3 incoming;
+    float3 direct = EvaluateFaceDirectIrradiance(posWS, voxelSize, CardinalNormals[faceIdx], sunDir, level, incoming);
+    float3 rad = WorldGiSoftClampRadiance(bounceAlbedo * (direct * _WorldGiEnergyParams.y), _WorldGiPropagateParams.z * 1.8)
+        + WorldGiSoftClampRadiance(emissive, _WorldGiPropagateParams.z);
     return float4(rad, 1.0);
 }
 
@@ -212,16 +228,60 @@ void ClearVoxelRegion(uint3 id : SV_DispatchThreadID)
     if (logical.x >= (int)_WorldGiClearMax.x || logical.y >= (int)_WorldGiClearMax.y || logical.z >= (int)_WorldGiClearMax.z)
         return;
 
-    int3 origin = (int3)_WorldGiClipmapOrigins[0].xyz;
-    int3 phys;
-    phys.x = (logical.x + origin.x) & 127;
-    phys.y = (logical.y + origin.y) & 63;
-    phys.z = (logical.z + origin.z) & 127;
+    int3 phys = WorldGiPhysicalCell(logical, (int3)_WorldGiClipmapOrigins[_WorldGiClearLevel].xyz, _WorldGiClearLevel);
+    WorldGiVoxelSamples empty = (WorldGiVoxelSamples)0;
+    _WorldGiVoxelSamples[WorldGiCellIndex(phys)] = empty;
+}
 
-    _WorldGiVoxelAlbedo[phys] = 0u;
-    _WorldGiVoxelEmissive[phys] = 0u;
-    _WorldGiVoxelNormalMask[phys] = 0u;
-    _WorldGiVoxelOpacity[phys] = 0.0;
+[numthreads(4, 4, 4)]
+void FinalizeVoxelGeometry(uint3 id : SV_DispatchThreadID)
+{
+    int3 logical = (int3)_WorldGiClearMin.xyz + (int3)id;
+    if (any(logical >= (int3)_WorldGiClearMax.xyz))
+        return;
+
+    int level = _WorldGiClearLevel;
+    int3 origin = (int3)_WorldGiClipmapOrigins[level].xyz;
+    int3 phys = WorldGiPhysicalCell(logical, origin, level);
+    WorldGiVoxelSamples samples = _WorldGiVoxelSamplesSrv[WorldGiCellIndex(phys)];
+    bool isPorous = (samples.count != 0u) && ((samples.faces & 64u) == 0u);
+    uint faceMask = samples.faces & 63u;
+    if (samples.count != 0u && !isPorous)
+    {
+        [unroll]
+        for (int face = 0; face < 6; face++)
+        {
+            int3 neighbor = logical + (int3)CardinalNormals[face];
+            if ((faceMask & (1u << face)) != 0u && WorldGiInsideGrid(neighbor))
+            {
+                uint neighborIndex = WorldGiCellIndex(WorldGiPhysicalCell(neighbor, origin, level));
+                WorldGiVoxelSamples nSamples = _WorldGiVoxelSamplesSrv[neighborIndex];
+                if (nSamples.count != 0u && (nSamples.faces & 64u) != 0u)
+                    faceMask &= ~(1u << face);
+            }
+        }
+    }
+
+    float reciprocal = rcp(max(1.0, (float)samples.count));
+    uint3 albedo = (uint3)round(samples.albedo * (255.0 / 1023.0) * reciprocal);
+    float3 emission = samples.emission * (reciprocal / 256.0);
+    uint3 encodedEmission = (uint3)round(sqrt(saturate(emission / 32.0)) * 1023.0);
+    uint solid = samples.count != 0u ? 1u : 0u;
+    // Optical depth per metre, not per grid cell. Multiple layers of
+    // foliage should transmit skylight even on the finest cascade.
+    float opacity = isPorous ? 1.0 - exp(-0.18 * _WorldGiClipmapLevels[level].w) : 1.0;
+    uint alphaByte = solid == 0u ? 0u : (uint)round(255.0 * opacity);
+    _WorldGiVoxelAlbedo[phys] = albedo.r | (albedo.g << 8u) | (albedo.b << 16u) | (alphaByte << 24u);
+    _WorldGiVoxelEmissive[phys] = encodedEmission.r | (encodedEmission.g << 10u) | (encodedEmission.b << 20u);
+    // A neighbor can hide a face just outside the cleared slab.
+    [unroll]
+    for (uint side = 0; side < 6; ++side)
+        if ((faceMask & (1u << side)) == 0u)
+            _WorldGiSurfaceLight[WorldGiSurfaceAddress(phys, side)] = 0u;
+    _WorldGiVoxelNormalMask[phys] = faceMask;
+    _WorldGiVoxelOpacity[phys] = solid == 0u ? 0.0 : opacity;
+    _WorldGiMetalReflectance[phys] = float4(samples.metalReflectance * (reciprocal / 1023.0),
+        saturate(samples.smoothness * (reciprocal / 1023.0)));
 }
 
 [numthreads(4, 4, 4)]
@@ -231,12 +291,11 @@ void ClearVoxelRadiance6(uint3 id : SV_DispatchThreadID)
     if (logical.x >= (int)_WorldGiClearMax.x || logical.y >= (int)_WorldGiClearMax.y || logical.z >= (int)_WorldGiClearMax.z)
         return;
 
-    int3 origin = (int3)_WorldGiClipmapOrigins[0].xyz;
-    int3 phys;
-    phys.x = (logical.x + origin.x) & 127;
-    phys.y = (logical.y + origin.y) & 63;
-    phys.z = (logical.z + origin.z) & 127;
+    int3 phys = WorldGiPhysicalCell(logical, (int3)_WorldGiClipmapOrigins[_WorldGiClearLevel].xyz, _WorldGiClearLevel);
 
+    [unroll]
+    for (uint face = 0; face < 6; ++face)
+        _WorldGiSurfaceLight[WorldGiSurfaceAddress(phys, face)] = 0u;
     _WorldGiVoxelRadWritePosX[phys] = 0.0;
     _WorldGiVoxelRadWriteNegX[phys] = 0.0;
     _WorldGiVoxelRadWritePosY[phys] = 0.0;
@@ -246,42 +305,92 @@ void ClearVoxelRadiance6(uint3 id : SV_DispatchThreadID)
 }
 
 [numthreads(4, 4, 4)]
-void InjectDirectLight(uint3 id : SV_DispatchThreadID)
+void SeedVoxelRadiance(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= 128u || id.y >= 64u || id.z >= 128u)
+    int3 logical = (int3)_WorldGiClearMin.xyz + (int3)id;
+    if (any(logical >= (int3)_WorldGiClearMax.xyz))
         return;
 
+    int3 phys = WorldGiPhysicalCell(logical, (int3)_WorldGiClipmapOrigins[_WorldGiClearLevel].xyz, _WorldGiClearLevel);
+    _WorldGiVoxelRadWritePosX[phys] = _WorldGiVoxelDirectPosX[phys];
+    _WorldGiVoxelRadWriteNegX[phys] = _WorldGiVoxelDirectNegX[phys];
+    _WorldGiVoxelRadWritePosY[phys] = _WorldGiVoxelDirectPosY[phys];
+    _WorldGiVoxelRadWriteNegY[phys] = _WorldGiVoxelDirectNegY[phys];
+    _WorldGiVoxelRadWritePosZ[phys] = _WorldGiVoxelDirectPosZ[phys];
+    _WorldGiVoxelRadWriteNegZ[phys] = _WorldGiVoxelDirectNegZ[phys];
+}
+
+[numthreads(4, 4, 4)]
+void InjectDirectLight(uint3 id : SV_DispatchThreadID)
+{
     int3 phys = (int3)id;
     uint packedAlbedo = _WorldGiVoxelAlbedoSrv[phys];
-    // Geometry and direct radiance are reset together on region updates.
     if ((packedAlbedo >> 24u) == 0u)
         return;
 
-    _WorldGiVoxelOpacity[phys] = 1.0;
     uint faceMask = _WorldGiVoxelNormalMaskSrv[phys];
-    if (faceMask == 0u)
-        return;
-
-    int3 origin = (int3)_WorldGiClipmapOrigins[0].xyz;
-    int3 logical;
-    logical.x = (phys.x - origin.x + 128) & 127;
-    logical.y = (phys.y - origin.y + 64) & 63;
-    logical.z = (phys.z - origin.z + 128) & 127;
-
-    float3 levelMin = _WorldGiClipmapLevels[0].xyz;
-    float voxelSize = _WorldGiClipmapLevels[0].w;
+    int level = (int)(id.z / WORLDGI_RES_XZ);
+    int3 origin = (int3)_WorldGiClipmapOrigins[level].xyz;
+    int3 logical = (phys - origin) & (WorldGiGridSize - 1);
+    float3 levelMin = _WorldGiClipmapLevels[level].xyz;
+    float voxelSize = _WorldGiClipmapLevels[level].w;
     float3 posWS = levelMin + (float3(logical) + 0.5) * voxelSize;
 
     float3 albedo = UnpackRgba8(packedAlbedo).rgb;
-    float3 emissive = UnpackEmissiveHdr(_WorldGiVoxelEmissiveSrv[phys]);
+    // Bit 30 marks a surface already represented by an analytic light.
+    // Re-evaluate on light changes even when geometry is unchanged.
+    uint emission = _WorldGiVoxelEmissive[phys] & 0x3fffffffu;
+    float3 emissive = UnpackEmissiveHdr(emission);
+    if (emission != 0u)
+    {
+        [loop]
+        for (int i = 0; i < _WorldGiLocalLightCount; ++i)
+        {
+            WorldGiLocalLight light = _WorldGiLocalLights[i];
+            float4 bounds = light.directionAndSpot;
+            if (light.colorAndType.w == 0 && bounds.w > 0 &&
+                all(abs(posWS - bounds.xyz) < bounds.w + 0.5 * voxelSize))
+            {
+                emission |= 0x40000000u;
+                break;
+            }
+        }
+        _WorldGiVoxelEmissive[phys] = emission;
+    }
+    float4 specSmooth = _WorldGiMetalReflectanceSrv[phys];
+    float3 specularF0 = specSmooth.rgb;
 
     float3 sunDir = normalize(_WorldGiSunDir.xyz);
-    float3 bounceAlbedo = _WorldGiEnergyParams.x == 1.0 ? albedo : pow(albedo, _WorldGiEnergyParams.x);
+    float3 diffuseBounce = _WorldGiEnergyParams.x == 1.0 ? albedo : pow(albedo, _WorldGiEnergyParams.x);
+    // Energy-conserving PBR bounce reflectance:
+    // - Dielectrics (specularF0 == 0.04) bounce pure diffuse albedo (baseColor * 0.96).
+    // - Metals (specularF0 > 0.04) additionally propagate their tinted metallic specular reflectance.
+    float3 metallicBounce = max(0.0, specularF0 - 0.04);
+    // The hemisphere integral retains reflected energy even for polished metals.
+    // Roughness controls angular spread, not whether the metal reflects at all.
+    // Reserve the polished part for the directional lobe below.
+    float3 bounceAlbedo = saturate(diffuseBounce + metallicBounce * (1.0 - specSmooth.a));
 
-    _WorldGiVoxelRadWritePosX[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 0u, bounceAlbedo, emissive, sunDir);
-    _WorldGiVoxelRadWriteNegX[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 1u, bounceAlbedo, emissive, sunDir);
-    _WorldGiVoxelRadWritePosY[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 2u, bounceAlbedo, emissive, sunDir);
-    _WorldGiVoxelRadWriteNegY[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 3u, bounceAlbedo, emissive, sunDir);
-    _WorldGiVoxelRadWritePosZ[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 4u, bounceAlbedo, emissive, sunDir);
-    _WorldGiVoxelRadWriteNegZ[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 5u, bounceAlbedo, emissive, sunDir);
+    // Store a compact reflected lobe for the hemisphere integrator. This
+    // shares the triangle material and uses the shadowed incident light.
+    float4 lobe = 0;
+    if (max(metallicBounce.r, max(metallicBounce.g, metallicBounce.b)) > 0.08 && specSmooth.a > 0.15)
+    {
+        float3 normalSum = _WorldGiVoxelSamplesSrv[WorldGiCellIndex(phys)].metalNormal;
+        if (dot(normalSum, normalSum) > 1.0)
+        {
+            float3 N = normalize(normalSum);
+            float3 incoming;
+            float3 lit = EvaluateFaceDirectIrradiance(posWS, voxelSize, N, sunDir, level, incoming);
+            if (dot(incoming, incoming) > 1e-6)
+                lobe = float4(reflect(-normalize(incoming), N), WorldGiLuminance(lit) * specSmooth.a * _WorldGiEnergyParams.y);
+        }
+    }
+    _WorldGiMetalLobe[phys] = lobe;
+    _WorldGiVoxelRadWritePosX[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 0u, bounceAlbedo, emissive, sunDir, level);
+    _WorldGiVoxelRadWriteNegX[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 1u, bounceAlbedo, emissive, sunDir, level);
+    _WorldGiVoxelRadWritePosY[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 2u, bounceAlbedo, emissive, sunDir, level);
+    _WorldGiVoxelRadWriteNegY[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 3u, bounceAlbedo, emissive, sunDir, level);
+    _WorldGiVoxelRadWritePosZ[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 4u, bounceAlbedo, emissive, sunDir, level);
+    _WorldGiVoxelRadWriteNegZ[phys] = ComputeFaceDirect(posWS, voxelSize, faceMask, 5u, bounceAlbedo, emissive, sunDir, level);
 }

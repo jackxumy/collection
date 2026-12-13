@@ -16,7 +16,6 @@ namespace Collection.WorldGI
         private static readonly int BentNormalOutId = Shader.PropertyToID("_WorldGiBentNormalOut");
 
         private static readonly int NearBounceRawId = Shader.PropertyToID("_WorldGiNearBounceRaw");
-        private static readonly int BentNormalRawId = Shader.PropertyToID("_WorldGiBentNormalRaw");
         private static readonly int HistoryBounceId = Shader.PropertyToID("_WorldGiHistoryBounce");
         private static readonly int HistoryGeoId = Shader.PropertyToID("_WorldGiHistoryGeo");
         private static readonly int ResolvedBounceOutId = Shader.PropertyToID("_WorldGiResolvedBounceOut");
@@ -27,6 +26,7 @@ namespace Collection.WorldGI
         private static readonly int ViewId = Shader.PropertyToID("_WorldGiView");
         private static readonly int PrevVpId = Shader.PropertyToID("_WorldGiPrevVP");
         private static readonly int PrevInvVpId = Shader.PropertyToID("_WorldGiPrevInvVP");
+        private static readonly int NearGridId = Shader.PropertyToID("_WorldGiNearGrid");
         private static readonly int ScreenSizeId = Shader.PropertyToID("_WorldGiScreenSize");
         private static readonly int CameraPosId = Shader.PropertyToID("_WorldGiCameraPos");
         private static readonly int CameraRightId = Shader.PropertyToID("_WorldGiCameraRight");
@@ -84,6 +84,7 @@ namespace Collection.WorldGI
             cmd.SetComputeMatrixParam(ssilvbCompute, PrevVpId, state.PrevViewProj);
             cmd.SetComputeMatrixParam(ssilvbCompute, PrevInvVpId, state.PrevInvViewProj);
             cmd.SetComputeVectorParam(ssilvbCompute, ScreenSizeId, screenSize);
+            cmd.SetComputeVectorParam(ssilvbCompute, NearGridId, state.NearGrid);
             cmd.SetComputeVectorParam(ssilvbCompute, CameraPosId, new Vector4(camPos.x, camPos.y, camPos.z, projScaleY));
             cmd.SetComputeVectorParam(ssilvbCompute, CameraRightId, camRight);
             cmd.SetComputeVectorParam(ssilvbCompute, CameraUpId, camUp);
@@ -100,13 +101,14 @@ namespace Collection.WorldGI
             cmd.SetComputeTextureParam(ssilvbCompute, ssilvbKernel, NearBounceOutId, state.NearBounceRaw);
             cmd.SetComputeTextureParam(ssilvbCompute, ssilvbKernel, BentNormalOutId, state.BentNormalRaw);
 
-            cmd.DispatchCompute(ssilvbCompute, ssilvbKernel, groupsX, groupsY, 1);
+            cmd.DispatchCompute(ssilvbCompute, ssilvbKernel, ((int)state.NearGrid.x + 7) / 8, ((int)state.NearGrid.y + 7) / 8, 1);
 
             // 2. Unified Full-Resolution Temporal Stabilization
             cmd.SetComputeMatrixParam(temporalCompute, InvVpId, invVp);
             cmd.SetComputeMatrixParam(temporalCompute, PrevVpId, state.PrevViewProj);
             cmd.SetComputeMatrixParam(temporalCompute, PrevInvVpId, state.PrevInvViewProj);
             cmd.SetComputeVectorParam(temporalCompute, ScreenSizeId, screenSize);
+            cmd.SetComputeVectorParam(temporalCompute, NearGridId, state.NearGrid);
             cmd.SetComputeVectorParam(temporalCompute, TemporalParamsId, new Vector4(
                 settings.temporalStabilization ? 1.0f : 0.0f,
                 settings.temporalHistoryWeight,
@@ -114,7 +116,7 @@ namespace Collection.WorldGI
                 state.HistoryValid ? 1.0f : 0.0f));
 
             cmd.SetComputeTextureParam(temporalCompute, temporalKernel, NearBounceRawId, state.NearBounceRaw);
-            cmd.SetComputeTextureParam(temporalCompute, temporalKernel, BentNormalRawId, state.BentNormalRaw);
+            cmd.SetComputeTextureParam(temporalCompute, temporalKernel, HiZDepthId, state.HiZDepth);
             cmd.SetComputeTextureParam(temporalCompute, temporalKernel, HistoryBounceId, state.TemporalBounce[state.ReadIndex]);
             cmd.SetComputeTextureParam(temporalCompute, temporalKernel, HistoryGeoId, state.TemporalGeo[state.ReadIndex]);
             cmd.SetComputeTextureParam(temporalCompute, temporalKernel, ResolvedBounceOutId, state.TemporalBounce[state.WriteIndex]);

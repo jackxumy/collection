@@ -100,8 +100,6 @@ MonoBehaviour:
   temporalCompute: {fileID: 7200000, guid: b929a4ac05ae66f449baff110b7aa9e7, type: 3}
   compositeShader: {fileID: 4800000, guid: 82c1bb3501c1a854ea2fc5d19f775037, type: 3}
   voxelizeShader: {fileID: 4800000, guid: d86eb87a6f7438746bac20c4464e279c, type: 3}
-  voxelizeChunkCompute: {fileID: 7200000, guid: 737d2e7fa6c96d24091bd6524ac6d78d,
-    type: 3}
   injectLightCompute: {fileID: 7200000, guid: 19fcbde4cb2528f449b7b93c3a5ff25b, type: 3}
   propagateCompute: {fileID: 7200000, guid: 2e90776224026ed4d912f5718fff7fb4, type: 3}
   farTraceCompute: {fileID: 7200000, guid: 4c936caa2ee94bd993498fbdd1141b76, type: 3}

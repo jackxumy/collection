@@ -1,8 +1,13 @@
 #pragma kernel BuildHiZ4Mips
+#pragma kernel BuildHiZ4MipsFromAttachment WORLDGI_READ_DEPTH_ATTACHMENT
 
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 
+#if defined(WORLDGI_READ_DEPTH_ATTACHMENT)
+TEXTURE2D_X_FLOAT(_WorldGiPrepassDepth);
+#else
 TEXTURE2D_X_FLOAT(_CameraDepthTexture);
+#endif
 RWTexture2D<float> _WorldGiHiZMip0;
 RWTexture2D<float> _WorldGiHiZMip1;
 RWTexture2D<float> _WorldGiHiZMip2;
@@ -26,12 +31,15 @@ float ClosestDepth4(float a, float b, float c, float d)
     return ClosestDepth(ClosestDepth(a, b), ClosestDepth(c, d));
 }
 
-[numthreads(8, 8, 1)]
-void BuildHiZ4Mips(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+void BuildDepthPyramid(uint3 id, uint3 gtid, uint3 gid)
 {
     int2 maxCoord = _WorldGiHiZSize.xy - 1;
     int2 coord = min((int2)id.xy, maxCoord);
+#if defined(WORLDGI_READ_DEPTH_ATTACHMENT)
+    float d0 = LOAD_TEXTURE2D_X_LOD(_WorldGiPrepassDepth, coord, 0).r;
+#else
     float d0 = LOAD_TEXTURE2D_X_LOD(_CameraDepthTexture, coord, 0).r;
+#endif
 
     if (id.x < (uint)_WorldGiHiZSize.x && id.y < (uint)_WorldGiHiZSize.y)
         _WorldGiHiZMip0[id.xy] = d0;
@@ -87,4 +95,17 @@ void BuildHiZ4Mips(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
         if (dst3.x < mip3Size.x && dst3.y < mip3Size.y)
             _WorldGiHiZMip3[dst3] = d3;
     }
+}
+
+
+[numthreads(8, 8, 1)]
+void BuildHiZ4Mips(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupThreadID, uint3 groupId : SV_GroupID)
+{
+    BuildDepthPyramid(id, localId, groupId);
+}
+
+[numthreads(8, 8, 1)]
+void BuildHiZ4MipsFromAttachment(uint3 id : SV_DispatchThreadID, uint3 localId : SV_GroupThreadID, uint3 groupId : SV_GroupID)
+{
+    BuildDepthPyramid(id, localId, groupId);
 }

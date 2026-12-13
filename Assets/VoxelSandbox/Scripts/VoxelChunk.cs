@@ -7,10 +7,9 @@ namespace Collection.VoxelSandbox
 {
     /// <summary>
     /// Renders a 16x128x16 voxel chunk using URP Deferred GBuffer (opaque/cutout), Glass, and Water submeshes,
-    /// plus a greedy MeshCollider. Marked with WorldGiChunkMeshTag so WorldGI uses direct ChunkVoxelSource injection.
+    /// plus a greedy MeshCollider.
     /// </summary>
     [RequireComponent(typeof(MeshFilter), typeof(MeshRenderer), typeof(MeshCollider))]
-    [RequireComponent(typeof(WorldGiChunkMeshTag))]
     public sealed class VoxelChunk : MonoBehaviour
     {
         public Vector2Int Coordinate { get; private set; }

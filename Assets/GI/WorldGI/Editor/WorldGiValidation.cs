@@ -2,12 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
-using UnityEngine.Profiling;
 using UnityEngine.Rendering.Universal;
 using Debug = UnityEngine.Debug;
 
@@ -53,7 +53,10 @@ namespace Collection.WorldGI.Editor
             sb.AppendLine();
 
             // 1. T6 Isolation Check (disabled WorldGI == native URP pixel-exact)
-            double maxIsolationDiff = RunIsolationCheck(camera, settings);
+            var worldGiFeature = rendererData.rendererFeatures.Find(feature => feature is WorldGiRendererFeature);
+            if (worldGiFeature == null)
+                throw new InvalidOperationException("WorldGI feature is missing from the isolation test renderer.");
+            double maxIsolationDiff = RunIsolationCheck(camera, settings, worldGiFeature);
             sb.AppendLine("## 1. T6 隔离性检验（关闭 WorldGI vs 原生 URP）");
             sb.AppendLine($"- 最大逐像素通道差：`{maxIsolationDiff:F6}`（通过标准：0）");
             sb.AppendLine($"- 结果：{(maxIsolationDiff == 0.0 ? "PASS" : "FAIL")}");
@@ -61,8 +64,10 @@ namespace Collection.WorldGI.Editor
 
             // 2. T2 Motion Stability & Detail Retention (24-frame pan + yaw trajectory)
             var motion = RunMotionStabilityCheck(camera, settings, outDir);
+            var nativeMotion = RunMotionStabilityCheck(camera, settings, null, useWorldGi: false);
             sb.AppendLine("## 2. T2 相机连续运动稳定性（24 帧平移 + 旋转）");
             sb.AppendLine($"- 运动帧最大萤火虫比例：`{motion.MaxFireflyRatio:P4}`（目标 ≤ 0.05%）");
+            sb.AppendLine($"- 同航线原生 URP 最大亮点率：`{nativeMotion.MaxFireflyRatio:P4}`");
             sb.AppendLine($"- 运动帧平均萤火虫比例：`{motion.AvgFireflyRatio:P4}`");
             sb.AppendLine($"- 细节保持率（运动/静止拉普拉斯能量比）：`{motion.DetailRetention:F3}`（目标 ≥ 0.85）");
             sb.AppendLine($"- 最大单帧平均亮度阶跃：`{motion.MaxFrameLumaJump:F4}`");
@@ -80,13 +85,17 @@ namespace Collection.WorldGI.Editor
             var perf = Run1080pBenchmark(camera, settings);
             sb.AppendLine("## 4. 1080p（1920×1080）GPU 性能对照");
             sb.AppendLine();
-            sb.AppendLine("| 模式 | 整帧 GPU 中位数 (ms) | 相对原生 Deferred 增量 (ms) | NearField (ms) | FarField (ms) | SpecularSSR (ms) | Composite (ms) |");
-            sb.AppendLine("|---|---:|---:|---:|---:|---:|---:|");
-            foreach (var row in perf)
+            sb.AppendLine("| 模式 | GPU 同步整帧中位数 (ms) | 相对原生 Deferred 增量 (ms) | 本级新增耗时 (ms) |");
+            sb.AppendLine("|---|---:|---:|---:|");
+            for (int i = 0; i < perf.Count; i++)
             {
+                var row = perf[i];
                 double delta = row.MedianFrameMs - perf[0].MedianFrameMs;
-                sb.AppendLine($"| {row.Name} | {row.MedianFrameMs:F3} | {delta:+0.000;-0.000;0.000} | {row.NearFieldGpuMs:F3} | {row.FarFieldGpuMs:F3} | {row.SsrGpuMs:F3} | {row.CompositeGpuMs:F3} |");
+                string stageDelta = i == 0 ? "—" : (row.MedianFrameMs - perf[i - 1].MedianFrameMs).ToString("+0.000;-0.000;0.000");
+                sb.AppendLine($"| {row.Name} | {row.MedianFrameMs:F3} | {delta:+0.000;-0.000;0.000} | {stageDelta} |");
             }
+            sb.AppendLine();
+            sb.AppendLine("新增耗时使用相邻模式的同步整帧中位数之差。M1 含近场和合成，M2 含远场，M3 含镜面和镜面合成。");
             sb.AppendLine();
 
             string reportPath = Path.Combine(outDir, "M5-Report.md");
@@ -96,9 +105,14 @@ namespace Collection.WorldGI.Editor
 
             if (maxIsolationDiff > 0.0)
                 throw new InvalidOperationException($"T6 Isolation failed: maxDiff={maxIsolationDiff}");
-            if (motion.DetailRetention < 0.80)
+            if (motion.DetailRetention < 0.85)
                 throw new InvalidOperationException($"T2 Detail retention too low: {motion.DetailRetention:F3}");
 
+            if (motion.MaxFireflyRatio > 0.0005)
+                throw new InvalidOperationException($"T2 Firefly ratio too high: {motion.MaxFireflyRatio:P4} > 0.05%");
+            double fullOverhead = perf[perf.Count - 1].MedianFrameMs - perf[0].MedianFrameMs;
+            if (fullOverhead > 3.2)
+                throw new InvalidOperationException($"GIScene 1080p WorldGI overhead exceeds 3.2 ms ({fullOverhead:F3} ms).");
             Debug.Log("[WorldGI] WORLDGI_M5_VALIDATION_OK");
         }
 
@@ -110,8 +124,16 @@ namespace Collection.WorldGI.Editor
         /// </summary>
         public static void RunFinalAudit()
         {
-            // 1. M4 Editable Sandbox GPU validation
-            WorldGiSandboxBuilder.BatchValidateM4SandboxGpu();
+            // Always run the independent isolation check and retain any M4 failure.
+            ExceptionDispatchInfo sandboxFailure = null;
+            try
+            {
+                WorldGiSandboxBuilder.BatchValidateM4SandboxGpu();
+            }
+            catch (InvalidOperationException exception)
+            {
+                sandboxFailure = ExceptionDispatchInfo.Capture(exception);
+            }
 
             // 2. T5 Clipmap boundary scroll check in WorldGiSandbox
             var cam = Camera.main;
@@ -127,7 +149,7 @@ namespace Collection.WorldGI.Editor
             try
             {
                 // Move 12 meters across X & Z (crosses multiple 4-voxel scroll boundaries on Level 0 & Level 1).
-                double minLuma = 1.0, maxLuma = 0.0;
+                double minLuma = 1.0, maxLuma = 0.0, previousLuma = 0.0, maxJump = 0.0;
                 for (int i = 0; i < 16; i++)
                 {
                     float t = i / 15f;
@@ -137,8 +159,11 @@ namespace Collection.WorldGI.Editor
                     double luma = ComputeMeanLuma(readback.GetPixels32());
                     minLuma = Math.Min(minLuma, luma);
                     maxLuma = Math.Max(maxLuma, luma);
+                    if (i > 0)
+                        maxJump = Math.Max(maxJump, Math.Abs(luma - previousLuma));
+                    previousLuma = luma;
                 }
-                Debug.Log($"[WorldGI] T5 ClipmapScroll (12m sweep, 16 frames): minLuma={minLuma:F4}, maxLuma={maxLuma:F4}");
+                Debug.Log($"[WorldGI] T5 ClipmapScroll (12m sweep, 16 frames): minLuma={minLuma:F4}, maxLuma={maxLuma:F4}, maxScrollLumaJump={maxJump:F4}");
             }
             finally
             {
@@ -163,6 +188,8 @@ namespace Collection.WorldGI.Editor
                     oceanCam.targetTexture = ort;
                     try
                     {
+                        if (oceanCam.TryGetComponent(out WorldGiSettings oceanWorldGi) && oceanWorldGi.isActiveAndEnabled)
+                            throw new InvalidOperationException("T6 OceanScene camera unexpectedly enables WorldGI.");
                         oceanCam.Render();
                         oceanCam.Render();
                         ReadRt(ort, oread);
@@ -181,16 +208,18 @@ namespace Collection.WorldGI.Editor
                 }
             }
 
+            sandboxFailure?.Throw();
             Debug.Log("[WorldGI] WORLDGI_FINAL_AUDIT_OK");
         }
 
-        private static double RunIsolationCheck(Camera camera, WorldGiSettings settings)
+        private static double RunIsolationCheck(Camera camera, WorldGiSettings settings, ScriptableRendererFeature feature)
         {
             const int w = 640, h = 360;
             var rt = CreateRt(w, h, "WorldGI_T6");
             var texA = new Texture2D(w, h, TextureFormat.RGBA32, false, false);
             var texB = new Texture2D(w, h, TextureFormat.RGBA32, false, false);
             var prev = camera.targetTexture;
+            bool featureWasActive = feature.isActive;
             camera.targetTexture = rt;
             try
             {
@@ -205,7 +234,9 @@ namespace Collection.WorldGI.Editor
                 camera.Render();
                 ReadRt(rt, texA);
 
-                // Destroy WorldGiSettings temporarily? Better: compare against a second render after cleanup.
+                // Compare against the same native Deferred renderer with the feature itself disabled.
+                settings.enabled = true;
+                feature.SetActive(false);
                 camera.Render();
                 ReadRt(rt, texB);
 
@@ -223,6 +254,7 @@ namespace Collection.WorldGI.Editor
             finally
             {
                 camera.targetTexture = prev;
+                feature.SetActive(featureWasActive);
                 settings.enabled = true;
                 UnityEngine.Object.DestroyImmediate(texA);
                 UnityEngine.Object.DestroyImmediate(texB);
@@ -239,7 +271,7 @@ namespace Collection.WorldGI.Editor
             public double MaxFrameLumaJump;
         }
 
-        private static MotionMetrics RunMotionStabilityCheck(Camera camera, WorldGiSettings settings, string outDir)
+        private static MotionMetrics RunMotionStabilityCheck(Camera camera, WorldGiSettings settings, string outDir, bool useWorldGi = true)
         {
             const int w = 960, h = 540;
             var rt = CreateRt(w, h, "WorldGI_T2");
@@ -248,7 +280,8 @@ namespace Collection.WorldGI.Editor
             Vector3 startPos = camera.transform.position;
             Quaternion startRot = camera.transform.rotation;
 
-            settings.enabled = true;
+            bool wasEnabled = settings.enabled;
+            settings.enabled = useWorldGi;
             settings.enableFarField = true;
             settings.voxelBaseSize = 0.25f;
             settings.enableSpecularGi = true;
@@ -263,7 +296,8 @@ namespace Collection.WorldGI.Editor
                     camera.Render();
                 ReadRt(rt, readback);
                 double staticLaplacian = ComputeLaplacianEnergy(readback.GetPixels32(), w, h);
-                File.WriteAllBytes(Path.Combine(outDir, "motion_00_static.png"), readback.EncodeToPNG());
+                if (outDir != null)
+                    File.WriteAllBytes(Path.Combine(outDir, "motion_00_static.png"), readback.EncodeToPNG());
 
                 double maxFirefly = 0;
                 double sumFirefly = 0;
@@ -291,9 +325,9 @@ namespace Collection.WorldGI.Editor
                     maxLumaJump = Math.Max(maxLumaJump, Math.Abs(meanLuma - prevMeanLuma));
                     prevMeanLuma = meanLuma;
 
-                    if (f == 12)
+                    if (outDir != null && f == 12)
                         File.WriteAllBytes(Path.Combine(outDir, "motion_12_mid.png"), readback.EncodeToPNG());
-                    if (f == motionFrames)
+                    if (outDir != null && f == motionFrames)
                         File.WriteAllBytes(Path.Combine(outDir, "motion_24_end.png"), readback.EncodeToPNG());
                 }
 
@@ -308,6 +342,7 @@ namespace Collection.WorldGI.Editor
             }
             finally
             {
+                settings.enabled = wasEnabled;
                 camera.transform.position = startPos;
                 camera.transform.rotation = startRot;
                 camera.targetTexture = prev;
@@ -377,10 +412,6 @@ namespace Collection.WorldGI.Editor
         {
             public string Name;
             public double MedianFrameMs;
-            public double NearFieldGpuMs;
-            public double FarFieldGpuMs;
-            public double SsrGpuMs;
-            public double CompositeGpuMs;
         }
 
         private static List<PerfRow> Run1080pBenchmark(Camera camera, WorldGiSettings settings)
@@ -391,22 +422,13 @@ namespace Collection.WorldGI.Editor
             var prev = camera.targetTexture;
             camera.targetTexture = rt;
 
-            var nearRec = Recorder.Get("WorldGI.NearField");
-            var farRec = Recorder.Get("WorldGI.FarFieldClipmap");
-            var ssrRec = Recorder.Get("WorldGI.SpecularSSR");
-            var compRec = Recorder.Get("WorldGI.CompositeAndCapture");
-            nearRec.enabled = true;
-            farRec.enabled = true;
-            ssrRec.enabled = true;
-            compRec.enabled = true;
-
             var rows = new List<PerfRow>(4);
             try
             {
-                rows.Add(MeasureConfig("Native URP Deferred", camera, settings, rt, syncTex, false, false, false, nearRec, farRec, ssrRec, compRec));
-                rows.Add(MeasureConfig("WorldGI M1 (NearField)", camera, settings, rt, syncTex, true, false, false, nearRec, farRec, ssrRec, compRec));
-                rows.Add(MeasureConfig("WorldGI M1+M2 (Diffuse)", camera, settings, rt, syncTex, true, true, false, nearRec, farRec, ssrRec, compRec));
-                rows.Add(MeasureConfig("WorldGI M1+M2+M3 (Full)", camera, settings, rt, syncTex, true, true, true, nearRec, farRec, ssrRec, compRec));
+                rows.Add(MeasureConfig("Native URP Deferred", camera, settings, rt, syncTex, false, false, false));
+                rows.Add(MeasureConfig("WorldGI M1 (NearField)", camera, settings, rt, syncTex, true, false, false));
+                rows.Add(MeasureConfig("WorldGI M1+M2 (Diffuse)", camera, settings, rt, syncTex, true, true, false));
+                rows.Add(MeasureConfig("WorldGI M1+M2+M3 (Full)", camera, settings, rt, syncTex, true, true, true));
             }
             finally
             {
@@ -426,11 +448,7 @@ namespace Collection.WorldGI.Editor
             Texture2D syncTex,
             bool enableGi,
             bool enableFar,
-            bool enableSsr,
-            Recorder nearRec,
-            Recorder farRec,
-            Recorder ssrRec,
-            Recorder compRec)
+            bool enableSsr)
         {
             settings.enabled = enableGi;
             settings.enableFarField = enableFar;
@@ -444,7 +462,6 @@ namespace Collection.WorldGI.Editor
 
             const int samples = 45;
             double[] frameTimes = new double[samples];
-            double nearSum = 0, farSum = 0, ssrSum = 0, compSum = 0;
             var sw = new Stopwatch();
 
             for (int i = 0; i < samples; i++)
@@ -455,10 +472,6 @@ namespace Collection.WorldGI.Editor
                 sw.Stop();
                 frameTimes[i] = sw.Elapsed.TotalMilliseconds;
 
-                nearSum += nearRec.gpuElapsedNanoseconds * 1e-6;
-                farSum += farRec.gpuElapsedNanoseconds * 1e-6;
-                ssrSum += ssrRec.gpuElapsedNanoseconds * 1e-6;
-                compSum += compRec.gpuElapsedNanoseconds * 1e-6;
             }
 
             Array.Sort(frameTimes);
@@ -466,10 +479,6 @@ namespace Collection.WorldGI.Editor
             {
                 Name = name,
                 MedianFrameMs = frameTimes[samples / 2],
-                NearFieldGpuMs = nearSum / samples,
-                FarFieldGpuMs = farSum / samples,
-                SsrGpuMs = ssrSum / samples,
-                CompositeGpuMs = compSum / samples
             };
         }
 

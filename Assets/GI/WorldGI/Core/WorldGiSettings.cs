@@ -32,7 +32,7 @@ namespace Collection.WorldGI
         [Range(1, 4)] public int sliceCount = 2;
 
         [Tooltip("Steps marched along each side of a slice using the Hi-Z depth pyramid.")]
-        [Range(3, 10)] public int stepsPerSide = 6;
+        [Range(3, 10)] public int stepsPerSide = 4;
 
         [Tooltip("Assumed surface thickness in meters for visibility bitmask thin-geometry handling.")]
         [Range(0.02f, 0.5f)] public float surfaceThickness = 0.14f;
@@ -57,13 +57,16 @@ namespace Collection.WorldGI
         [Range(0.0f, 3.0f)] public float farFieldStrength = 1.0f;
 
         [Tooltip("Minimum far-field visibility after contact occlusion.")]
-        [Range(0f, 1f)] public float farOcclusionFloor = 0.35f;
+        [Range(0f, 1f)] public float farOcclusionFloor = 0.15f;
 
         [Tooltip("Diffuse albedo boost. 1 uses linear material reflectance.")]
         [Range(1f, 2f)] public float albedoBoost = 1f;
 
         [Tooltip("Gain applied to direct light injected into the voxel radiance field.")]
         [Range(0f, 3f)] public float directInjectionGain = 1f;
+
+        [Tooltip("Artistic gain for the directional reflection of direct light from polished metals onto nearby surfaces.")]
+        [Range(0f, 5f)] public float metalBounceStrength = 1f;
 
         [Tooltip("Multi-bounce energy preservation per propagation hop in the voxel clipmap.")]
         [Range(0.0f, 0.9f)] public float farBounceDecay = 0.65f;
@@ -90,7 +93,7 @@ namespace Collection.WorldGI
         [Range(0.0f, 2.0f)] public float specularStrength = 0.85f;
 
         [Tooltip("Maximum screen-space ray march steps for Hi-Z SSR.")]
-        [Range(8, 32)] public int ssrMaxSteps = 20;
+        [Range(32, 64)] public int ssrMaxSteps = 48;
 
         [Tooltip("Maximum world-space distance in meters for screen-space reflection hits.")]
         [Range(2.0f, 32.0f)] public float ssrMaxDistance = 14.0f;

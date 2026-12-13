@@ -11,15 +11,22 @@ namespace Collection.WorldGI
     internal sealed class WorldGiSsr
     {
         private static readonly int HiZDepthId = Shader.PropertyToID("_WorldGiHiZDepth");
-        private static readonly int PrevRadianceId = Shader.PropertyToID("_WorldGiPrevRadiance");
+        private static readonly int FarIrradianceId = Shader.PropertyToID("_WorldGiFarIrradiance");
+        private static readonly int OpaqueRadianceId = Shader.PropertyToID("_WorldGiCurrentRadiance");
+        private static readonly int PrevLitRadianceId = Shader.PropertyToID("_WorldGiPrevLitRadiance");
+        private static readonly int UsePrevLitId = Shader.PropertyToID("_WorldGiSsrUsePrevLit");
         private static readonly int PrevGeoId = Shader.PropertyToID("_WorldGiPrevGeo");
+        private static readonly int SpecularHistoryId = Shader.PropertyToID("_WorldGiSpecularHistory");
+        private static readonly int PrevCameraPosId = Shader.PropertyToID("_WorldGiPrevCameraPos");
         private static readonly int SpecularInputId = Shader.PropertyToID("_WorldGiSpecularInput");
         private static readonly int SpecularOutId = Shader.PropertyToID("_WorldGiSpecularOut");
 
+        private static readonly int FrameIndexId = Shader.PropertyToID("_WorldGiFrameIndex");
         private static readonly int VpId = Shader.PropertyToID("_WorldGiVP");
         private static readonly int InvVpId = Shader.PropertyToID("_WorldGiInvVP");
         private static readonly int PrevVpId = Shader.PropertyToID("_WorldGiPrevVP");
         private static readonly int PrevInvVpId = Shader.PropertyToID("_WorldGiPrevInvVP");
+        private static readonly int FullSizeId = Shader.PropertyToID("_WorldGiFullSize");
         private static readonly int HalfSizeId = Shader.PropertyToID("_WorldGiHalfSize");
         private static readonly int CameraPosId = Shader.PropertyToID("_WorldGiCameraPos");
         private static readonly int SsrParamsId = Shader.PropertyToID("_WorldGiSsrParams");
@@ -50,9 +57,10 @@ namespace Collection.WorldGI
             WorldGiCameraState state,
             WorldGiVoxelClipmap clipmap,
             bool farFieldActive,
+            bool hasFarIrradiance,
             bool isDeferred)
         {
-            if (!IsValid || state.SpecularRaw == null || state.SpecularFiltered == null)
+            if (!IsValid || state.SpecularRaw == null || state.SpecularHistory[state.WriteIndex] == null)
                 return;
 
             int halfW = Mathf.Max(1, (state.Width + 1) / 2);
@@ -70,22 +78,30 @@ namespace Collection.WorldGI
             Vector4 halfSize = new Vector4(halfW, halfH, 1.0f / halfW, 1.0f / halfH);
 
             // 1. Half-res Hi-Z SSR + Voxel Specular Fallback
+            cmd.SetComputeIntParam(ssrCompute, FrameIndexId, state.FrameIndex);
             cmd.SetComputeMatrixParam(ssrCompute, VpId, vp);
             cmd.SetComputeMatrixParam(ssrCompute, InvVpId, invVp);
             cmd.SetComputeMatrixParam(ssrCompute, PrevVpId, state.PrevViewProj);
             cmd.SetComputeMatrixParam(ssrCompute, PrevInvVpId, state.PrevInvViewProj);
+            cmd.SetComputeVectorParam(ssrCompute, FullSizeId, new Vector4(state.Width, state.Height, 1f / state.Width, 1f / state.Height));
             cmd.SetComputeVectorParam(ssrCompute, HalfSizeId, halfSize);
             cmd.SetComputeVectorParam(ssrCompute, CameraPosId, camPos);
             cmd.SetComputeVectorParam(ssrCompute, SsrParamsId, new Vector4(
-                settings.ssrMaxSteps,
+                Mathf.Clamp(settings.ssrMaxSteps, 32, 64),
                 settings.ssrMaxDistance,
                 settings.ssrMinSmoothness,
-                (state.RadianceValid && state.HistoryValid) ? 1.0f : 0.0f));
+                hasFarIrradiance ? 1f : 0f));
+            int geometryRevision = WorldGiEditNotifier.GeometryRevision;
+            bool geometryStable = state.SpecularGeometryRevision == geometryRevision;
+            bool useHistory = settings.temporalStabilization && state.HistoryValid &&
+                state.SpecularHistoryValid && geometryStable;
+            bool usePrevLit = state.HistoryValid && state.RadianceValid && state.PreviousRadiance != null && geometryStable;
             cmd.SetComputeVectorParam(ssrCompute, SsrFlagsId, new Vector4(
                 farFieldActive ? 1.0f : 0.0f,
                 settings.farSkyStrength,
                 isDeferred ? 1.0f : 0.0f,
-                state.FrameIndex));
+                useHistory ? 1f : 0f));
+            cmd.SetComputeIntParam(ssrCompute, UsePrevLitId, usePrevLit ? 1 : 0);
             cmd.SetComputeVectorParam(ssrCompute, SkyColorId, skyColor);
 
             if (farFieldActive && clipmap != null && clipmap.HasRadianceResources)
@@ -96,23 +112,23 @@ namespace Collection.WorldGI
             }
 
             cmd.SetComputeTextureParam(ssrCompute, traceKernel, HiZDepthId, state.HiZDepth);
-            cmd.SetComputeTextureParam(ssrCompute, traceKernel, PrevRadianceId, state.PreviousRadiance);
+            cmd.SetComputeTextureParam(ssrCompute, traceKernel, FarIrradianceId, state.FarIrradiance);
+            cmd.SetComputeTextureParam(ssrCompute, traceKernel, OpaqueRadianceId, state.PreviousRadiance);
+            cmd.SetComputeTextureParam(ssrCompute, traceKernel, PrevLitRadianceId, state.PreviousRadiance);
             cmd.SetComputeTextureParam(ssrCompute, traceKernel, PrevGeoId, state.TemporalGeo[state.ReadIndex]);
             cmd.SetComputeTextureParam(ssrCompute, traceKernel, SpecularOutId, state.SpecularRaw);
             cmd.DispatchCompute(ssrCompute, traceKernel, groupsX, groupsY, 1);
 
-            // 2. Roughness-Adaptive Bilateral Filter
-            cmd.SetComputeMatrixParam(ssrCompute, InvVpId, invVp);
-            cmd.SetComputeVectorParam(ssrCompute, HalfSizeId, halfSize);
-            cmd.SetComputeVectorParam(ssrCompute, SsrFlagsId, new Vector4(
-                farFieldActive ? 1.0f : 0.0f,
-                settings.farSkyStrength,
-                isDeferred ? 1.0f : 0.0f,
-                state.FrameIndex));
+            // 2. Bilateral filtering and reprojection on the reflecting surface.
+            cmd.SetComputeVectorParam(ssrCompute, PrevCameraPosId, state.PrevCameraPosition);
             cmd.SetComputeTextureParam(ssrCompute, filterKernel, HiZDepthId, state.HiZDepth);
+            cmd.SetComputeTextureParam(ssrCompute, filterKernel, PrevGeoId, state.TemporalGeo[state.ReadIndex]);
+            cmd.SetComputeTextureParam(ssrCompute, filterKernel, SpecularHistoryId, state.SpecularHistory[state.ReadIndex]);
             cmd.SetComputeTextureParam(ssrCompute, filterKernel, SpecularInputId, state.SpecularRaw);
-            cmd.SetComputeTextureParam(ssrCompute, filterKernel, SpecularOutId, state.SpecularFiltered);
+            cmd.SetComputeTextureParam(ssrCompute, filterKernel, SpecularOutId, state.SpecularHistory[state.WriteIndex]);
             cmd.DispatchCompute(ssrCompute, filterKernel, groupsX, groupsY, 1);
+            state.SpecularHistoryValid = true;
+            state.SpecularGeometryRevision = geometryRevision;
         }
     }
 }

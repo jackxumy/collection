@@ -6,7 +6,7 @@
 
 TEXTURE2D_X(_CameraNormalsTexture);
 Texture2D<float4> _WorldGiNearBounceRaw;
-Texture2D<float4> _WorldGiBentNormalRaw;
+Texture2D<float> _WorldGiHiZDepth;
 Texture2D<float4> _WorldGiHistoryBounce;
 Texture2D<float4> _WorldGiHistoryGeo;
 
@@ -20,21 +20,14 @@ SamplerState sampler_WorldGi_linear_clamp;
 float3 SampleSceneNormalCompute(float2 uv)
 {
     float4 packed = SAMPLE_TEXTURE2D_X_LOD(_CameraNormalsTexture, sampler_WorldGi_point_clamp, uv, 0);
-#if defined(_GBUFFER_NORMALS_OCT)
-    half2 remapped = half2(Unpack888ToFloat2(packed.xyz));
-    half2 oct = remapped * half(2.0) - half(1.0);
-    return normalize((float3)UnpackNormalOctQuadEncode(oct));
-#else
-    float3 n = packed.xyz;
-    float lenSq = dot(n, n);
-    return lenSq > 1e-6 ? n * rsqrt(lenSq) : float3(0.0, 1.0, 0.0);
-#endif
+    return WorldGiUnpackSceneNormal(packed.xyz);
 }
 
 float4x4 _WorldGiInvVP;
 float4x4 _WorldGiPrevVP;
 float4x4 _WorldGiPrevInvVP;
 
+float4 _WorldGiNearGrid;
 float4 _WorldGiScreenSize;     // xy = width, height; zw = 1/width, 1/height
 float4 _WorldGiTemporalParams; // x = enabled, y = maxHistoryWeight, z = clampGamma, w = historyValid
 
@@ -44,10 +37,8 @@ void TemporalStabilize(uint3 id : SV_DispatchThreadID)
     if (id.x >= (uint)_WorldGiScreenSize.x || id.y >= (uint)_WorldGiScreenSize.y)
         return;
 
-    float4 currentSample = _WorldGiNearBounceRaw.Load(int3(id.xy, 0));
-    float4 bentAndDepth = _WorldGiBentNormalRaw.Load(int3(id.xy, 0));
-    float rawDepth = bentAndDepth.a;
-
+    int2 pixel = (int2)id.xy;
+    float rawDepth = _WorldGiHiZDepth.Load(int3(pixel, 0));
     if (!WorldGiIsValidDepth(rawDepth))
     {
         _WorldGiResolvedBounceOut[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
@@ -61,47 +52,56 @@ void TemporalStabilize(uint3 id : SV_DispatchThreadID)
     float3 normalWS = SampleSceneNormalCompute(uv);
     float2 octNormal = PackNormalOctQuadEncode(normalWS);
 
-    // Compute 3x3 geometry-aware neighborhood mean & std-dev for firefly-free variance clamping.
+    // Upsample the lower-resolution gather and measure its local variance on
+    // the destination surface. Preserve full-resolution depth and normals in history.
     float4 m1 = 0.0;
     float4 m2 = 0.0;
     float wSum = 0.0;
-    int2 maxCoord = int2(_WorldGiScreenSize.xy) - 1;
-
+    float radianceWeightSum = 0.0;
+    int2 screenSize = (int2)_WorldGiScreenSize.xy;
+    int2 gridSize = (int2)_WorldGiNearGrid.xy;
+    float inverseStride = rcp(_WorldGiNearGrid.z);
+    int2 basePixel = (int2)floor((pixel - _WorldGiNearGrid.w) * inverseStride);
     [unroll]
-    for (int dy = -1; dy <= 1; dy++)
+    for (int y = 0; y < 2; y++)
     {
         [unroll]
-        for (int dx = -1; dx <= 1; dx++)
+        for (int x = 0; x < 2; x++)
         {
-            int2 nCoord = clamp(int2(id.xy) + int2(dx, dy), int2(0, 0), maxCoord);
-            float nDepth = _WorldGiBentNormalRaw.Load(int3(nCoord, 0)).a;
+            int2 tap = clamp(basePixel + int2(x, y), 0, gridSize - 1);
+            int2 source = WorldGiSourcePixel(tap, screenSize, _WorldGiNearGrid);
+            float nDepth = _WorldGiHiZDepth.Load(int3(source, 0));
             if (!WorldGiIsValidDepth(nDepth))
                 continue;
 
-            float2 nUv = (float2(nCoord) + 0.5) * _WorldGiScreenSize.zw;
+            float2 nUv = (source + 0.5) * _WorldGiScreenSize.zw;
             float3 nPosWS = WorldGiReconstructWorldPos(nUv, nDepth, _WorldGiInvVP);
             float planeDist = abs(dot(nPosWS - posWS, normalWS));
-            float w = saturate(1.0 - planeDist * 18.0);
-            if (dx == 0 && dy == 0)
-                w = 1.0;
+            float w = saturate(1.0 - planeDist * 25.0);
+            if (w <= 1e-3)
+                continue;
 
-            if (w > 1e-3)
-            {
-                float4 s = _WorldGiNearBounceRaw.Load(int3(nCoord, 0));
-                m1 += s * w;
-                m2 += (s * s) * w;
-                wSum += w;
-            }
+            float agreement = dot(SampleSceneNormalCompute(nUv), normalWS);
+            float2 spatial = max(0.20, 1.0 - abs(pixel - source) * inverseStride);
+            w *= smoothstep(0.7, 0.95, agreement) * spatial.x * spatial.y;
+            float4 sampleValue = _WorldGiNearBounceRaw.Load(int3(tap, 0));
+            // Visibility depends on coverage, while the radiance moment also
+            // discounts isolated bright emitters.
+            float radianceWeight = w * rcp(1.0 + WorldGiLuminance(sampleValue.rgb));
+            m1.rgb += sampleValue.rgb * radianceWeight;
+            m1.a += sampleValue.a * w;
+            radianceWeightSum += radianceWeight;
+            m2.rgb += sampleValue.rgb * sampleValue.rgb * radianceWeight;
+            m2.a += sampleValue.a * sampleValue.a * w;
+            wSum += w;
         }
     }
 
-    float invW = 1.0 / max(wSum, 1e-4);
-    float4 mean = m1 * invW;
-    float4 variance = max(0.0, m2 * invW - mean * mean);
-    float4 stdDev = sqrt(variance);
-
-    // Geometry-aware 3x3 plane-weighted bilateral smoothing removes 2x2 IGN stipple cleanly without blurring edges.
-    float4 preFiltered = lerp(currentSample, mean, 0.72);
+    float invW = rcp(max(wSum, 1e-5));
+    float4 inverseWeight = float4(rcp(max(radianceWeightSum, 1e-5)).xxx, invW);
+    float4 mean = wSum > 1e-5 ? m1 * inverseWeight : float4(0.0, 0.0, 0.0, 1.0);
+    float4 stdDev = sqrt(max(0.0, m2 * inverseWeight - mean * mean));
+    float4 preFiltered = mean;
     float4 resolved = preFiltered;
     float historyLen = 1.0;
 
@@ -127,15 +127,21 @@ void TemporalStabilize(uint3 id : SV_DispatchThreadID)
                 {
                     float4 historySample = _WorldGiHistoryBounce.SampleLevel(sampler_WorldGi_linear_clamp, prevUV, 0);
 
-                    // Variance-guided clamping eliminates ghosting when lighting or objects change.
-                    float gamma = _WorldGiTemporalParams.z;
+                    // Variance-guided clamping eliminates ghosting when lighting or objects change
+                    // without collapsing history on minor contact-edge visibility variance.
+                    float lumaDelta = abs(WorldGiLuminance(preFiltered.rgb - historySample.rgb));
+                    float noiseFloor = max(0.015, WorldGiLuminance(stdDev.rgb));
+                    float lumaResponse = smoothstep(1.5, 3.5, lumaDelta / noiseFloor);
+                    float visibilityResponse = smoothstep(0.24, 0.52, abs(preFiltered.a - historySample.a));
+                    float response = max(lumaResponse, visibilityResponse);
+                    float gamma = lerp(_WorldGiTemporalParams.z, min(0.85, _WorldGiTemporalParams.z), response);
                     float4 minBound = max(0.0, mean - stdDev * gamma);
                     float4 maxBound = mean + stdDev * gamma;
                     historySample = clamp(historySample, minBound, maxBound);
 
                     float prevLen = max(1.0, prevGeo.a);
                     historyLen = min(prevLen + 1.0, 24.0);
-                    float maxBlend = _WorldGiTemporalParams.y;
+                    float maxBlend = lerp(_WorldGiTemporalParams.y, min(0.30, _WorldGiTemporalParams.y), response);
                     float blend = min(maxBlend, (historyLen - 1.0) / historyLen);
 
                     resolved = lerp(preFiltered, historySample, blend);

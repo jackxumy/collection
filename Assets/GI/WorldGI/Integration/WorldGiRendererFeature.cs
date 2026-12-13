@@ -18,7 +18,6 @@ namespace Collection.WorldGI
 
         [Header("Far-Field Voxel Clipmap Shaders (M2)")]
         [SerializeField] private Shader voxelizeShader;
-        [SerializeField] private ComputeShader voxelizeChunkCompute;
         [SerializeField] private ComputeShader injectLightCompute;
         [SerializeField] private ComputeShader propagateCompute;
         [SerializeField] private ComputeShader farTraceCompute;
@@ -35,8 +34,6 @@ namespace Collection.WorldGI
         private WorldGiNearField nearField;
         private WorldGiVoxelClipmap voxelClipmap;
         private MeshVoxelSource meshVoxelSource;
-        private ChunkVoxelSource chunkVoxelSource;
-        private CompositeVoxelSource compositeVoxelSource;
         private WorldGiSsr ssr;
 
         private NearFieldPass nearFieldPass;
@@ -57,12 +54,10 @@ namespace Collection.WorldGI
             nearField = new WorldGiNearField(ssilvbCompute, temporalCompute);
             voxelClipmap = new WorldGiVoxelClipmap(injectLightCompute, propagateCompute);
             meshVoxelSource = new MeshVoxelSource(voxelizeShader);
-            chunkVoxelSource = new ChunkVoxelSource(voxelizeChunkCompute);
-            compositeVoxelSource = new CompositeVoxelSource(meshVoxelSource, chunkVoxelSource);
             ssr = new WorldGiSsr(ssrCompute);
 
             nearFieldPass = new NearFieldPass(depthAndCapture, nearField, deferredRenderer);
-            compositePass = new CompositeAndCapturePass(depthAndCapture, voxelClipmap, compositeVoxelSource, ssr, farTraceCompute, compositeMaterial, deferredRenderer);
+            compositePass = new CompositeAndCapturePass(depthAndCapture, voxelClipmap, meshVoxelSource, ssr, farTraceCompute, compositeMaterial, deferredRenderer);
             debugPass = new DebugPass(compositeMaterial);
         }
 
@@ -132,9 +127,6 @@ namespace Collection.WorldGI
             voxelClipmap = null;
             meshVoxelSource?.Dispose();
             meshVoxelSource = null;
-            chunkVoxelSource?.Dispose();
-            chunkVoxelSource = null;
-            compositeVoxelSource = null;
             ssr = null;
 
             statePool?.Dispose();
@@ -153,6 +145,8 @@ namespace Collection.WorldGI
             private readonly WorldGiNearField nearField;
             private readonly ProfilingSampler sampler = new ProfilingSampler("WorldGI.NearField");
 
+            private readonly bool deferred;
+
             private WorldGiSettings settings;
             private WorldGiCameraState state;
 
@@ -160,9 +154,7 @@ namespace Collection.WorldGI
             {
                 this.depthAndCapture = depthAndCapture;
                 this.nearField = nearField;
-                // Run right after DepthNormals prepass in both Deferred and Forward so _CameraDepthTexture
-                // and _CameraNormalsTexture contain ALL opaque geometry (Deferred Lit + ForwardOnly LtcAreaLit)
-                // before DeferredLights and ForwardOnly shading read _ScreenSpaceOcclusionTexture.
+                this.deferred = deferred;
                 renderPassEvent = RenderPassEvent.AfterRenderingPrePasses + 1;
                 ConfigureInput(ScriptableRenderPassInput.Depth | ScriptableRenderPassInput.Normal);
             }
@@ -188,12 +180,20 @@ namespace Collection.WorldGI
                     state.LightingRevision = lightingRevision;
                     state.HistoryValid = false;
                     state.RadianceValid = false;
+                    state.SpecularHistoryValid = false;
                 }
 
                 var cmd = CommandBufferPool.Get();
                 using (new ProfilingScope(cmd, sampler))
                 {
-                    depthAndCapture.BuildHiZ(cmd, state);
+                    var renderer = renderingData.cameraData.renderer;
+                    if (deferred)
+                    {
+                        // URP has not copied Deferred prepass depth to _CameraDepthTexture yet.
+                        // Unbind the depth attachment before sampling it on D3D11.
+                        CoreUtils.SetRenderTarget(cmd, renderer.cameraColorTargetHandle);
+                    }
+                    depthAndCapture.BuildHiZ(cmd, state, deferred ? renderer.cameraDepthTargetHandle : null);
                     nearField.Execute(cmd, ref renderingData.cameraData, settings, state);
 
                     // Publish stabilized visibility V through URP's native indirect AO channel (direct AO = 0).
@@ -215,6 +215,7 @@ namespace Collection.WorldGI
         private sealed class CompositeAndCapturePass : ScriptableRenderPass
         {
             private static readonly int ResolvedBounceId = Shader.PropertyToID("_WorldGiResolvedBounce");
+            private static readonly int ResolvedGeoId = Shader.PropertyToID("_WorldGiResolvedGeo");
             private static readonly int BentNormalRawId = Shader.PropertyToID("_WorldGiBentNormalRaw");
             private static readonly int ForwardAlbedoId = Shader.PropertyToID("_WorldGiForwardAlbedo");
             private static readonly int StylizeParamsId = Shader.PropertyToID("_WorldGiStylizeParams");
@@ -222,8 +223,12 @@ namespace Collection.WorldGI
             private static readonly int FarParamsId = Shader.PropertyToID("_WorldGiFarParams");
             private static readonly int SkyColorId = Shader.PropertyToID("_WorldGiSkyColor");
             private static readonly int InvVpId = Shader.PropertyToID("_WorldGiInvVP");
+            private static readonly int NearGridId = Shader.PropertyToID("_WorldGiNearGrid");
+            private static readonly int FarGridId = Shader.PropertyToID("_WorldGiFarGrid");
             private static readonly int FarScreenSizeId = Shader.PropertyToID("_WorldGiFarScreenSize");
-            private static readonly int FarIrradianceId = Shader.PropertyToID("_WorldGiFarIrradianceHalf");
+            private static readonly int FarIrradianceInId = Shader.PropertyToID("_WorldGiFarIrradianceIn");
+            private static readonly int FarIrradianceId = Shader.PropertyToID("_WorldGiFarIrradiance");
+            private static readonly int FarFilterStrideId = Shader.PropertyToID("_WorldGiFarFilterStride");
             private static readonly int HiZDepthId = Shader.PropertyToID("_WorldGiHiZDepth");
             private static readonly int LevelParamsId = Shader.PropertyToID("_WorldGiClipmapLevels");
             private static readonly int LevelOriginsId = Shader.PropertyToID("_WorldGiClipmapOrigins");
@@ -232,10 +237,11 @@ namespace Collection.WorldGI
 
             private readonly WorldGiDepthAndCapture depthAndCapture;
             private readonly WorldGiVoxelClipmap voxelClipmap;
-            private readonly CompositeVoxelSource voxelSource;
+            private readonly MeshVoxelSource voxelSource;
             private readonly WorldGiSsr ssr;
             private readonly ComputeShader farTrace;
             private readonly int farTraceKernel;
+            private readonly int farFilterKernel;
             private readonly Material compositeMaterial;
             private readonly bool deferred;
             private readonly ProfilingSampler sampler = new ProfilingSampler("WorldGI.CompositeAndCapture");
@@ -250,7 +256,7 @@ namespace Collection.WorldGI
             public CompositeAndCapturePass(
                 WorldGiDepthAndCapture depthAndCapture,
                 WorldGiVoxelClipmap voxelClipmap,
-                CompositeVoxelSource voxelSource,
+                MeshVoxelSource voxelSource,
                 WorldGiSsr ssr,
                 ComputeShader farTrace,
                 Material compositeMaterial,
@@ -263,6 +269,8 @@ namespace Collection.WorldGI
                 this.farTrace = farTrace;
                 farTraceKernel = farTrace != null && farTrace.HasKernel("TraceFarIrradiance")
                     ? farTrace.FindKernel("TraceFarIrradiance") : -1;
+                farFilterKernel = farTrace != null && farTrace.HasKernel("FilterFarIrradiance")
+                    ? farTrace.FindKernel("FilterFarIrradiance") : -1;
                 this.compositeMaterial = compositeMaterial;
                 this.deferred = deferred;
                 renderPassEvent = RenderPassEvent.AfterRenderingOpaques;
@@ -296,7 +304,6 @@ namespace Collection.WorldGI
                     {
                         using (new ProfilingScope(cmd, farFieldSampler))
                         {
-                            voxelSource.BeginFrame();
                             voxelClipmap.Update(cmd, ref renderingData, settings, voxelSource);
                         }
                     }
@@ -308,32 +315,53 @@ namespace Collection.WorldGI
                         int height = state.Height;
                         var screenSize = new Vector4(width, height, 1f / width, 1f / height);
 
+                        int farWidth = state.FarIrradiance.rt.width;
+                        int farHeight = state.FarIrradiance.rt.height;
+                        var farGrid = new Vector4(farWidth, farHeight, WorldGiCameraState.FarTraceStride, WorldGiCameraState.FarTraceStride / 2);
+                        bool useFilter = farFilterKernel >= 0 && state.FarIrradianceRaw != null;
+                        RTHandle traceTarget = useFilter ? state.FarIrradianceRaw : state.FarIrradiance;
+                        cmd.SetComputeVectorParam(farTrace, FarGridId, farGrid);
+                        cmd.SetComputeVectorParam(farTrace, NearGridId, state.NearGrid);
                         cmd.SetComputeMatrixParam(farTrace, InvVpId, invVp);
                         cmd.SetComputeVectorParam(farTrace, FarScreenSizeId, screenSize);
                         cmd.SetComputeVectorParam(farTrace, SkyColorId, settings.FarDiffuseSkyRadiance);
                         cmd.SetComputeVectorArrayParam(farTrace, LevelParamsId, voxelClipmap.LevelParams);
                         cmd.SetComputeVectorArrayParam(farTrace, LevelOriginsId, voxelClipmap.LevelOrigins);
                         voxelClipmap.BindComputeSamplingTextures(cmd, farTrace, farTraceKernel);
+                        voxelClipmap.BindSurfaceLight(cmd, farTrace, farTraceKernel);
                         cmd.SetComputeTextureParam(farTrace, farTraceKernel, HiZDepthId, state.HiZDepth);
-                        cmd.SetComputeTextureParam(farTrace, farTraceKernel, FarIrradianceId, state.FarIrradianceHalf);
-                        cmd.DispatchCompute(farTrace, farTraceKernel, (width + 15) / 16, (height + 15) / 16, 1);
+                        cmd.SetComputeTextureParam(farTrace, farTraceKernel, BentNormalRawId, state.BentNormalRaw);
+                        cmd.SetComputeTextureParam(farTrace, farTraceKernel, ResolvedGeoId, state.TemporalGeo[state.WriteIndex]);
+                        cmd.SetComputeTextureParam(farTrace, farTraceKernel, FarIrradianceId, traceTarget);
+                        cmd.DispatchCompute(farTrace, farTraceKernel, (farWidth + 7) / 8, (farHeight + 7) / 8, 1);
 
-                        cmd.SetGlobalVector(FarScreenSizeId, screenSize);
-                        cmd.SetGlobalTexture(FarIrradianceId, state.FarIrradianceHalf.nameID);
+                        if (useFilter)
+                        {
+                            // Single-pass 4-tap cross plane- & normal-preserving bilateral filter on the half-res grid.
+                            cmd.SetComputeIntParam(farTrace, FarFilterStrideId, 0);
+                            cmd.SetComputeTextureParam(farTrace, farFilterKernel, HiZDepthId, state.HiZDepth);
+                            cmd.SetComputeTextureParam(farTrace, farFilterKernel, ResolvedGeoId, state.TemporalGeo[state.WriteIndex]);
+                            cmd.SetComputeTextureParam(farTrace, farFilterKernel, FarIrradianceInId, state.FarIrradianceRaw);
+                            cmd.SetComputeTextureParam(farTrace, farFilterKernel, FarIrradianceId, state.FarIrradiance);
+                            cmd.DispatchCompute(farTrace, farFilterKernel, (farWidth + 7) / 8, (farHeight + 7) / 8, 1);
+
+                            cmd.SetGlobalVector(FarScreenSizeId, screenSize);
+                            cmd.SetGlobalVector(FarGridId, farGrid);
+                            cmd.SetGlobalTexture(FarIrradianceId, state.FarIrradiance.nameID);
+                            cmd.SetGlobalTexture(ResolvedGeoId, state.TemporalGeo[state.WriteIndex].nameID);
+                        }
+                        else
+                        {
+                            cmd.SetGlobalVector(FarScreenSizeId, screenSize);
+                            cmd.SetGlobalVector(FarGridId, farGrid);
+                            cmd.SetGlobalTexture(FarIrradianceId, state.FarIrradiance.nameID);
+                            cmd.SetGlobalTexture(ResolvedGeoId, state.TemporalGeo[state.WriteIndex].nameID);
+                        }
                     }
 
                     bool specularActive = settings.enableSpecularGi && ssr != null && ssr.IsValid &&
                                           (settings.specularStrength * settings.stylizedSpecularScale > 1e-4f ||
                                            settings.debugView == WorldGiSettings.DebugView.Specular);
-                    if (specularActive)
-                    {
-                        using (new ProfilingScope(cmd, ssrSampler))
-                        {
-                            ssr.Execute(cmd, ref renderingData.cameraData, settings, state, voxelClipmap, farFieldActive, deferred);
-                        }
-                        cmd.SetGlobalTexture(SpecularFilteredId, state.SpecularFiltered.nameID);
-                    }
-
                     bool doBounce = settings.nearBounceStrength > 1e-4f || settings.shadowTintStrength > 1e-4f ||
                                     traceFar;
                     bool hasForwardAlbedo = false;
@@ -389,13 +417,29 @@ namespace Collection.WorldGI
                         }
                     }
 
-                    // Capture post-opaque + post-bounce color as next frame's multi-bounce radiance source.
-                    depthAndCapture.CaptureOpaqueRadiance(cmd, colorTarget, state, compositeMaterial, settings.maxBounceRadiance);
+                    // Run SSR against previous frame's full lit radiance (including conductors/specular GI)
+                    // with seamless fallback to the voxel clipmap, then composite specular and capture once.
+                    if (specularActive)
+                    {
+                        using (new ProfilingScope(cmd, ssrSampler))
+                        {
+                            ssr.Execute(cmd, ref renderingData.cameraData, settings, state, voxelClipmap, farFieldActive, traceFar, deferred);
+                        }
+                        cmd.SetGlobalTexture(SpecularFilteredId, state.SpecularHistory[state.WriteIndex].nameID);
 
-                    // Restore camera color/depth targets for subsequent passes (transparents, post-processing).
-                    CoreUtils.SetRenderTarget(cmd, colorTarget, depthTarget);
-                    if (specularActive && settings.specularStrength * settings.stylizedSpecularScale > 1e-4f)
-                        CoreUtils.DrawFullScreen(cmd, compositeMaterial, shaderPassId: 3);
+                        if (settings.specularStrength * settings.stylizedSpecularScale > 1e-4f)
+                        {
+                            CoreUtils.SetRenderTarget(cmd, colorTarget, depthTarget);
+                            CoreUtils.DrawFullScreen(cmd, compositeMaterial, shaderPassId: 3);
+                        }
+                    }
+                    else
+                    {
+                        state.SpecularHistoryValid = false;
+                    }
+
+                    // Single post-opaque + post-GI + post-specular capture shared by next-frame SSILVB and SSR.
+                    depthAndCapture.CaptureOpaqueRadiance(cmd, colorTarget, state, compositeMaterial, settings.maxBounceRadiance);
                 }
 
                 context.ExecuteCommandBuffer(cmd);
@@ -450,8 +494,8 @@ namespace Collection.WorldGI
                 cmd.SetGlobalTexture(ResolvedGeoId, state.TemporalGeo[latest].nameID);
                 cmd.SetGlobalTexture(PrevRadianceId, state.PreviousRadiance.nameID);
                 cmd.SetGlobalTexture(HiZDepthId, state.HiZDepth.nameID);
-                if (state.SpecularFiltered != null)
-                    cmd.SetGlobalTexture(SpecularFilteredId, state.SpecularFiltered.nameID);
+                if (state.SpecularHistory[latest] != null)
+                    cmd.SetGlobalTexture(SpecularFilteredId, state.SpecularHistory[latest].nameID);
                 cmd.SetGlobalInt(DebugModeId, (int)settings.debugView);
 
                 CoreUtils.SetRenderTarget(cmd, renderingData.cameraData.renderer.cameraColorTargetHandle);

@@ -7,10 +7,11 @@
 TEXTURE2D(_WorldGiHiZDepth);
 float4x4 _WorldGiInvVP;
 float4 _WorldGiFarScreenSize; // full resolution size and reciprocal
+float4 _WorldGiFarGrid;       // trace size, sample stride and center pixel
 
-int2 WorldGiFarSourcePixel(int2 halfPixel)
+int2 WorldGiFarSourcePixel(int2 gridPixel)
 {
-    return min(halfPixel * 2 + 1, (int2)_WorldGiFarScreenSize.xy - 1);
+    return min(gridPixel * (int)_WorldGiFarGrid.z + (int)_WorldGiFarGrid.w, (int2)_WorldGiFarScreenSize.xy - 1);
 }
 
 float3 WorldGiFarWorldPosition(int2 pixel, float depth)

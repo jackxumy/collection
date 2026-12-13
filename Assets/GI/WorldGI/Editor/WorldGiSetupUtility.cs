@@ -19,7 +19,6 @@ namespace Collection.WorldGI.Editor
         private const string CompositePath = "Assets/GI/WorldGI/Integration/WorldGiComposite.shader";
 
         private const string VoxelizePath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiVoxelize.shader";
-        private const string VoxelizeChunkPath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiVoxelizeChunk.compute";
         private const string InjectLightPath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiInjectLight.compute";
         private const string PropagatePath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiPropagate.compute";
         private const string FarTracePath = "Assets/GI/WorldGI/FarField/Shaders/WorldGiFarTrace.compute";
@@ -83,9 +82,6 @@ namespace Collection.WorldGI.Editor
             featureSo.FindProperty("temporalCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(TemporalPath);
             featureSo.FindProperty("compositeShader").objectReferenceValue = AssetDatabase.LoadAssetAtPath<Shader>(CompositePath);
             featureSo.FindProperty("voxelizeShader").objectReferenceValue = AssetDatabase.LoadAssetAtPath<Shader>(VoxelizePath);
-            var chunkProp = featureSo.FindProperty("voxelizeChunkCompute");
-            if (chunkProp != null)
-                chunkProp.objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(VoxelizeChunkPath);
             featureSo.FindProperty("injectLightCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(InjectLightPath);
             featureSo.FindProperty("propagateCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(PropagatePath);
             featureSo.FindProperty("farTraceCompute").objectReferenceValue = AssetDatabase.LoadAssetAtPath<ComputeShader>(FarTracePath);
@@ -269,13 +265,12 @@ namespace Collection.WorldGI.Editor
             var temporal = AssetDatabase.LoadAssetAtPath<ComputeShader>(TemporalPath);
             var composite = AssetDatabase.LoadAssetAtPath<Shader>(CompositePath);
             var voxelize = AssetDatabase.LoadAssetAtPath<Shader>(VoxelizePath);
-            var voxelizeChunk = AssetDatabase.LoadAssetAtPath<ComputeShader>(VoxelizeChunkPath);
             var inject = AssetDatabase.LoadAssetAtPath<ComputeShader>(InjectLightPath);
             var propagate = AssetDatabase.LoadAssetAtPath<ComputeShader>(PropagatePath);
             var farTrace = AssetDatabase.LoadAssetAtPath<ComputeShader>(FarTracePath);
             var ssr = AssetDatabase.LoadAssetAtPath<ComputeShader>(SsrPath);
 
-            if (!hiz || !hiz.HasKernel("BuildHiZ4Mips"))
+            if (!hiz || !hiz.HasKernel("BuildHiZ4Mips") || !hiz.HasKernel("BuildHiZ4MipsFromAttachment"))
                 throw new InvalidOperationException("WorldGiHiZ.compute missing or failed to compile.");
             if (!ssilvb || !ssilvb.HasKernel("ComputeSsilvb"))
                 throw new InvalidOperationException("WorldGiSsilvb.compute missing or failed to compile.");
@@ -285,9 +280,9 @@ namespace Collection.WorldGI.Editor
                 throw new InvalidOperationException("WorldGiComposite.shader missing or unsupported.");
             if (!voxelize || !voxelize.isSupported)
                 throw new InvalidOperationException("WorldGiVoxelize.shader missing or unsupported.");
-            if (!voxelizeChunk || !voxelizeChunk.HasKernel("InjectChunkVoxels"))
-                throw new InvalidOperationException("WorldGiVoxelizeChunk.compute missing or failed to compile.");
-            if (!inject || !inject.HasKernel("ClearVoxelRegion") || !inject.HasKernel("InjectDirectLight"))
+            if (!inject || !inject.HasKernel("ClearVoxelRegion") || !inject.HasKernel("ClearVoxelRadiance6") ||
+                !inject.HasKernel("InjectDirectLight") || !inject.HasKernel("FinalizeVoxelGeometry") ||
+                !inject.HasKernel("SeedVoxelRadiance"))
                 throw new InvalidOperationException("WorldGiInjectLight.compute missing or failed to compile.");
             if (!propagate || !propagate.HasKernel("PropagateMultiBounce"))
                 throw new InvalidOperationException("WorldGiPropagate.compute missing or failed to compile.");

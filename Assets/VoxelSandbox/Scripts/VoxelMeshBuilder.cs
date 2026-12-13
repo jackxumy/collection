@@ -193,7 +193,8 @@ namespace Collection.VoxelSandbox
             else if (rotation == 2) tangent = -tangent;
             else if (rotation == 3) tangent = -(corners[1] - corners[0]).normalized;
 
-            Color baseTint = VoxelBlockCatalog.Tint(block, face, biome);
+            // Convert sRGB biome tint to linear space to match sRGB-decoded AlbedoArray (e.g. grass_block_side).
+            Color baseTint = VoxelBlockCatalog.Tint(block, face, biome).linear;
             float emitScale = VoxelBlockCatalog.EmissionStrength[bid];
 
             Vector3Int axisU = Vector3Int.RoundToInt(tangent);

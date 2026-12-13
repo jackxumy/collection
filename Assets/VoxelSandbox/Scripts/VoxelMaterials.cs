@@ -20,14 +20,12 @@ namespace Collection.VoxelSandbox
         public Material GlassMaterial { get; private set; }
         public Material WaterMaterial { get; private set; }
 
-        public Color[] AverageLinearAlbedo { get; private set; }
         public int NormalMapCount { get; private set; }
         public int SpecularMapCount { get; private set; }
 
         public void Build()
         {
             int tileCount = VoxelBlockCatalog.Textures.Length;
-            AverageLinearAlbedo = new Color[tileCount];
 
             int atlasW = VoxelBlockCatalog.AtlasColumns * VoxelBlockCatalog.Stride;
             int atlasH = VoxelBlockCatalog.AtlasRows * VoxelBlockCatalog.Stride;
@@ -50,14 +48,14 @@ namespace Collection.VoxelSandbox
                 name = "VoxelSandbox_NormalArray",
                 filterMode = FilterMode.Trilinear,
                 wrapMode = TextureWrapMode.Repeat,
-                anisoLevel = 4
+                anisoLevel = 8
             };
             SpecularArray = new Texture2DArray(64, 64, tileCount, TextureFormat.RGBA32, true, true)
             {
                 name = "VoxelSandbox_SpecularArray",
                 filterMode = FilterMode.Trilinear,
                 wrapMode = TextureWrapMode.Repeat,
-                anisoLevel = 4
+                anisoLevel = 8
             };
 
             var atlasPixels = new Color[atlasW * atlasH];
@@ -139,25 +137,13 @@ namespace Collection.VoxelSandbox
                     }
                 }
 
-                // Compute alpha-weighted linear average albedo for ChunkVoxelSource GI injection.
-                Color linSum = Color.clear;
-                float alphaWeight = 0f;
-                for (int i = 0; i < tileAlbedo.Length; i++)
-                {
-                    Color c = tileAlbedo[i];
-                    linSum += c.linear * c.a;
-                    alphaWeight += c.a;
-                }
-                AverageLinearAlbedo[t] = alphaWeight > 0.001f ? linSum / alphaWeight : Color.white;
-
                 BuildAlphaPreservingMips(AlbedoArray, t, (Color[])tileAlbedo.Clone());
-                NormalArray.SetPixels(tileNormal, t, 0);
-                SpecularArray.SetPixels(tileSpec, t, 0);
+                BuildToksvigNormalAndSpecularMips(NormalArray, SpecularArray, t, (Color[])tileNormal.Clone(), (Color[])tileSpec.Clone());
             }
 
             AlbedoArray.Apply(false, true);
-            NormalArray.Apply(true, true);
-            SpecularArray.Apply(true, true);
+            NormalArray.Apply(false, true);
+            SpecularArray.Apply(false, true);
 
             AtlasAlbedo.SetPixels(atlasPixels);
             AtlasAlbedo.Apply(false, true);
@@ -170,7 +156,6 @@ namespace Collection.VoxelSandbox
             TerrainMaterial.SetTexture("_AlbedoArray", AlbedoArray);
             TerrainMaterial.SetTexture("_NormalArray", NormalArray);
             TerrainMaterial.SetTexture("_SpecularArray", SpecularArray);
-            TerrainMaterial.SetFloat("_Glass", 0f);
 
             Shader glassShader = Shader.Find("Collection/VoxelSandbox/VoxelGlass");
             GlassMaterial = new Material(glassShader != null ? glassShader : deferredShader) { name = "VoxelSandbox_Glass" };
@@ -272,6 +257,94 @@ namespace Collection.VoxelSandbox
                     reduced[p].a = Mathf.Min(1f, reduced[p].a * hi);
 
                 pixels = reduced;
+            }
+        }
+
+        /// <summary>
+        /// Generates re-normalized normal mipmaps and bakes sub-texel normal variance into the
+        /// corresponding specular smoothness mipmaps (Toksvig pre-filtering) to eliminate tile grout
+        /// aliasing and specular sparkle at 0 GPU runtime cost.
+        /// </summary>
+        private static void BuildToksvigNormalAndSpecularMips(
+            Texture2DArray normalArray,
+            Texture2DArray specularArray,
+            int layer,
+            Color[] normalPixels,
+            Color[] specPixels)
+        {
+            for (int size = 64, mip = 0; ; size /= 2, mip++)
+            {
+                normalArray.SetPixels(normalPixels, layer, mip);
+                specularArray.SetPixels(specPixels, layer, mip);
+                if (size == 1)
+                    break;
+
+                int next = size / 2;
+                var reducedNormal = new Color[next * next];
+                var reducedSpec = new Color[next * next];
+
+                for (int y = 0; y < next; y++)
+                {
+                    for (int x = 0; x < next; x++)
+                    {
+                        Vector3 avgN = Vector3.zero;
+                        float avgAo = 0f;
+                        float avgHeight = 0f;
+                        float avgSmooth = 0f;
+                        float avgF0 = 0f;
+                        float avgPorosity = 0f;
+                        float avgEmit = 0f;
+
+                        for (int j = 0; j < 2; j++)
+                        {
+                            for (int i = 0; i < 2; i++)
+                            {
+                                int idx = x * 2 + i + (y * 2 + j) * size;
+                                Color nc = normalPixels[idx];
+                                float nx = nc.r * 2f - 1f;
+                                float ny = nc.g * 2f - 1f;
+                                float nz = Mathf.Sqrt(Mathf.Clamp01(1f - nx * nx - ny * ny));
+                                avgN.x += nx;
+                                avgN.y += ny;
+                                avgN.z += nz;
+                                avgAo += nc.b;
+                                avgHeight += nc.a;
+
+                                Color sc = specPixels[idx];
+                                avgSmooth += sc.r;
+                                avgF0 += sc.g;
+                                avgPorosity += sc.b;
+                                avgEmit += sc.a;
+                            }
+                        }
+
+                        avgN *= 0.25f;
+                        float nLen = Mathf.Clamp(avgN.magnitude, 0.001f, 1f);
+                        Vector3 unitN = avgN / nLen;
+                        reducedNormal[x + y * next] = new Color(
+                            unitN.x * 0.5f + 0.5f,
+                            unitN.y * 0.5f + 0.5f,
+                            avgAo * 0.25f,
+                            avgHeight * 0.25f);
+
+                        // Toksvig variance from shortened average normal length.
+                        float toksvigVar = Mathf.Clamp((1f - nLen) / Mathf.Max(nLen, 0.05f), 0f, 0.5f);
+                        float s = Mathf.Clamp01(avgSmooth * 0.25f);
+                        float perceptualRough = 1f - s;
+                        float rough = perceptualRough * perceptualRough;
+                        float roughNew = Mathf.Sqrt(Mathf.Clamp01(rough * rough + toksvigVar * 0.75f));
+                        float sNew = Mathf.Clamp01(1f - Mathf.Sqrt(roughNew));
+
+                        reducedSpec[x + y * next] = new Color(
+                            sNew,
+                            avgF0 * 0.25f,
+                            avgPorosity * 0.25f,
+                            avgEmit * 0.25f);
+                    }
+                }
+
+                normalPixels = reducedNormal;
+                specPixels = reducedSpec;
             }
         }
 

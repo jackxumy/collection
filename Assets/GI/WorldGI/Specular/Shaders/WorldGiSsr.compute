@@ -9,7 +9,10 @@
 TEXTURE2D_X(_CameraNormalsTexture);
 TEXTURE2D_X(_GBuffer2);
 Texture2D<float> _WorldGiHiZDepth;
-Texture2D<float4> _WorldGiPrevRadiance;
+Texture2D<float4> _WorldGiCurrentRadiance;
+Texture2D<float4> _WorldGiPrevLitRadiance;
+Texture2D<float4> _WorldGiFarIrradiance;
+Texture2D<float4> _WorldGiSpecularHistory;
 Texture2D<float4> _WorldGiPrevGeo;
 
 Texture2D<float4> _WorldGiSpecularInput;
@@ -23,58 +26,247 @@ float4x4 _WorldGiInvVP;
 float4x4 _WorldGiPrevVP;
 float4x4 _WorldGiPrevInvVP;
 
+uint _WorldGiFrameIndex;
+float4 _WorldGiFullSize;
 float4 _WorldGiHalfSize;   // xy = halfW, halfH; zw = 1/halfW, 1/halfH
+float4 _WorldGiPrevCameraPos;
 float4 _WorldGiCameraPos;  // xyz = camPosWS, w = unused
-float4 _WorldGiSsrParams;  // x = maxSteps, y = maxDist, z = minSmoothness, w = hasPrevRadiance
-float4 _WorldGiSsrFlags;   // x = hasFarField, y = farSkyStrength, z = isDeferred, w = frameIndex
+float4 _WorldGiSsrParams;  // x = maxSteps, y = maxDist, z = minSmoothness, w = has far irradiance
+float4 _WorldGiSsrFlags;   // x = hasFarField, y = farSkyStrength, z = isDeferred, w = use history
+int _WorldGiSsrUsePrevLit;
 float4 _WorldGiSkyColor;
 
-void SampleNormalAndSmoothness(float2 uv, out float3 normalWS, out float smoothness)
+// Sample the radiance of a screen-space reflection hit from the previous post-specular buffer
+// (so conductors such as gold spheres reflect their true illuminated appearance instead of black).
+// Returns false when the hit was disoccluded or geometry just changed, allowing seamless fallback to voxel GI.
+bool TrySampleSsrHitRadiance(float3 worldHit, out float3 radiance)
 {
-    float4 packed = SAMPLE_TEXTURE2D_X_LOD(_CameraNormalsTexture, sampler_WorldGi_point_clamp, uv, 0);
-#if defined(_GBUFFER_NORMALS_OCT)
-    half2 remapped = half2(Unpack888ToFloat2(packed.xyz));
-    half2 oct = remapped * half(2.0) - half(1.0);
-    normalWS = normalize((float3)UnpackNormalOctQuadEncode(oct));
-#else
-    float3 n = packed.xyz;
-    float lenSq = dot(n, n);
-    normalWS = lenSq > 1e-6 ? n * rsqrt(lenSq) : float3(0.0, 1.0, 0.0);
-#endif
-
-    smoothness = saturate(packed.a);
-    if (_WorldGiSsrFlags.z > 0.5 && smoothness < 1e-3)
-    {
-        float gSmooth = SAMPLE_TEXTURE2D_X_LOD(_GBuffer2, sampler_WorldGi_point_clamp, uv, 0).a;
-        smoothness = saturate(gSmooth);
-    }
-}
-
-bool ReprojectHitRadiance(float3 hitPosWS, float maxDistError, out float3 hitColor)
-{
-    hitColor = 0.0;
-    float2 prevUV;
-    float clipW;
-    if (!WorldGiProjectToUv(hitPosWS, _WorldGiPrevVP, prevUV, clipW))
+    radiance = 0.0;
+    if (_WorldGiSsrUsePrevLit == 0)
         return false;
 
-    float4 prevGeo = _WorldGiPrevGeo.SampleLevel(sampler_WorldGi_point_clamp, prevUV, 0);
+    float2 prevUv;
+    float clipW;
+    if (!WorldGiProjectToUv(worldHit, _WorldGiPrevVP, prevUv, clipW))
+        return false;
+
+    float4 prevGeo = _WorldGiPrevGeo.SampleLevel(sampler_WorldGi_point_clamp, prevUv, 0);
     if (!WorldGiIsValidDepth(prevGeo.b))
         return false;
 
-    float3 prevPosWS = WorldGiReconstructWorldPos(prevUV, prevGeo.b, _WorldGiPrevInvVP);
-    if (length(prevPosWS - hitPosWS) > maxDistError)
+    float3 prevPos = WorldGiReconstructWorldPos(prevUv, prevGeo.b, _WorldGiPrevInvVP);
+    float maxErr = max(0.08, length(worldHit - _WorldGiCameraPos.xyz) * 0.025);
+    if (length(prevPos - worldHit) >= maxErr)
         return false;
 
-    hitColor = _WorldGiPrevRadiance.SampleLevel(sampler_WorldGi_linear_clamp, prevUV, 0).rgb;
+    float3 prevLit = _WorldGiPrevLitRadiance.SampleLevel(sampler_WorldGi_linear_clamp, prevUv, 0).rgb;
+    radiance = WorldGiSoftClampRadiance(prevLit * 0.88, 3.0);
     return true;
+}
+
+float2 ReceiverUv(int2 halfPixel)
+{
+    return (WorldGiHalfSourcePixel(halfPixel, (int2)_WorldGiFullSize.xy) + 0.5) * _WorldGiFullSize.zw;
+}
+
+void SampleNormalAndSmoothness(float2 uv, out float3 normalWS, out float smoothness)
+{
+    float4 packed = _WorldGiSsrFlags.z > 0.5
+        ? SAMPLE_TEXTURE2D_X_LOD(_GBuffer2, sampler_WorldGi_point_clamp, uv, 0)
+        : SAMPLE_TEXTURE2D_X_LOD(_CameraNormalsTexture, sampler_WorldGi_point_clamp, uv, 0);
+    normalWS = WorldGiUnpackSceneNormal(packed.xyz);
+    smoothness = saturate(packed.a);
 }
 
 float ComputeEdgeFade(float2 uv)
 {
     float2 edge = min(uv, 1.0 - uv);
     float m = min(edge.x, edge.y);
-    return smoothstep(0.0, 0.08, m);
+    return smoothstep(0.0, 0.14, m);
+}
+
+float2 ClipToSsrUv(float4 clipPosition)
+{
+    float2 ndc = clipPosition.xy / clipPosition.w;
+#if UNITY_UV_STARTS_AT_TOP
+    ndc.y = -ndc.y;
+#endif
+    return ndc * 0.5 + 0.5;
+}
+
+float SsrDepthSeparation(float rayDepth, float sceneDepth)
+{
+#if UNITY_REVERSED_Z
+    return sceneDepth - rayDepth;
+#else
+    return rayDepth - sceneDepth;
+#endif
+}
+
+bool TraceScreenRay(float3 origin, float3 direction, float2 sourceUv, float jitter, out int2 hitPixel, out float3 hitWorldPos, out float hitQuality)
+{
+    float4 startClip = mul(_WorldGiVP, float4(origin, 1.0));
+    float4 endClip = mul(_WorldGiVP, float4(origin + direction * _WorldGiSsrParams.y, 1.0));
+    if (endClip.w < _ProjectionParams.y)
+    {
+        float visibleFraction = (startClip.w - _ProjectionParams.y) / max(startClip.w - endClip.w, 1e-5);
+        endClip = lerp(startClip, endClip, saturate(visibleFraction));
+    }
+
+    float2 start = ClipToSsrUv(startClip);
+    float2 delta = ClipToSsrUv(endClip) - start;
+    float startDepth = startClip.z / startClip.w;
+    float endDepth = endClip.z / endClip.w;
+#if !UNITY_REVERSED_Z
+    startDepth = (startDepth - UNITY_NEAR_CLIP_VALUE) / (1.0 - UNITY_NEAR_CLIP_VALUE);
+    endDepth = (endDepth - UNITY_NEAR_CLIP_VALUE) / (1.0 - UNITY_NEAR_CLIP_VALUE);
+#endif
+
+    float2 resolution = _WorldGiFullSize.xy;
+    float maxPixelTravel = max(abs(delta.x * resolution.x), abs(delta.y * resolution.y));
+    float advance = 0.005 / max(maxPixelTravel, 1.0);
+    float t = (0.12 + 0.26 * jitter) / max(maxPixelTravel, 1.0);
+    float2 inverseDelta = sign(delta) / max(abs(delta), 1e-8);
+    inverseDelta = lerp(float2(1e8, 1e8), inverseDelta, step(1e-8, abs(delta)));
+    int mip = 0;
+    const int largestMip = 3;
+
+    hitPixel = 0;
+    hitWorldPos = origin;
+    hitQuality = 0.0;
+    int maxSteps = clamp((int)_WorldGiSsrParams.x, 32, 64);
+    [loop]
+    for (int i = 0; i < maxSteps; i++)
+    {
+        float2 p = start + delta * t;
+        if (t >= 1.0 || any(p <= 0.0) || any(p >= 1.0))
+            break;
+
+        // Traverse the projected ray from cell boundary to cell boundary. Closest
+        // depth bounds the whole cell and only potential intersections descend.
+        float2 dimensions = max(1.0, floor(resolution / exp2(mip)));
+        int2 cell = (int2)floor(p * dimensions);
+        float2 boundary = (cell + step(0.0, delta)) / dimensions;
+        float2 tAxis = (boundary - start) * inverseDelta;
+        tAxis = lerp(float2(1e8, 1e8), tAxis, step(1e-8, abs(delta)));
+        float nextT = min(1.0, max(t + advance, min(tAxis.x, tAxis.y)));
+        float depthA = lerp(startDepth, endDepth, t);
+        float depthB = lerp(startDepth, endDepth, nextT);
+        float sceneDepth = _WorldGiHiZDepth.Load(int3(cell, mip));
+        bool valid = WorldGiIsValidDepth(sceneDepth);
+        bool possibleHit = valid && max(SsrDepthSeparation(depthA, sceneDepth), SsrDepthSeparation(depthB, sceneDepth)) >= 0.0;
+
+        if (possibleHit && mip > 0)
+        {
+            mip--;
+            continue;
+        }
+        if (possibleHit && any(cell != (int2)(sourceUv * resolution)))
+        {
+            float sceneEye = LinearEyeDepth(sceneDepth, _ZBufferParams);
+            float eyeA = LinearEyeDepth(depthA, _ZBufferParams);
+            float eyeB = LinearEyeDepth(depthB, _ZBufferParams);
+            float rayNear = min(eyeA, eyeB);
+            float rayFar = max(eyeA, eyeB);
+            float thickness = clamp(max(abs(eyeB - eyeA) * 1.5, sceneEye * 0.025), 0.05, 0.42);
+            float penetration = max(0.0, rayNear - sceneEye);
+            if (rayFar >= sceneEye - 0.01 && penetration < thickness)
+            {
+                float2 uv = (cell + 0.5) / resolution;
+                // Test the hit against the depth-prepass normal. A normal map on
+                // the hit material cannot make its back face become visible.
+                float3 hitNormal = WorldGiUnpackSceneNormal(
+                    SAMPLE_TEXTURE2D_X_LOD(_CameraNormalsTexture, sampler_WorldGi_point_clamp, uv, 0).xyz);
+                float3 worldHit = WorldGiReconstructWorldPos(uv, sceneDepth, _WorldGiInvVP);
+                float alongRay = dot(worldHit - origin, direction);
+                if (dot(hitNormal, direction) < 0.14 && alongRay > 0.008)
+                {
+                    hitPixel = cell;
+                    hitWorldPos = worldHit;
+                    float incidence = dot(hitNormal, direction);
+                    float stepFade = 1.0 - smoothstep((float)maxSteps * 0.78, (float)maxSteps, (float)i);
+                    float distFade = 1.0 - smoothstep(0.75, 1.0, t);
+                    hitQuality = (1.0 - smoothstep(thickness * 0.45, thickness, penetration))
+                        * (1.0 - smoothstep(-0.04, 0.14, incidence))
+                        * stepFade * distFade;
+                    return true;
+                }
+            }
+        }
+
+        t = nextT + advance;
+        mip = possibleHit ? 0 : min(mip + 1, largestMip);
+    }
+    return false;
+}
+
+// A contact plane can be visible beside a foreground object even when
+// the precise reflected point is hidden by that object. Extend only a
+// small verified patch of that plane into the occluded screen region.
+float FindContactReflection(float3 origin, float3 direction, out float3 radiance)
+{
+    radiance = 0.0;
+    float best = 0.0;
+    static const float2 offsets[4] =
+    {
+        float2(-5.0, 0.0), float2(5.0, 0.0), float2(0.0, -5.0), float2(0.0, 5.0)
+    };
+
+    static const float travels[2] = { 0.16, 0.44 };
+    [loop]
+    for (int i = 0; i < 2; i++)
+    {
+        float2 sampleUv;
+        float clipW;
+        float travel = travels[i];
+        if (!WorldGiProjectToUv(origin + direction * travel, _WorldGiVP, sampleUv, clipW))
+            continue;
+
+        [unroll]
+        for (int tap = 0; tap < 4; tap++)
+        {
+            float2 uv = sampleUv + offsets[tap] * _WorldGiFullSize.zw;
+            if (any(uv <= 0.0) || any(uv >= 1.0))
+                continue;
+            int2 pixel = (int2)(uv * _WorldGiFullSize.xy);
+            float depth = _WorldGiHiZDepth.Load(int3(pixel, 0));
+            if (!WorldGiIsValidDepth(depth))
+                continue;
+            uv = (pixel + 0.5) * _WorldGiFullSize.zw;
+
+            float3 hitNormal;
+            float hitSmoothness;
+            SampleNormalAndSmoothness(uv, hitNormal, hitSmoothness);
+            float incidence = dot(hitNormal, direction);
+            if (incidence >= -0.15)
+                continue;
+
+            float3 samplePosition = WorldGiReconstructWorldPos(uv, depth, _WorldGiInvVP);
+            float hitDistance = dot(samplePosition - origin, hitNormal) / incidence;
+            if (hitDistance < 0.010 || hitDistance > 0.55)
+                continue;
+
+            float3 planeHit = origin + direction * hitDistance;
+            float patchError = length(planeHit - samplePosition);
+            float distFade = 1.0 - smoothstep(0.32, 0.55, hitDistance);
+            float support = (1.0 - smoothstep(0.035, 0.11, patchError)) * ComputeEdgeFade(uv) * distFade;
+            float3 tapRadiance;
+            if (support > best && TrySampleSsrHitRadiance(samplePosition, tapRadiance))
+            {
+                best = support;
+                radiance = tapRadiance;
+            }
+        }
+    }
+    return 0.90 * best;
+}
+
+// Store two small unsigned values as an exactly representable half integer.
+float PackReflectionMetadata(float smoothness, float screenConfidence)
+{
+    uint smoothBits = (uint)round(saturate(smoothness) * 63.0);
+    uint confidenceBits = (uint)round(saturate(screenConfidence) * 31.0);
+    return (float)((smoothBits << 5u) | confidenceBits);
 }
 
 [numthreads(8, 8, 1)]
@@ -83,7 +275,7 @@ void TraceSsr(uint3 id : SV_DispatchThreadID)
     if (id.x >= (uint)_WorldGiHalfSize.x || id.y >= (uint)_WorldGiHalfSize.y)
         return;
 
-    float2 uv = (float2(id.xy) + 0.5) * _WorldGiHalfSize.zw;
+    float2 uv = ReceiverUv(id.xy);
     float rawDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, uv, 0);
     if (!WorldGiIsValidDepth(rawDepth))
     {
@@ -97,7 +289,17 @@ void TraceSsr(uint3 id : SV_DispatchThreadID)
 
     if (smoothness <= WORLDGI_MIN_SPECULAR_SMOOTHNESS)
     {
-        _WorldGiSpecularOut[id.xy] = 0.0;
+        // Reuse co-located far diffuse irradiance on matte surfaces instead of hard black 0.0
+        // so rough/matte textures with occasional smooth texels (e.g. sand grains) never create
+        // half-resolution salt-and-pepper noise when bilinearly filtered/upsampled.
+        float3 matteApprox = 0.0;
+        if (_WorldGiSsrParams.w > 0.5)
+        {
+            float4 irr = _WorldGiFarIrradiance.SampleLevel(sampler_WorldGi_point_clamp, uv, 0);
+            if (WorldGiIsValidDepth(irr.a))
+                matteApprox = irr.rgb;
+        }
+        _WorldGiSpecularOut[id.xy] = float4(matteApprox, -PackReflectionMetadata(smoothness, 0.0));
         return;
     }
 
@@ -106,107 +308,73 @@ void TraceSsr(uint3 id : SV_DispatchThreadID)
     float3 reflDirWS = reflect(-viewDirWS, normalWS);
     float perceptualRoughness = 1.0 - smoothness;
 
+    // Wide reflection lobes can reuse the diffuse integral when it belongs
+    // to this surface. This avoids a second traversal for very rough materials.
+    float approximate = 0.0;
+    float3 diffuseApproximation = 0.0;
+    if (_WorldGiSsrParams.w > 0.5 && smoothness < 0.50)
+    {
+        float4 irradiance = _WorldGiFarIrradiance.SampleLevel(sampler_WorldGi_point_clamp, uv, 0);
+        if (WorldGiIsValidDepth(irradiance.a))
+        {
+            float receiverEye = LinearEyeDepth(rawDepth, _ZBufferParams);
+            float sampleEye = LinearEyeDepth(irradiance.a, _ZBufferParams);
+            float depthMatch = 1.0 - smoothstep(0.012, 0.028, abs(sampleEye - receiverEye) / max(receiverEye, 0.1));
+            approximate = (1.0 - smoothstep(0.38, 0.50, smoothness)) * depthMatch;
+            diffuseApproximation = irradiance.rgb;
+        }
+    }
+    if (approximate >= 0.999)
+    {
+        _WorldGiSpecularOut[id.xy] = float4(diffuseApproximation, -PackReflectionMetadata(smoothness, 0.0));
+        return;
+    }
+
     float3 ssrColor = 0.0;
     float ssrConfidence = 0.0;
 
-    // 1. Hierarchical screen-space ray march for glossy surfaces when previous-frame radiance is available.
-    if (_WorldGiSsrParams.w > 0.5 && smoothness >= _WorldGiSsrParams.z)
+    if (smoothness >= _WorldGiSsrParams.z)
     {
-        int maxSteps = clamp((int)_WorldGiSsrParams.x, 8, 32);
-        float maxDist = _WorldGiSsrParams.y;
-        // Static spatial blue-noise dither (frame-invariant) prevents 60Hz reflection flicker on smooth metals.
-        float jitter = WorldGiIgn(float2(id.xy), 0u);
-
-        float3 rayOrigin = posWS + normalWS * 0.06;
-        float stepDist = maxDist / float(maxSteps);
-
-        // Adaptive exponential-linear march in world space projected to Hi-Z screen space.
-        float prevT = 0.0;
-        [loop]
-        for (int s = 0; s < maxSteps; s++)
+        float roughness = perceptualRoughness * perceptualRoughness;
+        // Temporally static spatial IGN eliminates frame-to-frame pixel boiling on stationary views.
+        float jitter = WorldGiIgn(float2(id.xy), 0u) * smoothstep(0.10, 0.35, roughness);
+        float nDotV = saturate(dot(normalWS, viewDirWS));
+        float3 origin = posWS + normalWS * (0.005 + 0.015 * (1.0 - nDotV));
+        int2 hitPixel;
+        float3 hitWorldPos;
+        float hitQuality;
+        if (TraceScreenRay(origin, reflDirWS, uv, jitter, hitPixel, hitWorldPos, hitQuality))
         {
-            float fracT = (float(s) + 0.25 + 0.75 * jitter) / float(maxSteps);
-            float t = maxDist * (0.25 * fracT + 0.75 * fracT * fracT);
-            float3 samplePos = rayOrigin + reflDirWS * t;
-
-            float2 sampleUV;
-            float clipW;
-            if (!WorldGiProjectToUv(samplePos, _WorldGiVP, sampleUV, clipW))
-                break;
-
-            float mip = clamp(floor(perceptualRoughness * 3.0), 0.0, 2.0);
-            float sceneDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, sampleUV, mip);
-            if (!WorldGiIsValidDepth(sceneDepth))
+            float3 hitRad;
+            if (TrySampleSsrHitRadiance(hitWorldPos, hitRad))
             {
-                prevT = t;
-                continue;
+                float2 hitUv = (hitPixel + 0.5) * _WorldGiFullSize.zw;
+                ssrColor = hitRad;
+                ssrConfidence = ComputeEdgeFade(hitUv) * hitQuality * (1.0 - approximate);
             }
-
-            float3 scenePosWS = WorldGiReconstructWorldPos(sampleUV, sceneDepth, _WorldGiInvVP);
-            float rayEyeDist = length(samplePos - _WorldGiCameraPos.xyz);
-            float sceneEyeDist = length(scenePosWS - _WorldGiCameraPos.xyz);
-
-            float thickness = max(0.08, (t - prevT) * 1.65);
-            if (rayEyeDist >= sceneEyeDist && (rayEyeDist - sceneEyeDist) < thickness)
-            {
-                // 3-step binary refinement for crisp contact reflections.
-                float lo = prevT;
-                float hi = t;
-                float2 hitUV = sampleUV;
-                float3 hitPos = scenePosWS;
-
-                [unroll]
-                for (int r = 0; r < 3; r++)
-                {
-                    float mid = 0.5 * (lo + hi);
-                    float3 midPos = rayOrigin + reflDirWS * mid;
-                    float2 midUV;
-                    float midW;
-                    if (!WorldGiProjectToUv(midPos, _WorldGiVP, midUV, midW))
-                        break;
-                    float midDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, midUV, 0);
-                    if (WorldGiIsValidDepth(midDepth))
-                    {
-                        float3 midScenePos = WorldGiReconstructWorldPos(midUV, midDepth, _WorldGiInvVP);
-                        if (length(midPos - _WorldGiCameraPos.xyz) >= length(midScenePos - _WorldGiCameraPos.xyz))
-                        {
-                            hi = mid;
-                            hitUV = midUV;
-                            hitPos = midScenePos;
-                        }
-                        else
-                        {
-                            lo = mid;
-                        }
-                    }
-                }
-
-                float3 reprojected;
-                if (ReprojectHitRadiance(hitPos, max(0.12, t * 0.12), reprojected))
-                {
-                    float edgeFade = ComputeEdgeFade(hitUV);
-                    float roughFade = saturate((smoothness - _WorldGiSsrParams.z) / max(1.0 - _WorldGiSsrParams.z, 0.2));
-                    float distFade = saturate(1.0 - hi / maxDist);
-                    ssrColor = reprojected;
-                    ssrConfidence = edgeFade * distFade * lerp(0.35, 1.0, roughFade);
-                }
-                break;
-            }
-
-            prevT = t;
+        }
+        [branch]
+        if (ssrConfidence < 0.95 && smoothness > 0.74)
+        {
+            float3 contactRadiance;
+            float contactConfidence = FindContactReflection(origin, reflDirWS, contactRadiance) * (1.0 - ssrConfidence);
+            float combinedConfidence = ssrConfidence + contactConfidence;
+            ssrColor = (ssrColor * ssrConfidence + contactRadiance * contactConfidence) / max(1e-4, combinedConfidence);
+            ssrConfidence = combinedConfidence;
         }
     }
 
     // 2. Seamless Far-Field Voxel Specular Cone Fallback (off-screen / missed / rough surfaces).
-    float3 farSpec = 0.0;
-    if (ssrConfidence < 0.99 && _WorldGiSsrFlags.x > 0.5)
+    float3 finalSpec = ssrColor;
+    if (ssrConfidence < 0.96 && _WorldGiSsrFlags.x > 0.5)
     {
         float3 sky = _WorldGiSkyColor.rgb * _WorldGiSsrFlags.y;
-        farSpec = WorldGiTraceSpecularCone(posWS, normalWS, reflDirWS, perceptualRoughness, sky);
+        float3 cone = WorldGiTraceSpecularCone(posWS, normalWS, reflDirWS, perceptualRoughness, sky,
+            WorldGiIgn(float2(id.xy), 0u));
+        float3 farSpec = lerp(cone, diffuseApproximation, approximate);
+        finalSpec = lerp(farSpec, ssrColor, smoothstep(0.0, 0.96, ssrConfidence));
     }
-
-    float3 finalSpec = lerp(farSpec, ssrColor, ssrConfidence);
-    _WorldGiSpecularOut[id.xy] = float4(max(0.0, finalSpec), smoothness);
+    _WorldGiSpecularOut[id.xy] = float4(max(0.0, finalSpec), PackReflectionMetadata(smoothness, ssrConfidence));
 }
 
 [numthreads(8, 8, 1)]
@@ -215,13 +383,22 @@ void FilterSsr(uint3 id : SV_DispatchThreadID)
     if (id.x >= (uint)_WorldGiHalfSize.x || id.y >= (uint)_WorldGiHalfSize.y)
         return;
 
-    float2 uv = (float2(id.xy) + 0.5) * _WorldGiHalfSize.zw;
+    float2 uv = ReceiverUv(id.xy);
     float centerDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, uv, 0);
     float4 center = _WorldGiSpecularInput.Load(int3(id.xy, 0));
 
-    if (!WorldGiIsValidDepth(centerDepth) || center.a <= WORLDGI_MIN_SPECULAR_SMOOTHNESS)
+    if (!WorldGiIsValidDepth(centerDepth) || center.a == 0.0)
     {
         _WorldGiSpecularOut[id.xy] = center;
+        return;
+    }
+
+    if (center.a < 0.0)
+    {
+        // This wide lobe already came from the spatially reconstructed diffuse
+        // integral on the same depth layer. Avoid filtering that sample twice.
+        float smoothness = ((uint)(-center.a) >> 5u) / 63.0;
+        _WorldGiSpecularOut[id.xy] = float4(center.rgb, smoothness);
         return;
     }
 
@@ -230,47 +407,123 @@ void FilterSsr(uint3 id : SV_DispatchThreadID)
     float centerSmooth;
     SampleNormalAndSmoothness(uv, centerNormal, centerSmooth);
 
-    // Mirror surfaces stay razor sharp; rougher surfaces get wider bilateral smoothing.
-    float roughness = 1.0 - centerSmooth;
-    float blurAmount = saturate(roughness * 1.4);
-    int2 maxCoord = int2(_WorldGiHalfSize.xy) - 1;
-
-    float3 sum = center.rgb;
-    float wSum = 1.0;
-
-    [unroll]
-    for (int dy = -1; dy <= 1; dy++)
+    // Fast 4-tap temporally-static roughness-adaptive bilateral filter:
+    // keeps sharp SSR on mirrors while smoothly diffusing rough/voxel fallback reflections
+    // with zero frame-alternating checkerboard flicker.
+    float roughness = (1.0 - centerSmooth) * (1.0 - centerSmooth);
+    float centerConfidence = ((uint)center.a & 31u) / 31.0;
+    float fallbackBoost = (1.0 - centerConfidence) * 0.85;
+    float blurAmount = lerp(0.18, 0.95, saturate(smoothstep(0.03, 0.24, roughness) + fallbackBoost));
+    int stride = (roughness > 0.07 || centerConfidence < 0.72) ? 2 : 1;
+    int2 maxCoord = (int2)_WorldGiHalfSize.xy - 1;
+    float3 sum = 0.0;
+    float wSum = 0.0;
+    float3 planeSum = 0.0;
+    float planeWSum = 0.0;
+    float boundary = 0.0;
+    float neighborMaxLuma = 0.0;
+    int supported = 0;
+    static const int2 cardOffsets[4] =
     {
-        [unroll]
-        for (int dx = -1; dx <= 1; dx++)
+        int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)
+    };
+    [unroll]
+    for (int tap = 0; tap < 4; tap++)
+    {
+        int2 offset = cardOffsets[tap] * stride;
+        int2 nCoord = clamp(int2(id.xy) + offset, 0, maxCoord);
+        if (all(nCoord == (int2)id.xy))
+            continue;
+        float4 neighbor = _WorldGiSpecularInput.Load(int3(nCoord, 0));
+        float neighborSmooth = ((uint)abs(neighbor.a) >> 5u) / 63.0;
+        float wSmooth = exp2(-5.0 * abs(centerSmooth - neighborSmooth));
+
+        float2 nUv = ReceiverUv(nCoord);
+        float nDepth = _WorldGiHiZDepth.Load(int3(WorldGiHalfSourcePixel(nCoord, (int2)_WorldGiFullSize.xy), 0));
+        if (!WorldGiIsValidDepth(nDepth))
+            continue;
+
+        float3 nPosWS = WorldGiReconstructWorldPos(nUv, nDepth, _WorldGiInvVP);
+        float planeErr = abs(dot(nPosWS - centerPosWS, centerNormal));
+        float3 nNormal;
+        float nSmooth;
+        SampleNormalAndSmoothness(nUv, nNormal, nSmooth);
+        float agreement = saturate(dot(centerNormal, nNormal));
+        float wPlane = saturate(1.0 - planeErr * lerp(45.0, 18.0, saturate(roughness * 6.0)));
+        float wNormal = exp2(-12.0 * (1.0 - agreement));
+        float geoWeight = wPlane * wNormal;
+        planeSum += neighbor.rgb * geoWeight;
+        planeWSum += geoWeight;
+
+        float weight = geoWeight * wSmooth;
+        if (weight > 0.10)
         {
-            if (dx == 0 && dy == 0)
-                continue;
+            neighborMaxLuma = max(neighborMaxLuma, WorldGiLuminance(neighbor.rgb));
+            float confidence = ((uint)abs(neighbor.a) & 31u) / 31.0;
+            boundary = max(boundary, abs(centerConfidence - confidence));
+            supported++;
+        }
+        sum += neighbor.rgb * weight;
+        wSum += weight;
+    }
 
-            int2 nCoord = clamp(int2(id.xy) + int2(dx, dy), int2(0, 0), maxCoord);
-            float2 nUv = (float2(nCoord) + 0.5) * _WorldGiHalfSize.zw;
-            float nDepth = _WorldGiHiZDepth.SampleLevel(sampler_WorldGi_point_clamp, nUv, 0);
-            if (!WorldGiIsValidDepth(nDepth))
-                continue;
-
-            float3 nPosWS = WorldGiReconstructWorldPos(nUv, nDepth, _WorldGiInvVP);
-            float planeErr = abs(dot(nPosWS - centerPosWS, centerNormal));
-            float wPlane = saturate(1.0 - planeErr * 16.0);
-
-            float3 nNormal;
-            float nSmooth;
-            SampleNormalAndSmoothness(nUv, nNormal, nSmooth);
-            float wNormal = saturate((dot(centerNormal, nNormal) - 0.85) * 6.67);
-            float wSmooth = saturate(1.0 - abs(centerSmooth - nSmooth) * 4.0);
-
-            float w = wPlane * wNormal * wSmooth * blurAmount;
-            if (w > 1e-3)
+    float luma = WorldGiLuminance(center.rgb);
+    float bound = 1.45 * neighborMaxLuma + 0.10;
+    if (supported >= 2 && luma > bound)
+        center.rgb *= bound / luma;
+    else if (supported < 2 && planeWSum > 0.5)
+    {
+        // Isolated single-texel glossy speck surrounded by coplanar matte texels (e.g. sand grains):
+        // smoothly blend with coplanar neighbors to prevent half-res sub-pixel sparkle.
+        center.rgb = lerp(center.rgb, planeSum / planeWSum, 0.72);
+    }
+    // Broaden the transition where screen-space source changes on the same surface.
+    float transition = smoothstep(0.10, 0.50, boundary) * smoothstep(0.55, 0.76, centerSmooth);
+    blurAmount = max(blurAmount, transition * 1.45);
+    float3 current = (center.rgb + sum * blurAmount) / (1.0 + wSum * blurAmount);
+    if (_WorldGiSsrFlags.w > 0.5)
+    {
+        float2 prevUv;
+        float prevW;
+        if (WorldGiProjectToUv(centerPosWS, _WorldGiPrevVP, prevUv, prevW))
+        {
+            uint2 fullSize;
+            _WorldGiPrevGeo.GetDimensions(fullSize.x, fullSize.y);
+            // Read geometry at the actual history texel, not at the projected
+            // subpixel. These can straddle a silhouette at half resolution.
+            int2 prevPixel = min((int2)(prevUv * _WorldGiHalfSize.xy), maxCoord);
+            int2 geoPixel = WorldGiHalfSourcePixel(prevPixel, (int2)fullSize);
+            float4 geo = _WorldGiPrevGeo.Load(int3(geoPixel, 0));
+            float4 history = _WorldGiSpecularHistory.Load(int3(prevPixel, 0));
+            if (WorldGiIsValidDepth(geo.b) && abs(history.a - centerSmooth) < 0.08)
             {
-                sum += _WorldGiSpecularInput.Load(int3(nCoord, 0)).rgb * w;
-                wSum += w;
+                float2 geomUv = (geoPixel + 0.5) / fullSize;
+                float3 prevPos = WorldGiReconstructWorldPos(geomUv, geo.b, _WorldGiPrevInvVP);
+                float3 delta = prevPos - centerPosWS;
+                float3 geometryNormal = WorldGiUnpackSceneNormal(
+                    SAMPLE_TEXTURE2D_X_LOD(_CameraNormalsTexture, sampler_WorldGi_point_clamp, uv, 0).xyz);
+                float3 prevNormal = UnpackNormalOctQuadEncode(geo.rg);
+                float viewDistance = length(centerPosWS - _WorldGiCameraPos.xyz);
+                float radius = clamp(viewDistance * 0.006, 0.018, 0.12);
+                if (dot(prevNormal, geometryNormal) > 0.92 &&
+                    abs(dot(delta, geometryNormal)) < radius && dot(delta, delta) < 9.0 * radius * radius)
+                {
+                    float3 viewNow = normalize(_WorldGiCameraPos.xyz - centerPosWS);
+                    float3 viewThen = normalize(_WorldGiPrevCameraPos.xyz - centerPosWS);
+                    float angularChange = length(viewNow - viewThen);
+                    float viewWeight = 1.0 - smoothstep(0.008, lerp(0.035, 0.10, saturate(roughness * 5.0)), angularChange);
+                    // Dampen temporal blending when normal-mapped bevel strongly diverges from flat geometry normal
+                    // to prevent tile grout seams from accumulating mismatched history.
+                    float bevelStability = smoothstep(0.82, 0.97, dot(centerNormal, geometryNormal));
+                    // Bound disocclusion flashes while allowing the reflected
+                    // image to move immediately during a turn.
+                    float range = lerp(0.035, 0.11, saturate(roughness * 5.0)) + 0.20 * WorldGiLuminance(current);
+                    history.rgb = clamp(history.rgb, max(0.0, current - range), current + range);
+                    current = lerp(current, history.rgb, 0.65 * viewWeight * bevelStability);
+                }
             }
         }
     }
 
-    _WorldGiSpecularOut[id.xy] = float4(sum / wSum, centerSmooth);
+    _WorldGiSpecularOut[id.xy] = float4(current, centerSmooth);
 }

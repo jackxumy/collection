@@ -82,7 +82,6 @@ namespace Collection.VoxelSandbox
         public static readonly bool[] IsAquatic = new bool[256];
         public static readonly BlockShape[] Shapes = new BlockShape[256];
         public static readonly float[] EmissionStrength = new float[256];
-        public static readonly Vector3[] EmissionColor = new Vector3[256];
         public static readonly int[,] FaceTile = new int[256, 6];
         public static readonly BlockDefinition[] DefById = new BlockDefinition[256];
 
@@ -214,22 +213,18 @@ namespace Collection.VoxelSandbox
                 if (pair.Key == Block.Glowstone)
                 {
                     EmissionStrength[id] = 8.0f;
-                    EmissionColor[id] = new Vector3(1.0f, 0.74f, 0.36f) * 10.0f;
                 }
                 else if (pair.Key == Block.SeaLantern)
                 {
                     EmissionStrength[id] = 7.5f;
-                    EmissionColor[id] = new Vector3(0.42f, 0.88f, 1.0f) * 9.5f;
                 }
                 else if (pair.Key == Block.WhiteLight)
                 {
                     EmissionStrength[id] = 10.0f;
-                    EmissionColor[id] = new Vector3(18.0f, 18.0f, 18.0f); // Strong pure-white HDR emission for vivid Cornell Box GI color bleeding
                 }
                 else if (pair.Key == Block.SeaPickle)
                 {
                     EmissionStrength[id] = 2.5f;
-                    EmissionColor[id] = new Vector3(0.58f, 0.95f, 0.58f) * 3.5f;
                 }
 
                 for (int face = 0; face < 6; face++)

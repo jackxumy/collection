@@ -14,6 +14,7 @@ namespace Collection.WorldGI
     internal sealed class WorldGiCameraState : IDisposable
     {
         public const int HiZMipCount = 4;
+        public const int FarTraceStride = 3;
 
         public Camera Camera;
         public int LastUsedFrame = -100;
@@ -22,6 +23,7 @@ namespace Collection.WorldGI
 
         public int Width;
         public int Height;
+        public Vector4 NearGrid { get; private set; }
 
         // Hi-Z depth pyramid (mip 0 = full-res raw depth, mips 1..3 downsampled).
         public RTHandle HiZDepth;
@@ -40,15 +42,19 @@ namespace Collection.WorldGI
         public readonly RTHandle[] TemporalGeo = new RTHandle[2];
         public RTHandle VisibilityTex;
 
-        // Previous-frame opaque radiance capture (RGB = soft-clamped radiance, A = valid/depth)
+        // Previous-frame full lit opaque radiance capture (post-specular, soft-clamped)
+        // shared by next-frame near-field SSILVB and screen-space reflections (so metals reflect lit).
         public RTHandle PreviousRadiance;
 
-        // Half-resolution diffuse irradiance and validity mask.
-        public RTHandle FarIrradianceHalf;
+        // Far diffuse irradiance and validity mask on a lower-frequency grid (raw + filtered).
+        public RTHandle FarIrradianceRaw;
+        public RTHandle FarIrradiance;
 
         // Half-resolution Specular GI (Hi-Z SSR + Voxel Fallback) ping-pong textures.
         public RTHandle SpecularRaw;
-        public RTHandle SpecularFiltered;
+        public readonly RTHandle[] SpecularHistory = new RTHandle[2];
+        public bool SpecularHistoryValid;
+        public int SpecularGeometryRevision;
 
         // Optional ForwardOnly albedo capture for non-GBuffer materials (e.g. LtcAreaLit)
         public RTHandle ForwardAlbedo;
@@ -80,11 +86,6 @@ namespace Collection.WorldGI
             colorDesc.autoGenerateMips = false;
             colorDesc.enableRandomWrite = true;
             colorDesc.graphicsFormat = GraphicsFormat.R16G16B16A16_SFloat;
-
-            resized |= RenderingUtils.ReAllocateIfNeeded(ref NearBounceRaw, colorDesc,
-                FilterMode.Point, TextureWrapMode.Clamp, name: "_WorldGiNearBounceRaw");
-            resized |= RenderingUtils.ReAllocateIfNeeded(ref BentNormalRaw, colorDesc,
-                FilterMode.Point, TextureWrapMode.Clamp, name: "_WorldGiBentNormalRaw");
 
             for (int i = 0; i < 2; i++)
             {
@@ -119,12 +120,32 @@ namespace Collection.WorldGI
             var halfDesc = colorDesc;
             halfDesc.width = Mathf.Max(1, (width + 1) / 2);
             halfDesc.height = Mathf.Max(1, (height + 1) / 2);
-            resized |= RenderingUtils.ReAllocateIfNeeded(ref FarIrradianceHalf, halfDesc,
-                FilterMode.Point, TextureWrapMode.Clamp, name: "_WorldGiFarIrradianceHalf");
+            // Keep contact and bounce gather at half resolution (never 1/3 or 1/4)
+            // to prevent coarse 3-4px edge wobble and blur during camera motion.
+            const int nearStride = 2;
+            var nearDesc = colorDesc;
+            nearDesc.width = (width + nearStride - 1) / nearStride;
+            nearDesc.height = (height + nearStride - 1) / nearStride;
+            NearGrid = new Vector4(nearDesc.width, nearDesc.height, nearStride, nearStride / 2);
+            resized |= RenderingUtils.ReAllocateIfNeeded(ref NearBounceRaw, nearDesc,
+                FilterMode.Point, TextureWrapMode.Clamp, name: "_WorldGiNearBounceRaw");
+            resized |= RenderingUtils.ReAllocateIfNeeded(ref BentNormalRaw, nearDesc,
+                FilterMode.Point, TextureWrapMode.Clamp, name: "_WorldGiBentNormalRaw");
+
+            var farDesc = colorDesc;
+            farDesc.width = (width + FarTraceStride - 1) / FarTraceStride;
+            farDesc.height = (height + FarTraceStride - 1) / FarTraceStride;
+            resized |= RenderingUtils.ReAllocateIfNeeded(ref FarIrradianceRaw, farDesc,
+                FilterMode.Point, TextureWrapMode.Clamp, name: "_WorldGiFarIrradianceRaw");
+            resized |= RenderingUtils.ReAllocateIfNeeded(ref FarIrradiance, farDesc,
+                FilterMode.Point, TextureWrapMode.Clamp, name: "_WorldGiFarIrradiance");
             resized |= RenderingUtils.ReAllocateIfNeeded(ref SpecularRaw, halfDesc,
                 FilterMode.Bilinear, TextureWrapMode.Clamp, name: "_WorldGiSpecularRaw");
-            resized |= RenderingUtils.ReAllocateIfNeeded(ref SpecularFiltered, halfDesc,
-                FilterMode.Bilinear, TextureWrapMode.Clamp, name: "_WorldGiSpecularFiltered");
+            for (int i = 0; i < SpecularHistory.Length; i++)
+            {
+                resized |= RenderingUtils.ReAllocateIfNeeded(ref SpecularHistory[i], halfDesc,
+                    FilterMode.Point, TextureWrapMode.Clamp, name: i == 0 ? "_WorldGiSpecular0" : "_WorldGiSpecular1");
+            }
 
             if (needForwardAlbedo)
             {
@@ -146,6 +167,7 @@ namespace Collection.WorldGI
             {
                 HistoryValid = false;
                 RadianceValid = false;
+                SpecularHistoryValid = false;
             }
 
             return resized;
@@ -168,9 +190,14 @@ namespace Collection.WorldGI
             NearBounceRaw?.Release();
             BentNormalRaw?.Release();
             VisibilityTex?.Release();
-            FarIrradianceHalf?.Release();
+            FarIrradianceRaw?.Release();
+            FarIrradiance?.Release();
             SpecularRaw?.Release();
-            SpecularFiltered?.Release();
+            for (int i = 0; i < SpecularHistory.Length; i++)
+            {
+                SpecularHistory[i]?.Release();
+                SpecularHistory[i] = null;
+            }
             PreviousRadiance?.Release();
             ForwardAlbedo?.Release();
             ForwardCaptureDepth?.Release();
@@ -185,9 +212,10 @@ namespace Collection.WorldGI
             NearBounceRaw = null;
             BentNormalRaw = null;
             VisibilityTex = null;
-            FarIrradianceHalf = null;
+            FarIrradianceRaw = null;
+            FarIrradiance = null;
             SpecularRaw = null;
-            SpecularFiltered = null;
+            SpecularHistoryValid = false;
             PreviousRadiance = null;
             ForwardAlbedo = null;
             ForwardCaptureDepth = null;

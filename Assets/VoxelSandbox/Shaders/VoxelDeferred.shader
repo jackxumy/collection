@@ -91,7 +91,8 @@ Shader "Collection/VoxelSandbox/VoxelDeferred"
             out half metallic,
             out half smoothness,
             out half occlusion,
-            out half3 emission)
+            out half3 emission,
+            bool highlight = true)
         {
             float tile = round(input.data.x);
             half4 baseTex = SAMPLE_TEXTURE2D_ARRAY(_AlbedoArray, sampler_AlbedoArray, input.uv, tile);
@@ -104,7 +105,7 @@ Shader "Collection/VoxelSandbox/VoxelDeferred"
             albedo = baseTex.rgb * input.color.rgb;
 
             // Subtle wireframe highlight on targeted block in Play mode.
-            if (_VoxelSelectedBlock.w > 0.5)
+            if (highlight && _VoxelSelectedBlock.w > 0.5)
             {
                 float3 cell = floor(input.positionWS - normalize(input.normalWS) * 0.01);
                 if (all(abs(cell - _VoxelSelectedBlock.xyz) < 0.25))
@@ -131,10 +132,21 @@ Shader "Collection/VoxelSandbox/VoxelDeferred"
             // LabPBR _s: R = perceptual smoothness, G = F0 / metal (>= 230/255 = metal), A = emission (0..1)
             half4 sTex = SAMPLE_TEXTURE2D_ARRAY(_SpecularArray, sampler_SpecularArray, input.uv, tile);
             metallic = sTex.g >= (229.5 / 255.0) ? 1.0h : 0.0h;
-            // Calibrate dry dielectric smoothness physically (LabPBR stores wet-ready R values):
-            // metals stay crisp/reflective while dry wood, dirt, stone, and leaves stay natural matte/satin.
             half rawSmooth = saturate(sTex.r);
-            smoothness = metallic > 0.5h ? rawSmooth : saturate(rawSmooth * rawSmooth * 0.78h);
+            // Dry dielectric response retains the calibrated range of glazed and polished materials.
+            smoothness = metallic > 0.5h ? rawSmooth : rawSmooth * lerp(0.65h, 1.0h, smoothstep(0.35h, 0.68h, rawSmooth));
+
+            // Gentle screen-space normal & smoothness variance damping (Toksvig mipmaps + sub-pixel
+            // microfacet roughness variance suppress both tile grout aliasing and sand-grain specular sparkle).
+            float3 normalDx = ddx(normalWS);
+            float3 normalDy = ddy(normalWS);
+            float variance = saturate(0.50 * (dot(normalDx, normalDx) + dot(normalDy, normalDy)));
+            float smoothDx = ddx(smoothness);
+            float smoothDy = ddy(smoothness);
+            float smoothVar = saturate(0.85 * (smoothDx * smoothDx + smoothDy * smoothDy));
+            float roughness = (1.0 - smoothness) * (1.0 - smoothness);
+            roughness = sqrt(saturate(roughness * roughness + min(0.65 * variance, 0.14) + min(smoothVar, 0.35)));
+            smoothness = (half)(1.0 - sqrt(roughness));
 
             // Combine LabPBR material AO with subtle geometric vertex corner AO (WorldGI SSILVB provides full near/far occlusion).
             occlusion = saturate(nTex.b * lerp(0.82h, 1.0h, input.color.a));
@@ -148,6 +160,49 @@ Shader "Collection/VoxelSandbox/VoxelDeferred"
             emission = totalEmit > 0.01h ? albedo * totalEmit : half3(0, 0, 0);
         }
         ENDHLSL
+
+        Pass
+        {
+            Name "WorldGiVoxelize"
+            Tags { "LightMode" = "WorldGiVoxelize" }
+            Cull Off
+            ZWrite Off
+            ZTest Always
+            ColorMask 0
+
+            HLSLPROGRAM
+            #pragma target 5.0
+            #pragma vertex VoxelizeVert
+            #pragma fragment VoxelizeFrag
+            #include "../../GI/WorldGI/FarField/Shaders/WorldGiVoxelRaster.hlsl"
+
+            VoxelVaryings VoxelizeVert(VoxelAttributes input)
+            {
+                VoxelVaryings output = VoxelVert(input);
+                output.positionCS = WorldGiVoxelPositionCS(output.positionWS);
+                return output;
+            }
+
+            half4 VoxelizeFrag(VoxelVaryings input) : SV_Target
+            {
+                // Discard thin cross-quad grass/flowers (data.y >= 4.0) so they do not fill 0.25m solid voxels,
+                // while keeping solid blocks, cacti, and tree canopies for physically accurate shadows and bounce.
+                if (input.data.y >= 4.0)
+                    discard;
+
+                half3 albedo, emission;
+                half alpha, metallic, smoothness, occlusion;
+                float3 shadingNormal;
+                DecodeLabPbr(input, albedo, alpha, shadingNormal, metallic, smoothness, occlusion, emission, false);
+
+                // Share the exact same PBR diffuse/specular voxelization formula as triangle meshes.
+                // Mark alpha-cutout foliage (data.y == 1) as porous so tree canopies transmit dappled sky/sunlight.
+                bool porousFoliage = (input.data.y > 0.5 && input.data.y < 1.5);
+                WorldGiWriteVoxelPbr(input.positionWS, normalize(input.normalWS), albedo, metallic, smoothness, emission, porousFoliage);
+                return 0;
+            }
+            ENDHLSL
+        }
 
         // Pass 0: URP 14 Deferred GBuffer Pass (Primary path for WorldGI!)
         Pass
@@ -198,7 +253,8 @@ Shader "Collection/VoxelSandbox/VoxelDeferred"
                 inputData.positionWS = input.positionWS;
                 inputData.normalWS = normalWS;
                 inputData.viewDirectionWS = GetWorldSpaceNormalizeViewDir(input.positionWS);
-                // Zero static baked GI: WorldGI provides 100% real-time near-field + far-field + specular GI!
+                // SampleSH stays compatible with native URP when WorldGI is disabled (T6 isolation);
+                // WorldGiSandbox sets RenderSettings.ambientIntensity = 0 so WorldGI owns 100% of indirect lighting.
                 inputData.bakedGI = SampleSH(normalWS);
                 inputData.normalizedScreenSpaceUV = GetNormalizedScreenSpaceUV(input.positionCS);
 
@@ -289,10 +345,12 @@ Shader "Collection/VoxelSandbox/VoxelDeferred"
             #pragma target 4.5
             #pragma vertex VoxelShadowVert
             #pragma fragment VoxelShadowFrag
+            #pragma multi_compile _ _CASTING_PUNCTUAL_LIGHT_SHADOW
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
 
             float3 _LightDirection;
+            float3 _LightPosition;
 
             VoxelVaryings VoxelShadowVert(VoxelAttributes input)
             {
@@ -300,13 +358,17 @@ Shader "Collection/VoxelSandbox/VoxelDeferred"
                 // Solid block backfaces (interior walls/ceilings facing away from sun) keep zero normal bias
                 // so 1-block-thick enclosed rooms never separate at wall-floor/wall-roof corners in the shadow map.
                 float3 shadowPosWS = output.positionWS;
-                if (input.data.y < 0.5 && dot(output.normalWS, _LightDirection) < 0.0)
+                float3 lightDir = _LightDirection;
+                #if defined(_CASTING_PUNCTUAL_LIGHT_SHADOW)
+                    lightDir = normalize(_LightPosition - shadowPosWS);
+                #endif
+                if (input.data.y < 0.5 && dot(output.normalWS, lightDir) < 0.0)
                 {
-                    shadowPosWS += _LightDirection * _ShadowBias.xxx;
+                    shadowPosWS += lightDir * _ShadowBias.xxx;
                 }
                 else
                 {
-                    shadowPosWS = ApplyShadowBias(shadowPosWS, output.normalWS, _LightDirection);
+                    shadowPosWS = ApplyShadowBias(shadowPosWS, output.normalWS, lightDir);
                 }
                 output.positionCS = TransformWorldToHClip(shadowPosWS);
                 #if UNITY_REVERSED_Z
@@ -319,6 +381,10 @@ Shader "Collection/VoxelSandbox/VoxelDeferred"
 
             half4 VoxelShadowFrag(VoxelVaryings input) : SV_Target
             {
+                #if defined(_CASTING_PUNCTUAL_LIGHT_SHADOW)
+                    if (input.data.z > 0.01 && all(abs(input.positionWS - _LightPosition) <= 0.501))
+                        discard;
+                #endif
                 if (input.data.y > 0.5)
                 {
                     half alpha = SAMPLE_TEXTURE2D_ARRAY(_AlbedoArray, sampler_AlbedoArray, input.uv, round(input.data.x)).a;
