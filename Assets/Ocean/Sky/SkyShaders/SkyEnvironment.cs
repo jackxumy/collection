@@ -64,6 +64,15 @@ namespace Water
         private Color clearSunColor;
         private float clearSunStrength;
         private bool refreshAmbient;
+        private double ambientUpdateAfter;
+
+        private void QueueAmbientUpdate()
+        {
+            // Keep direct sunlight live during a drag. The sheltered scene only
+            // needs a new environment probe when the controls settle.
+            refreshAmbient = true;
+            ambientUpdateAfter = Time.realtimeSinceStartupAsDouble + (weatherShelter ? 0.15 : 0.0);
+        }
         private Color sceneSolarRadiance;
         private Camera sunlightCamera;
         private float savedLightIntensity;
@@ -152,7 +161,9 @@ namespace Water
                 return;
             if (atmosphereOnly)
             {
-                if (ApplySceneAtmosphere() || refreshAmbient)
+                if (ApplySceneAtmosphere())
+                    QueueAmbientUpdate();
+                if (refreshAmbient && Time.realtimeSinceStartupAsDouble >= ambientUpdateAfter)
                 {
                     refreshAmbient = false;
                     UnityEngine.DynamicGI.UpdateEnvironment();
@@ -248,9 +259,7 @@ namespace Water
 
         private bool UsesSceneAtmosphere(Camera camera) =>
             camera != null && (camera.gameObject.scene == gameObject.scene || camera.cameraType == CameraType.SceneView) &&
-            (UnityEngine.SceneManagement.SceneManager.GetActiveScene() == gameObject.scene ||
-             (camera.gameObject == gameObject && camera.cameraType == CameraType.Game &&
-              camera.GetComponent("WorldGiSettings") != null)) &&
+            UnityEngine.SceneManagement.SceneManager.GetActiveScene() == gameObject.scene &&
             RenderSettings.skybox != null && RenderSettings.skybox.shader.name == "Sky/Procedural";
 
         private void BindSceneAtmosphere(ScriptableRenderContext context, Camera camera)
@@ -260,7 +269,7 @@ namespace Water
                 if (viewCamera == null && camera.cameraType == CameraType.Game)
                     viewCamera = camera;
                 if (ApplySceneAtmosphere())
-                    refreshAmbient = true;
+                    QueueAmbientUpdate();
                 Shader.SetGlobalFloat("_ClassroomWindowSkyReady", CapturedAtmosphere != null ? 1f : 0f);
                 if (CapturedAtmosphere != null)
                     Shader.SetGlobalTexture("_ClassroomWindowSky", CapturedAtmosphere);

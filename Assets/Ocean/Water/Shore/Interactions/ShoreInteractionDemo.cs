@@ -2,7 +2,6 @@ using System;
 using UnityEngine;
 using UnityEngine.Animations;
 using UnityEngine.Playables;
-using UnityEngine.SceneManagement;
 
 namespace Water
 {
@@ -74,13 +73,6 @@ namespace Water
         internal bool HasAutomaticRoute => hasRoute && !controlsBall;
         internal bool IsControllingBall => controlsBall;
         private Transform ControlledBody => controlsBall ? ball.transform : actor.transform;
-
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
-        private static void Install()
-        {
-            if (SceneManager.GetActiveScene().name == "SampleScene" && FindFirstObjectByType<IslandShore>() != null)
-                new GameObject("Shore Interaction Demo").AddComponent<ShoreInteractionDemo>();
-        }
 
         private void Update()
         {

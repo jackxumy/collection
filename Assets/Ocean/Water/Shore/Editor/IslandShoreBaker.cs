@@ -9,7 +9,7 @@ namespace Water
 {
     internal static class IslandShoreBaker
     {
-        private const string Root = "Assets/StylizedCoconutIsland";
+        private const string Root = "Assets/Ocean/StylizedCoconutIsland";
         private const string Prefab = Root + "/Stylized Coconut Island.prefab";
         private const string Field = Root + "/Shore/Shore Field.asset";
         private const int Resolution = 512;

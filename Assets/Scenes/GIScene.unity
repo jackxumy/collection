@@ -13136,7 +13136,7 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   timeOfDay: 0.31
   sun: {fileID: 1475031326}
-  reflectionShader: {fileID: 4800000, guid: c90b09a25a274faebab384eea9835d1f, type: 3}
+  reflectionShader: {fileID: 0}
   reflectionOcean: {fileID: 0}
   atmosphereOnly: 1
   weatherShelter: {fileID: 1475031327}

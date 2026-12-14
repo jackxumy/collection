@@ -16,6 +16,8 @@ public sealed class ClassroomLighting : MonoBehaviour
     static readonly int Night = Shader.PropertyToID("_ClassroomNight");
     static readonly int Emission = Shader.PropertyToID("_EmissionColor");
     MaterialPropertyBlock properties;
+    Color lastGlow;
+    Renderer lastShade;
     float initialPendants, initialBoard, initialHall;
 
     Vector2 initialSize;
@@ -37,6 +39,7 @@ public sealed class ClassroomLighting : MonoBehaviour
 
     void OnEnable()
     {
+        lastShade = null;
         RenderPipelineManager.beginCameraRendering += BeginCamera;
         RenderPipelineManager.endCameraRendering += EndCamera;
     }
@@ -61,9 +64,14 @@ public sealed class ClassroomLighting : MonoBehaviour
             properties ??= new MaterialPropertyBlock();
             Color glow = board.isActiveAndEnabled
                 ? board.Tint.linear * (board.PointEquivalentIntensity * 2.6f) : Color.black;
-            boardShade.GetPropertyBlock(properties, 0);
-            properties.SetVector(Emission, new Vector4(glow.r, glow.g, glow.b, 1f));
-            boardShade.SetPropertyBlock(properties, 0);
+            if (lastShade != boardShade || lastGlow != glow)
+            {
+                boardShade.GetPropertyBlock(properties, 0);
+                properties.SetVector(Emission, new Vector4(glow.r, glow.g, glow.b, 1f));
+                boardShade.SetPropertyBlock(properties, 0);
+                lastGlow = glow;
+                lastShade = boardShade;
+            }
         }
         // Fade the daytime bake through twilight. Below the horizon only a cool night fill remains.
         float elevation = -sun.transform.forward.y;

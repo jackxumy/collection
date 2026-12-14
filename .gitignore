@@ -26,6 +26,7 @@
 *.csproj
 *.sln
 *.meta
+!/Assets/Ocean/Water/Shore/Interactions/ShoreInteractionDemo.cs.meta
 !/Assets/GI.meta
 !/Assets/GI/ClassRoom.meta
 !/Assets/GI/ClassRoom/**/*.meta
@@ -34,8 +35,8 @@
 !/Assets/GI/LtcAreaLighting.meta
 !/Assets/GI/LtcAreaLighting/**/*.meta
 !/Assets/Scenes/GIScene.unity.meta
-!/Assets/Scenes/GIScene.meta
-!/Assets/Scenes/GIScene/**/*.meta
+!/Assets/GI/GIScene.meta
+!/Assets/GI/GIScene/**/*.meta
 !/Assets/Ocean/Sky/SkyShaders/ProceduralSky.mat.meta
 !/Assets/Ocean/Sky/SkyShaders/ProceduralSky.shader.meta
 !/Assets/Ocean/Sky/SkyShaders/SkyEnvironment.cs.meta
@@ -62,7 +63,3 @@ Desktop.ini
 !/Assets/GI/EnhancedGI/**/*.meta
 !/Assets/Settings/URP-EnhancedGI-Forward.asset.meta
 !/Assets/Settings/URP-EnhancedGI-Deferred.asset.meta
-
-# Keep the WorldGI far-field compute reference stable.
-!/Assets/GI/WorldGI/FarField/Shaders/WorldGiFarTrace.compute.meta
-!/Assets/GI/WorldGI/FarField/Shaders/WorldGiFarTraceSampling.hlsl.meta

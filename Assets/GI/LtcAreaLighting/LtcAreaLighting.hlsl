@@ -50,8 +50,8 @@ float LtcCosinePolygon(float3 vertices[4], float3x3 inverseLobe)
 
 float3 LtcDirectLight(InputData inputData, SurfaceData surface)
 {
-    float3 normal = normalize(inputData.normalWS);
-    float3 view = normalize(inputData.viewDirectionWS);
+    float3 normal = SafeNormalize((float3)inputData.normalWS);
+    float3 view = SafeNormalize((float3)inputData.viewDirectionWS);
     float nDotV = saturate(dot(normal, view));
     float3 tangent = view - normal * dot(normal, view);
     if (dot(tangent, tangent) < 1e-7)
@@ -61,7 +61,16 @@ float3 LtcDirectLight(InputData inputData, SurfaceData surface)
 
     BRDFData brdf;
     InitializeBRDFData(surface, brdf);
-    float2 uv = (float2(brdf.perceptualRoughness, sqrt(1.0 - nDotV)) * 63.0 + 0.5) / 64.0;
+    // Filter the GGX lobe before the LUT lookup. Thin bevels can span many
+    // reflection directions in one pixel, especially at grazing angles.
+    float3 dx = ddx(normal);
+    float3 dy = ddy(normal);
+    float variance = dot(dx, dx) + dot(dy, dy);
+    float grazing = 1.0 - nDotV;
+    float alpha2 = brdf.roughness2 + min(0.22, 0.45 * variance);
+    float filteredRoughness = sqrt(sqrt(saturate(alpha2)));
+    filteredRoughness = max(filteredRoughness, 0.38 * grazing * grazing);
+    float2 uv = (float2(filteredRoughness, sqrt(1.0 - nDotV)) * 63.0 + 0.5) / 64.0;
     float4 fit = SAMPLE_TEXTURE2D_LOD(_LtcMatrix, sampler_LtcMatrix, uv, 0);
     float2 amplitude = SAMPLE_TEXTURE2D_LOD(_LtcAmplitude, sampler_LtcMatrix, uv, 0).rg;
     float d = exp(fit.y);
@@ -82,6 +91,12 @@ float3 LtcDirectLight(InputData inputData, SurfaceData surface)
         float3 right = _LtcRight[i].xyz;
         float3 up = _LtcUp[i].xyz;
         if (dot(cross(right, up), offset) >= 0.0)
+            continue;
+
+        // An emitter entirely below the receiver cannot contribute even
+        // if the transformed specular lobe crosses its own horizon.
+        float top = dot(normal, offset) + abs(dot(normal, right)) + abs(dot(normal, up));
+        if (top <= 0.0)
             continue;
 
         float3 vertices[4];

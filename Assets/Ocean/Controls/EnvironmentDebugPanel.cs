@@ -164,7 +164,7 @@ namespace Water
 
         // An already-open editor scene may not contain newly serialized components.
         // Install the runtime UI from the loaded targets as well as supporting the
-        // component saved in SampleScene. Never create a second panel.
+        // component saved in the scene. Never create a second panel.
         internal static EnvironmentDebugPanel EnsureForScene()
         {
             var existing = FindFirstObjectByType<EnvironmentDebugPanel>();
