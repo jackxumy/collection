@@ -174,7 +174,7 @@ float SwellCrestFocus(float2 source,float depth,float footprint)
     return 2.8*ridge*(1-exp(-18*depth*curvature))*smoothstep(.04,.3,min(l.y,min(m.y,r.y)));
 }
 
-float3 WaveSunlight(float3 receiver, bool excessOnly, out float3 towardsEntry)
+float3 WaveSunlight(float3 receiver, float receiverShadow, out float3 towardsEntry)
 {
     towardsEntry = float3(0,1,0);
     if (_IslandSolutionReady < .5 || _VoxelSunDirection.y <= 0 || _VoxelDaylight <= .03) return 0;
@@ -208,28 +208,21 @@ float3 WaveSunlight(float3 receiver, bool excessOnly, out float3 towardsEntry)
     // A flat surface has unit area and produces no caustic highlight.
     // Bound the single-ray estimate at folds and fade unresolved inverse hits.
     float focus = rcp(max(.25,area));
-    if (excessOnly) focus = max(0,focus-1);
     float confidence = saturate(1-length(hit-receiver.xz)/(2*stepSize));
-    // Keep the FFT ray density and its inverse-hit confidence intact.
-    // The broad crest projects independently of the short-wave ray jitter.
-    focus = focus*confidence + SwellCrestFocus(swellEntry,depth,stepSize);
+    // A missed inverse ray is not an occluder. Retain a diffuse fraction
+    // of the unfocused beam, still subject to shadow and absorption below.
+    focus = lerp(.32,focus,confidence) + SwellCrestFocus(swellEntry,depth,stepSize);
     // Floating foam scatters the entering sunlight diffusely, so the bed
     // beneath a foam patch loses its focused caustic and is dimmed.
     float foam = 0.0;
     [branch] if (_OceanFoamSettings.x > 0.5)
         foam = SAMPLE_TEXTURE2D_LOD(_IslandFoam,sampler_Island_Linear_Clamp,sourceUV,0).x;
-    float visibility = CloudSunVisibility(entry) * FogSceneSunVisibility(entry)
+    float visibility = CloudSunVisibility(entry) * min(receiverShadow,FogSceneSunVisibility(entry,true))
         * (1 - .7*smoothstep(.05,.9,foam));
     if (_WorldFogLayer.z > 0)
         visibility *= exp(-min(20.0,FogSunOpticalDepth(entry.y,_VoxelSunDirection.y)));
     return _VoxelSunColor * (focus*incident*visibility*smoothstep(0,.12,wet.y)
         * (1-smoothstep(16,24,depth))) * exp(-path*WaterExtinction(float3(.28,.12,.075)));
-}
-
-float3 WaveSunlight(float3 receiver, bool excessOnly)
-{
-    float3 direction;
-    return WaveSunlight(receiver,excessOnly,direction);
 }
 
 bool SceneReceiver(float2 uv, out float3 world)
@@ -262,12 +255,15 @@ float3 SubmergedObjectLight(float3 opaque, float3 receiver, float3 normal)
     float wet = smoothstep(0,max(.035,fwidth(depth)),depth);
     if (wet <= 0) return opaque;
     float3 direction;
-    float3 direct = WaveSunlight(receiver,false,direction);
-    float shadow = FogSceneSunVisibility(receiver + normal*.035);
+    float shadow = FogSceneSunVisibility(receiver + normal*.035,true);
+    float3 direct = WaveSunlight(receiver,shadow,direction);
     float3 airSun = _VoxelSunColor * saturate(dot(normal,_VoxelSunDirection)) * shadow;
     float3 ambient = max(.045, float3(unity_SHAr.w,unity_SHAg.w,unity_SHAb.w));
-    float3 underwater = ambient * exp(-max(0,depth)*WaterExtinction(float3(.16,.075,.04)))
-        + direct * shadow * saturate(dot(normal,direction)) / max(.15,direction.y);
+    // Diffuse skylight survives in the reef shadow. The incident beam is
+    // already shadowed at entry, so don't multiply two penumbras together.
+    float3 skyFill = float3(.052,.115,.14)*_VoxelDaylight*(.65+.35*saturate(normal.y));
+    float3 underwater = (ambient + skyFill) * exp(-max(0,depth)*WaterExtinction(float3(.16,.075,.04)))
+        + direct * saturate(dot(normal,direction)) / max(.15,direction.y);
     float3 ratio = min(4,underwater/max(.02,ambient+airSun));
     return opaque * lerp(1,ratio,wet);
 }
@@ -310,15 +306,57 @@ float3 IslandWaterBody(float3 openBody, float3 position, float3 view, float3 nor
     return lerp(openBody,lerp(openBody,lit,transmission),shore.coverage);
 }
 
+float _UnderwaterBeams;
+
+// Single scattering along the submerged segment. Project each sample back
+// to the mean interface along the refracted sun, independently of the camera.
+float3 WaterBeams(float3 origin,float3 ray,float path,float3 extinction)
+{
+    if (_UnderwaterBeams <= 0 || _VoxelSunDirection.y <= 0 || path <= .001) return 0;
+    float3 sun = SkyApparentSunDirection(_VoxelSunDirection,_OceanOptics.x);
+    float3 light = -refract(-sun,float3(0,1,0),1.0/1.333);
+    float phase = .75 * pow(max(.25,1.25-dot(ray,light)),-1.5);
+    float limit = min(path, min(32.0,5.0/extinction.b));
+    float3 sum = 0;
+    float start = 0;
+    [loop] for (int i=0;i<24;i++)
+    {
+        float end = min(limit,start+.38+.084*start);
+        float t = .5*(start+end);
+        float3 p = origin+ray*t;
+        float travel = max(0,_OceanOptics.x-p.y)/max(.5,light.y);
+        float3 entry = p+light*travel;
+        float visibility = CloudSunVisibility(entry)*FogSceneSunVisibility(entry);
+        // Horizontal FFT compression approximates broad convergence at crests.
+        // Filter short waves over the march interval to avoid thin alias bands.
+        float gain = 1;
+        if (_OceanFFTInvLengths.w > 0)
+        {
+            float2 strain = SAMPLE_TEXTURE2D_LOD(_OceanFFTSlopes0,sampler_OceanFFTSlopes0,
+                entry.xz*_OceanFFTInvLengths.x,0).zw;
+            strain += SAMPLE_TEXTURE2D_LOD(_OceanFFTSlopes1,sampler_OceanFFTSlopes0,
+                entry.xz*_OceanFFTInvLengths.y,log2(2+3*(end-start))).zw;
+            float focus = saturate(.15-4*(strain.x+strain.y));
+            gain = lerp(1,.12+5*focus*focus,smoothstep(0,2,travel));
+        }
+        sum += (end-start)*visibility*gain*exp(-t*extinction
+            -travel*WaterExtinction(float3(.28,.12,.075)));
+        start = end;
+        if (end >= limit) break;
+    }
+    float3 scattering = lerp(float3(.002,.0045,.0055),float3(.06,.055,.045),_OceanBodyColor.a);
+    return sum*scattering*_VoxelSunColor*(_UnderwaterBeams*phase*saturate(sun.y*3));
+}
+
 float3 WaterPathColor(float3 background,float3 origin,float3 ray,float path)
 {
-    float3 transmission = exp(-path*WaterExtinction(float3(.19,.095,.065)));
+    float3 extinction = WaterExtinction(float3(.19,.095,.065));
+    float3 transmission = exp(-path*extinction);
     // Retain the original submerged daylight response of the clear-water preset.
     float3 water = _OceanBodyColor.rgb;
     float3 scatter = (water + (1-_OceanBodyColor.a)*saturate(water/ClearWaterColor)*(float3(.015,.125,.158)-ClearWaterColor))
         * (.22+.78*_VoxelDaylight);
-    scatter += lerp(float3(.018,.047,.058),water*.36,_OceanBodyColor.a) * WaveSunlight(origin+ray*min(.5*path,8.0),false);
-    return lerp(scatter,background,transmission);
+    return lerp(scatter,background,transmission)+WaterBeams(origin,ray,path,extinction);
 }
 
 half4 OceanUnderwater(float2 uv,float3 origin,float3 ray,float3 surface,bool hasSurface)

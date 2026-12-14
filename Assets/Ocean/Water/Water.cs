@@ -119,6 +119,7 @@ namespace Water
             public bool horizonFade;
             public Color scatter;
             public float suspendedSediment;
+            public float underwaterBeams;
             public Color bodyColor; // sRGB, as displayed in the controls.
         }
 
@@ -127,6 +128,7 @@ namespace Water
         [SerializeField, ColorUsage(false), InspectorName("海水颜色")]
         private Color bodyColor = LowSedimentColor;
         [SerializeField, Range(0f,1f), InspectorName("悬沙浓度")] private float suspendedSediment;
+        [SerializeField, Range(0f,3f), InspectorName("水下光束")] private float underwaterBeams = 1f;
 
         public SurfaceSettings GetSurfaceSettings()
         {
@@ -148,6 +150,7 @@ namespace Water
                 haze = Read("_HazeDensity"), horizonFade = Read("_HorizonFade") > 0.5f,
                 bodyColor = this.bodyColor,
                 suspendedSediment = this.suspendedSediment,
+                underwaterBeams = this.underwaterBeams,
                 scatter = new Color(scatter.x, scatter.y, scatter.z, 1)
             };
         }
@@ -185,6 +188,7 @@ namespace Water
         private void BindWaterColor()
         {
             Color linear = bodyColor.linear;
+            Shader.SetGlobalFloat("_UnderwaterBeams", underwaterBeams);
             Shader.SetGlobalVector("_OceanBodyColor",new Vector4(linear.r,linear.g,linear.b,suspendedSediment));
         }
 
@@ -203,6 +207,7 @@ namespace Water
             properties.SetFloat("_HorizonFade", settings.horizonFade ? 1f : 0f);
             if (settings.bodyColor.a > 0f) bodyColor = settings.bodyColor;
             suspendedSediment = Mathf.Clamp01(settings.suspendedSediment);
+            underwaterBeams = Mathf.Clamp(settings.underwaterBeams, 0f, 3f);
             BindWaterColor();
             properties.SetVector("_ScatterColor", new Vector4(settings.scatter.r, settings.scatter.g, settings.scatter.b, 0));
             meshRenderer.SetPropertyBlock(properties);

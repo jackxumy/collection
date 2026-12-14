@@ -456,6 +456,7 @@ namespace Water
                 }
                 GUILayout.EndHorizontal();
                 Slider("悬沙浓度", ref surface.suspendedSediment, 0f, 1f);
+                Slider("水下光束", ref surface.underwaterBeams, 0f, 3f);
                 RgbSlider("R", ref surface.bodyColor.r);
                 RgbSlider("G", ref surface.bodyColor.g);
                 RgbSlider("B", ref surface.bodyColor.b);

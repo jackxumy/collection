@@ -9,7 +9,7 @@
     int _FogSceneShadowCascades;
 #endif
 
-float FogSceneSunVisibility(float3 position)
+float FogSceneSunVisibility(float3 position, bool filterReceiver)
 {
     #if defined(FOG_SCENE_SHADOWS)
         [branch] if (_FogSceneShadowCascades == 0 || _MainLightShadowParams.x <= 0.0) return 1.0;
@@ -19,11 +19,22 @@ float FogSceneSunVisibility(float3 position)
         [branch] if (cascade >= _FogSceneShadowCascades) return 1.0;
         float4 coord = float4(mul(_MainLightWorldToShadow[cascade], float4(position, 1.0)).xyz, 0.0);
         [branch] if (BEYOND_SHADOW_FAR(coord)) return 1.0;
-        float visibility = SAMPLE_TEXTURE2D_SHADOW(_MainLightShadowmapTexture, sampler_LinearClampCompare, coord.xyz);
+        float visibility;
+        if (filterReceiver && _MainLightShadowmapSize.z > 0)
+            visibility = SampleShadowmapFilteredMediumQuality(
+                TEXTURE2D_SHADOW_ARGS(_MainLightShadowmapTexture, sampler_LinearClampCompare),
+                coord, GetMainLightShadowSamplingData());
+        else
+            visibility = SAMPLE_TEXTURE2D_SHADOW(_MainLightShadowmapTexture, sampler_LinearClampCompare, coord.xyz);
         return lerp(1.0, visibility, (1.0 - fade) * _MainLightShadowParams.x);
     #else
         return 1.0;
     #endif
+}
+
+float FogSceneSunVisibility(float3 position)
+{
+    return FogSceneSunVisibility(position, false);
 }
 
 // Filter comparison results over the length actually occupied by fog, so
