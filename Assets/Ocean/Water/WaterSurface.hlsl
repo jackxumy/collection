@@ -1,5 +1,6 @@
 #ifndef WATER_SURFACE_INCLUDED
 #define WATER_SURFACE_INCLUDED
+#define OCEAN_VOLUME_LOD
 
 #include "../Sky/SkyShaders/SkyRadiance.hlsl"
 #include "../Sky/Clouds/CloudShadowSampling.hlsl"
@@ -68,11 +69,11 @@ float OceanSpectrumFootprint(inout float2 dx, inout float2 dy, float angularScal
     return max(majorWidth * 0.40, min(majorWidth, max(abs(minorWidth), limit) * 1.5));
 }
 
-#define OCEAN_FFT_CASCADE(index, uv, weight, footprintScale) \
+#define OCEAN_FFT_CASCADE(index, frequency, weight, footprintScale) \
 { \
-    float2 sampleUV = uv; \
-    float2 footprintX = ddx(sampleUV) * (footprintScale); \
-    float2 footprintY = ddy(sampleUV) * (footprintScale); \
+    float2 sampleUV = rest * (frequency); \
+    float2 footprintX = restDx * (frequency) * (footprintScale); \
+    float2 footprintY = restDy * (frequency) * (footprintScale); \
     float footprint = OceanSpectrumFootprint(footprintX, footprintY, angularScale, pixelWidth); \
     float4 slopes = SAMPLE_TEXTURE2D_GRAD(_OceanFFTSlopes##index, sampler_OceanFFTSlopes0, sampleUV, footprintX, footprintY); \
     float4 moments = SAMPLE_TEXTURE2D_GRAD(_OceanFFTExtra##index, sampler_OceanFFTSlopes0, sampleUV, footprintX, footprintY); \
@@ -102,22 +103,46 @@ float OceanSpectrumFootprint(inout float2 dx, inout float2 dy, float angularScal
     lostVariance += (variance.x + variance.y) * (weight) * (weight); \
 }
 
-SeaSample evaluateSeaPixel(float2 rest, float3 position, float3 viewRay, float pixelWidth)
+SeaSample evaluateSeaPixel(float2 rest, float3 position, float3 viewRay, float distanceToEye,
+    out float pixelWidth, out float2 waterDx, out float2 waterDy)
 {
     float3 tangentX = float3(1, 0, 0);
     float3 tangentZ = float3(0, 0, 1);
     float height = 0.0;
     float lostVariance = 0.0;
-    float angularWidth = max(length(ddx(viewRay)), length(ddy(viewRay)));
+    float3 rayDx = ddx(viewRay), rayDy = ddy(viewRay);
+    float angularWidth = max(length(rayDx), length(rayDy));
+    float2 restDx = ddx(rest), restDy = ddy(rest);
+    waterDx = ddx(position.xz);
+    waterDy = ddy(position.xz);
+    float weight = _IslandSolutionReady > .5 ?
+        1-smoothstep(.43,.49,length(IslandSimulationUV(position.xz)-.5)) : 0;
+    float3 wave = 0;
+    [branch] if (weight > 0)
+    {
+        // Intersect adjacent camera rays with the smooth wave tangent plane.
+        // Mesh derivatives otherwise jump at each diagonal on steep breakers.
+        wave = ResolvedIslandWave(position.xz);
+        float3 n = normalize(float3(-wave.y,1,-wave.z));
+        float incidence = dot(viewRay,n);
+        float inv = (incidence > 0 ? 1.0 : -1.0) / max(.08,abs(incidence));
+        float2 dx = distanceToEye * (rayDx.xz - viewRay.xz * (dot(rayDx,n)*inv));
+        float2 dy = distanceToEye * (rayDy.xz - viewRay.xz * (dot(rayDy,n)*inv));
+        waterDx = lerp(waterDx,dx,weight);
+        waterDy = lerp(waterDy,dy,weight);
+        restDx = lerp(restDx,dx,weight);
+        restDy = lerp(restDy,dy,weight);
+    }
+    pixelWidth = max(length(restDx),length(restDy));
     float angularScale = 0.002 / max(angularWidth, 1e-5);
     float enabled = _OceanFFTInvLengths.w;
     float3 uvScale = _OceanFFTInvLengths.xyz;
-    OCEAN_FFT_CASCADE(0, rest * uvScale.x, enabled, 1.0)
-    OCEAN_FFT_CASCADE(1, rest * uvScale.y, enabled, 1.0)
+    OCEAN_FFT_CASCADE(0, uvScale.x, enabled, 1.0)
+    OCEAN_FFT_CASCADE(1, uvScale.y, enabled, 1.0)
     float3 longerTangentX = tangentX;
     float3 longerTangentZ = tangentZ;
     // Give the shortest waves a wider footprint so their normals do not alias into glints.
-    OCEAN_FFT_CASCADE(2, rest * uvScale.z, enabled * _CapillaryStrength, 1.6)
+    OCEAN_FFT_CASCADE(2, uvScale.z, enabled * _CapillaryStrength, 1.6)
     // Folding of the resolved gravity waves. Capillaries do not break.
     float jacobian = longerTangentX.x * longerTangentZ.z - longerTangentX.z * longerTangentZ.x;
 
@@ -134,17 +159,13 @@ SeaSample evaluateSeaPixel(float2 rest, float3 position, float3 viewRay, float p
     float3 reflectionTangentX = lerp(longerTangentX, tangentX, 0.30);
     float3 reflectionTangentZ = lerp(longerTangentZ, tangentZ, 0.30);
     sea.reflectionNormal = SafeNormalize(cross(reflectionTangentZ, reflectionTangentX));
-    if (_IslandSolutionReady > .5)
+    if (weight > 0)
     {
-        float weight = 1-smoothstep(.43,.49,length(IslandSimulationUV(position.xz)-.5));
-        if (weight > 0)
-        {
-            float3 optical = OpticalWave(position.xz,max(.08,pixelWidth));
-            float3 n = normalize(float3(-optical.y,1,-optical.z));
-            sea.normal = normalize(lerp(sea.normal,n,weight));
-            sea.reflectionNormal = normalize(lerp(sea.reflectionNormal,n,weight));
-            height = lerp(height,position.y-_OceanOptics.x,weight);
-        }
+        float3 optical = AddOpticalDetail(wave,position.xz,max(.08,pixelWidth));
+        float3 n = normalize(float3(-optical.y,1,-optical.z));
+        sea.normal = normalize(lerp(sea.normal,n,weight));
+        sea.reflectionNormal = normalize(lerp(sea.reflectionNormal,n,weight));
+        height = lerp(height,position.y-_OceanOptics.x,weight);
     }
     sea.height = height;
     sea.lostVariance = lostVariance;
@@ -244,22 +265,18 @@ float4 FilteredOceanSky(float3 normal, float3 view, float altitude, float lostVa
 
     // Prefilter within each quadrature sample. The explicit angular footprint
     // protects the cubemap even when the water pixel is very narrow on one axis.
-    // The quadrature already spreads the glossy lobe across nine directions.
+    // The quadrature already spreads the glossy lobe across five directions.
     // Filter the space within each tap without applying the full lobe again.
     float sampleWidth = max(angularFootprint, 0.35 * sqrt(unresolved));
     float mip = clamp(log2(max(1.0, probeSize * sampleWidth)), 0.0, log2(probeSize));
-    static const float offsets[3] = { -1.7320508, 0.0, 1.7320508 };
-    static const float weights[3] = { 1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0 };
-    float4 reflected = 0;
-    [unroll] for (int y = 0; y < 3; y++)
+    // Centre + two symmetric pairs preserve both axes of the covariance
+    // without the four diagonal cubemap fetches of a tensor product.
+    float4 reflected = OceanSkyReflection(normal,view,ray,mip,altitude,fresnelLimit,horizonWidth)/3;
+    [unroll] for (int i = 0; i < 4; i++)
     {
-        [unroll] for (int x = 0; x < 3; x++)
-        {
-            float3 facet = SafeNormalize(normal + spreadX * offsets[x] + spreadY * offsets[y]);
-            float3 reflectedRay = reflect(-view, facet);
-            reflected += weights[x] * weights[y] *
-                OceanSkyReflection(facet, view, reflectedRay, mip, altitude, fresnelLimit, horizonWidth);
-        }
+        float3 axis = i < 2 ? spreadX : spreadY;
+        float3 facet = SafeNormalize(normal + axis * ((i & 1) ? 1.7320508 : -1.7320508));
+        reflected += OceanSkyReflection(facet,view,reflect(-view,facet),mip,altitude,fresnelLimit,horizonWidth)/6;
     }
     return reflected;
 }
@@ -312,7 +329,11 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, f
     float3 halfDirection = SafeNormalize(view + light);
     float nDotL = saturate(dot(normal,light));
     float vDotH = saturate(dot(view, halfDirection));
-    float shallow = shore.coverage * (1 - smoothstep(1, 5, positionWS.y - shore.bed));
+    // Surface roughness changes over the coastal fetch, not at the outline
+    // of a submerged ledge. Keep a soft depth response under passing waves.
+    float column = max(0,positionWS.y-shore.bed);
+    float coast = 1-smoothstep(0,38,max(0,shore.distanceToLand));
+    float shallow = shore.coverage * coast / (1 + .075*column);
     // Let neighbouring wind-wave faces tilt into the reflection together.
     // The long-wave normal gives the glint patch its shape, and the filtered
     // short-wave slope breaks that patch into moving highlights.
@@ -360,13 +381,15 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, f
     // slope distribution's angular width. Ease out their directional glint.
     float grazingWidth = 0.055 + unresolvedGlints * sqrt(lostVariance);
     glint *= smoothstep(0.0, grazingWidth, nDotV);
-    float shoreSun = 0;
     float sceneSun = 1;
     if ((shallow > 0 || foam.coverage > 0.002) && _VoxelDaylight > 0)
-        sceneSun = FogSceneSunVisibility(positionWS);
-    if (shallow > 0 && _VoxelDaylight > 0)
-        shoreSun = shallow * _VoxelDaylight * sceneSun;
-    color += sunIrradiance * glint * (.18 + 7.0 * shoreSun);
+        sceneSun = FogSceneSunVisibility(positionWS,true);
+    // Only the solar disc is occluded by a palm. The surrounding bright
+    // sky still reflects from the same moving ripples in its shadow.
+    float shoreGlint = shallow * _VoxelDaylight;
+    float3 skyGlint = skyAmbient * min(glint,.12) * 1.6;
+    color += sunIrradiance * glint * (.18 + 1.65 * shoreGlint * sceneSun)
+        + skyGlint * .45 * shoreGlint * (1-sceneSun);
 
     [branch] if (foam.coverage > 0.002)
     {

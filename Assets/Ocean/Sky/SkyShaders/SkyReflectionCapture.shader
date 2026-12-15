@@ -11,6 +11,7 @@ Shader "Hidden/Sky/ReflectionCapture"
             #pragma editor_sync_compilation
             #pragma vertex ReflectionVert
             #pragma fragment ReflectionFrag
+            #pragma multi_compile_local_fragment _ OCEAN_VOLUME_LOD
             #include "../Fog/OutdoorWeather.hlsl"
             #include "../Fog/FogVolume.hlsl"
 
@@ -42,7 +43,7 @@ Shader "Hidden/Sky/ReflectionCapture"
                 float3 ray = normalize(input.ray);
                 float pixelSpread = max(length(ddx(ray)), length(ddy(ray)));
                 float4 volume = WorldVolume(_OceanReflectionOrigin, ray,
-                    max(CloudDrawDistance(), WorldFogDistance), pixelSpread);
+                    max(CloudHorizonRange(), WorldFogDistance), pixelSpread);
                 float3 sky = SkyRadiance(ray, _OceanReflectionOrigin.y, 0.0);
                 return half4(sky * volume.a + volume.rgb, 1);
             }

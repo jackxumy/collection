@@ -124,7 +124,7 @@ bool CloudRayInterval(float3 origin, float3 direction, float limit, out float en
     return exit > enter;
 }
 
-float2 TraceCloudLighting(float3 position, float3 direction, float sigmaT, float twilight)
+float2 TraceCloudLighting(float3 position, float3 direction, float sigmaT, float twilight, float lod)
 {
     float enter, exit;
     float thickness = _VoxelCloudLayer.y - _VoxelCloudLayer.x;
@@ -133,8 +133,13 @@ float2 TraceCloudLighting(float3 position, float3 direction, float sigmaT, float
         return 0;
 
     int steps = (int)clamp(_CloudLightControls.w, 4, 20);
+#if defined(OCEAN_VOLUME_LOD)
+    steps = min(steps, _VoxelReflectionPass > 0.5 ? 5 : 9);
+    steps = (int)round(lerp(steps, 3, lod));
+#else
     if (_VoxelReflectionPass > 0.5)
         steps = min(steps, 10);
+#endif
     // Keep the first lighting samples close to the droplet, even when a
     // grazing sun ray can travel through several neighboring clouds.
     float span = exit - enter;
@@ -215,12 +220,19 @@ float3 ApplyCloudAerialPerspective(float3 radiance, float opacity, float3 origin
     return radiance * air + sky * (1.0 - air) * opacity;
 }
 
+// The far field is a projected cloud bank. Use the same wind and weather
+// as the volume, but sample filtered heights instead of tracing light.
+#if defined(OCEAN_VOLUME_LOD)
+float CloudHorizonRange() { return max(32000.0, CloudDrawDistance()); }
+#else
+float CloudHorizonRange() { return CloudDrawDistance(); }
+#endif
 float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float pixelSpread,
     out float visibleDistance)
 {
     visibleDistance = maximumDistance;
     float enter, exit;
-    float drawDistance = CloudDrawDistance();
+    float drawDistance = CloudHorizonRange();
     if (_VoxelCloudsEnabled < 0.5 || _VoxelCloudCoverage <= 0 ||
         !CloudRayInterval(origin, direction, drawDistance, enter, exit) || maximumDistance <= enter)
         return float4(0, 0, 0, 1);
@@ -251,6 +263,24 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
     }
 
     sky *= _CloudLightControls.z;
+#if defined(OCEAN_VOLUME_LOD)
+    float volumeEnd = CloudDrawDistance();
+    float bankStart = volumeEnd*.65;
+    float bankEnd = min(exit,maximumDistance);
+    exit = min(exit,volumeEnd);
+    int steps = (int)clamp(_VoxelCloudSteps, 8, 512);
+    if (_VoxelReflectionPass > 0.5)
+        steps = min(steps, 44);
+    exit = min(exit, maximumDistance);
+    // Use a common set of radial shells for adjacent rays. Starting an
+    // independent coarse march at each ray's slab entry causes horizontal
+    // bands when a shallow view sweeps rapidly across the weather map.
+    float nearStep = max(.5, 1.35*(_VoxelCloudLayer.y - _VoxelCloudLayer.x) / steps);
+    float growth = clamp(2.0/steps,.009,.04);
+    float radius = nearStep/growth;
+    float distance = radius*(pow(1+growth,floor(log(1+enter/radius)/log(1+growth)))-1);
+    distance = max(0,distance);
+#else
     int steps = (int)clamp(_VoxelCloudSteps, 8, 512);
     if (_VoxelReflectionPass > 0.5)
         steps = min(steps, 64);
@@ -258,22 +288,48 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
     exit = min(exit, maximumDistance);
     float nearStep = min(segmentStep, max(0.5, (_VoxelCloudLayer.y - _VoxelCloudLayer.x) / steps));
     float distance = enter;
+#endif
     float transmission = 1.0;
     float3 scattered = 0;
     float weightedDistance = 0;
     float accumulatedWeight = 0;
+#if defined(OCEAN_VOLUME_LOD)
+    [loop] for (int i = 0; i < 1024 && distance < exit && transmission > 0.006; i++)
+#else
     [loop] for (int i = 0; i < 4096 && distance < exit && transmission > 0.003; i++)
+#endif
     {
         float footprint = pixelSpread * (distance + 0.5 * nearStep);
+#if defined(OCEAN_VOLUME_LOD)
+        float lod = smoothstep(350,1900,distance);
+        float next = distance + nearStep + growth*distance;
+        float start = max(distance,enter);
+        float width = min(next,exit)-start;
+        distance = next;
+        if (width <= 0) continue;
+        float center = start + 0.5 * width;
+        float3 mips = CloudFilterMips(max(0.72 * footprint, width * 0.44));
+#else
+        float lod = 0;
         float farStep = min(segmentStep, max(nearStep, max(footprint * 0.5, distance / 256.0)));
         float width = min(farStep, exit - distance);
         float center = distance + 0.5 * width;
         float3 mips = CloudFilterMips(max(0.72 * footprint, width * 0.28));
+#endif
         float3 p = origin + direction * center;
         // The uneroded field bounds the detailed density.
         float localHeight;
         float3 cloudPos, wind;
         float probe = CloudBaseDensity(p, mips.x, mips.z, localHeight, cloudPos, wind);
+#if defined(OCEAN_VOLUME_LOD)
+        if (probe <= 0.0001)
+            continue;
+        float density = ErodeCloudDensity(probe, localHeight, cloudPos, wind, mips.y);
+        if (density <= 0.0001)
+            continue;
+
+        density *= 1.0 - smoothstep(bankStart, volumeEnd, center);
+#else
         if (probe <= 0.0001)
         {
             distance += min(1.75 * width, exit - distance);
@@ -292,6 +348,7 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
         center += offset * (rear - front) * (5.0 / 18.0) / density;
         p = origin + direction * center;
         density *= 1.0 - smoothstep(drawDistance * .94, drawDistance, center);
+#endif
         if (density <= 0.0001) continue;
         float3 directLight = 0.0;
         if (moonWeight < 0.5)
@@ -306,7 +363,7 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
 
         float2 light = 0.0;
         if (SkyLuminance(directLight) > 1e-5)
-            light = TraceCloudLighting(p, lightDirection, sigmaT, twilight);
+            light = TraceCloudLighting(p, lightDirection, sigmaT, twilight, lod);
         float sunlight = 1.0;
         if (_WorldFogLayer.z > 0.0 && p.y < _WorldFogLayer.y && _VoxelSunDirection.y > 0.0)
             sunlight = exp(-min(20.0, FogSunOpticalDepth(p.y, _VoxelSunDirection.y)));
@@ -320,6 +377,38 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
         transmission *= stepTransmission;
     }
 
+#if defined(OCEAN_VOLUME_LOD)
+    float first = max(enter,bankStart);
+    [branch] if (bankEnd > first && transmission > .006)
+    {
+        // Project a few broad layers, retaining the depth test for mountains
+        // and the ocean. Aerial perspective hides the final sub-pixel band.
+        float span = bankEnd-first;
+        float column = 0;
+        // Fixed logarithmic radii make the projected horizon continuous
+        // when tilting the camera. Only layers in the visible slab are read.
+        float r = bankStart;
+        [loop] for (int k=0;k<36 && r<bankEnd;k++)
+        {
+            float a = max(first,r);
+            r *= 1.13;
+            float b = min(bankEnd,r);
+            if (b <= a) continue;
+            float d = .5*(a+b);
+            float shape = FilteredCloudDensities(origin+direction*d,clamp(d*.009,24,85),false).x;
+            column += max(0,shape-.045)*smoothstep(bankStart,volumeEnd,d)*(b-a);
+        }
+        float d = first+.5*span;
+        float opacity = (1-exp(-column*sigmaT*min(1,1200/max(1,span)))) *
+            (1-smoothstep(6500,drawDistance,first));
+        float3 bank = sky*.48 + lerp(sun,_VoxelCloudMoonColor,moonWeight)*(.25+.12*phase.z);
+        float weight = transmission*opacity;
+        scattered += bank*weight;
+        weightedDistance += weight*d;
+        accumulatedWeight += weight;
+        transmission *= 1-opacity;
+    }
+#endif
     if (accumulatedWeight > 1e-5)
     {
         visibleDistance = weightedDistance / accumulatedWeight;

@@ -92,6 +92,7 @@ namespace Water
 
         public SeaState CurrentSeaState => seaState;
         internal bool IsWireframe => wireframeMaterial != null;
+        internal float SurfaceReach => meshHorizon;
         internal bool CanShowWireframe => SystemInfo.supportsGeometryShaders;
         internal bool HasVisibleSurface => isActiveAndEnabled && mesh != null && meshRenderer.enabled;
         public WindSeaSettings CopyWindSeaSettings() => windSea.Copy();

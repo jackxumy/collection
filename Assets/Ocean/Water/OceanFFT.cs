@@ -83,8 +83,9 @@ namespace Water
         private readonly int initKernel, timeKernel, rowsKernel, columnsKernel, resolveKernel;
         private readonly RenderTexture foamTexture;
         private readonly RenderTexture[] h0 = new RenderTexture[Cascades];
-        private readonly RenderTexture[] spectrumA = new RenderTexture[Cascades];
-        private readonly RenderTexture[] spectrumB = new RenderTexture[Cascades];
+        // Resolve writes each cascade's persistent maps before the next
+        // TimeSpectrum dispatch, so the complex FFT scratch pair can be shared.
+        private readonly RenderTexture spectrumA, spectrumB;
         private readonly RenderTexture[] displacement = new RenderTexture[Cascades];
         private readonly RenderTexture[] slopes = new RenderTexture[Cascades];
         private readonly RenderTexture[] extra = new RenderTexture[Cascades];
@@ -108,11 +109,11 @@ namespace Water
             rowsKernel = shader.FindKernel("FFTRows");
             columnsKernel = shader.FindKernel("FFTColumns");
             resolveKernel = shader.FindKernel("Resolve");
+            spectrumA = Create("FFT spectrum A", RenderTextureFormat.ARGBFloat, false);
+            spectrumB = Create("FFT spectrum B", RenderTextureFormat.ARGBFloat, false);
             for (int c = 0; c < Cascades; c++)
             {
                 h0[c] = Create($"FFT h0 {c}", RenderTextureFormat.ARGBFloat, false);
-                spectrumA[c] = Create($"FFT spectrum A {c}", RenderTextureFormat.ARGBFloat, false);
-                spectrumB[c] = Create($"FFT spectrum B {c}", RenderTextureFormat.ARGBFloat, false);
                 displacement[c] = Create($"FFT displacement {c}", RenderTextureFormat.ARGBHalf, true);
                 slopes[c] = Create($"FFT slopes {c}", RenderTextureFormat.ARGBHalf, true);
                 extra[c] = Create($"FFT slope moments {c}", RenderTextureFormat.ARGBHalf, true);
@@ -212,6 +213,8 @@ namespace Water
 
         public void Simulate(CommandBuffer commands, float time)
         {
+            if (!spectrumDirty && amplitude == 0f) return;
+            commands.SetComputeFloatParam(shader, TimeId, time);
             for (int c = 0; c < Cascades; c++)
             {
                 // Each cascade owns a band of wavenumbers so no wave is counted twice.
@@ -234,18 +237,17 @@ namespace Water
                     commands.DispatchCompute(shader, initKernel, groups, groups, 1);
                 }
 
-                commands.SetComputeFloatParam(shader, TimeId, time);
                 commands.SetComputeTextureParam(shader, timeKernel, H0Id, h0[c]);
-                commands.SetComputeTextureParam(shader, timeKernel, SpectrumAId, spectrumA[c]);
-                commands.SetComputeTextureParam(shader, timeKernel, SpectrumBId, spectrumB[c]);
+                commands.SetComputeTextureParam(shader, timeKernel, SpectrumAId, spectrumA);
+                commands.SetComputeTextureParam(shader, timeKernel, SpectrumBId, spectrumB);
                 commands.DispatchCompute(shader, timeKernel, groups, groups, 1);
 
-                InverseFFT(commands, spectrumA[c]);
-                InverseFFT(commands, spectrumB[c]);
+                InverseFFT(commands, spectrumA);
+                InverseFFT(commands, spectrumB);
 
                 commands.SetComputeFloatParam(shader, ChoppinessId, choppiness);
-                commands.SetComputeTextureParam(shader, resolveKernel, SpectrumAId, spectrumA[c]);
-                commands.SetComputeTextureParam(shader, resolveKernel, SpectrumBId, spectrumB[c]);
+                commands.SetComputeTextureParam(shader, resolveKernel, SpectrumAId, spectrumA);
+                commands.SetComputeTextureParam(shader, resolveKernel, SpectrumBId, spectrumB);
                 commands.SetComputeTextureParam(shader, resolveKernel, DisplacementId, displacement[c]);
                 commands.SetComputeTextureParam(shader, resolveKernel, SlopesId, slopes[c]);
                 commands.SetComputeTextureParam(shader, resolveKernel, ExtraId, extra[c]);
@@ -272,12 +274,12 @@ namespace Water
             for (int c = 0; c < Cascades; c++)
             {
                 Release(h0[c]);
-                Release(spectrumA[c]);
-                Release(spectrumB[c]);
                 Release(displacement[c]);
                 Release(slopes[c]);
                 Release(extra[c]);
             }
+            Release(spectrumA);
+            Release(spectrumB);
             Release(foamTexture);
         }
 

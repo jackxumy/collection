@@ -45,7 +45,11 @@ float SceneIntervalVisibility(float3 origin, float3 ray, float start, float end)
         [branch] if (_FogSceneShadowCascades == 0 || _VoxelSunDirection.y <= 0 ||
             _MainLightShadowParams.x <= 0 || GetMainLightShadowFade(origin + ray * start) >= 1) return 1;
         float lengthWS = end - start;
+#if defined(OCEAN_VOLUME_LOD)
+        int count = (int)clamp(ceil(lengthWS / .55), 1.0, 6.0);
+#else
         int count = (int)clamp(ceil(lengthWS / .32), 2.0, 12.0);
+#endif
         float visibility = 0;
         [loop] for (int i = 0; i < count; i++)
             visibility += FogSceneSunVisibility(origin + ray * (start + (i + .5) * lengthWS / count));
@@ -110,7 +114,12 @@ float FogStep(float distance, float enter, float quality, float pixelSpread)
         // Resolve nearby tree and rock shadows before transitioning to the broad cloud march.
         stepSize = lerp(24.0 + 1.6 * travel, stepSize, smoothstep(35.0, 120.0, travel));
     #endif
+#if defined(OCEAN_VOLUME_LOD)
+    float stride = lerp(2.5,1.0,smoothstep(.0003,.003,_WorldFogLayer.z));
+    return max(stride * stepSize / quality, pixelSpread * distance * 0.5);
+#else
     return max(stepSize / quality, pixelSpread * distance * 0.5);
+#endif
 }
 
 // Share one near-to-far sampling grid for fog on both sides of the cloud.
@@ -143,11 +152,15 @@ float4 MarchFog(float3 origin, float3 ray, float enter, float layerExit, float l
         float end = min(layerExit, distance + stepSize);
         float center = (distance + end) * 0.5;
         float nextStep = FogStep(end, enter, quality, pixelSpread);
+        float2 endSource = FogSource(origin + ray * end,
+            max(nextStep * shadowSweep * 0.5, pixelProjection * end), solarPhase, cloudShadows);
+#if defined(OCEAN_VOLUME_LOD)
+        float2 centerSource = .5*(startSource+endSource);
+#else
         float2 centerSource = FogSource(origin + ray * center,
             max((stepSize + nextStep) * shadowSweep * 0.25, pixelProjection * center),
             solarPhase, cloudShadows);
-        float2 endSource = FogSource(origin + ray * end,
-            max(nextStep * shadowSweep * 0.5, pixelProjection * end), solarPhase, cloudShadows);
+#endif
         float nearDensity = FogDensity(origin.y + ray.y * ((distance + center) * 0.5));
         float farDensity = FogDensity(origin.y + ray.y * ((center + end) * 0.5));
         #if defined(FOG_OUTDOOR_SHELTER)
@@ -163,10 +176,9 @@ float4 MarchFog(float3 origin, float3 ray, float enter, float layerExit, float l
     return fog;
 }
 
-float4 WorldVolume(float3 origin, float3 ray, float surfaceDistance, float pixelSpread)
+float4 CompositeFog(float3 origin, float3 ray, float surfaceDistance, float pixelSpread,
+                    float4 cloud, float cloudDistance)
 {
-    float cloudDistance;
-    float4 cloud = CloudVolume(origin, ray, surfaceDistance, pixelSpread, cloudDistance);
     if (_WorldFogLayer.z <= 0.0)
         return cloud;
 
@@ -188,7 +200,11 @@ float4 WorldVolume(float3 origin, float3 ray, float surfaceDistance, float pixel
 
     float quality = clamp(_WorldFogLayer.w, 8.0, 48.0);
     if (_VoxelReflectionPass > 0.5)
+#if defined(OCEAN_VOLUME_LOD)
+        quality = min(quality, 12.0);
+#else
         quality = min(quality, 24.0);
+#endif
 
     float4 front;
     float4 fog = MarchFog(origin, ray, enter, layerExit, limit, cloudDistance, quality, pixelSpread, front);
@@ -196,4 +212,10 @@ float4 WorldVolume(float3 origin, float3 ray, float surfaceDistance, float pixel
     return float4(lerp(front.rgb, fog.rgb, cloud.a) + front.a * cloud.rgb, fog.a * cloud.a);
 }
 
+float4 WorldVolume(float3 origin, float3 ray, float surfaceDistance, float pixelSpread)
+{
+    float cloudDistance;
+    float4 cloud = CloudVolume(origin,ray,surfaceDistance,pixelSpread,cloudDistance);
+    return CompositeFog(origin,ray,surfaceDistance,pixelSpread,cloud,cloudDistance);
+}
 #endif

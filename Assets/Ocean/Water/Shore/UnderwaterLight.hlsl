@@ -77,16 +77,7 @@ float2 SubgridSlope(TEXTURE2D_PARAM(field, fieldSampler),float2 world,float invL
          - SAMPLE_TEXTURE2D_LOD(field,fieldSampler,uv,coarse).xy;
 }
 
-// Caustic intensity depends on surface curvature. A cubic B-spline
-// keeps the second derivative continuous when a ray crosses a grid cell.
-void CubicWaveWeights(float t,out float4 w,out float4 dw)
-{
-    float u = 1-t, t2 = t*t, u2 = u*u;
-    w = float4(u2*u,4-6*t2+3*t2*t,4-6*u2+3*u2*u,t2*t)/6;
-    dw = float4(-.5*u2,-2*t+1.5*t2,2*u-1.5*u2,.5*t2);
-}
-
-float3 OpticalWave(float2 world, float footprint)
+float3 ResolvedIslandWave(float2 world)
 {
     uint width,height;
     _IslandSolution.GetDimensions(width,height);
@@ -111,6 +102,12 @@ float3 OpticalWave(float2 world, float footprint)
     }
     gradient *= .5*size/max(.001,_IslandShoreBounds.zw);
     float2 slope = gradient.x*_WorldToIslandShore[0].xz + gradient.y*_WorldToIslandShore[2].xz;
+    return float3(_OceanOptics.x+heightWS,slope);
+}
+
+float3 AddOpticalDetail(float3 wave, float2 world, float footprint)
+{
+    float2 slope = wave.yz;
     if (_OceanFFTInvLengths.w > 0 && footprint < _IslandOpticsSpacing)
     {
         float2 detail = SubgridSlope(TEXTURE2D_ARGS(_OceanFFTSlopes0,sampler_OceanFFTSlopes0),
@@ -122,7 +119,12 @@ float3 OpticalWave(float2 world, float footprint)
         float depth = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,WaterSampleUV(world),0).y;
         slope += detail*smoothstep(.01,.25,depth);
     }
-    return float3(_OceanOptics.x+heightWS+SampleShoreWater(world).x,slope+ShoreRippleSlope(world,footprint));
+    return float3(wave.x+SampleShoreWater(world).x,slope+ShoreRippleSlope(world,footprint));
+}
+
+float3 OpticalWave(float2 world, float footprint)
+{
+    return AddOpticalDetail(ResolvedIslandWave(world),world,footprint);
 }
 
 // Project one incident solar ray onto the horizontal plane at receiverY.
@@ -268,6 +270,30 @@ float3 SubmergedObjectLight(float3 opaque, float3 receiver, float3 normal)
     return opaque * lerp(1,ratio,wet);
 }
 
+// The screen depth jumps from the top of a bank to open water at its
+// silhouette. Estimate the descending bed beyond the hit in world space.
+// Use elevation minus column depth so moving waves don't change the bank.
+float BankVisibility(float3 receiver, float3 view, float path)
+{
+    float grazing = (1-smoothstep(.55,.96,view.y))*smoothstep(.4,2.5,path);
+    if (grazing <= 0) return 1;
+    float2 uv = WaterSampleUV(receiver.xz);
+    float2 stepUV = mul(_WorldToIslandShore,float4(-view.x,0,-view.z,0)).xz
+        * .5/max(.001,_IslandShoreBounds.zw);
+    float2 here = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv,0).xy;
+    float bed = here.x-here.y;
+    // Preserve isolated rocks and props projecting above the terrain.
+    float ground = 1-smoothstep(.6,2.5,receiver.y-_OceanOptics.x-bed);
+    float fall = 0;
+    [unroll] for (int i=1; i<=3; ++i)
+    {
+        float d = i*(.75+.55*i);
+        float2 next = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv+stepUV*d,0).xy;
+        fall += smoothstep(.18,.85,(bed-next.x+next.y)/d);
+    }
+    return 1-.29*grazing*ground*fall;
+}
+
 // Use the opaque depth behind the interface to estimate the refracted
 // receiver. Fall back to the undistorted pixel at silhouettes or screen edges.
 float3 IslandWaterBody(float3 openBody, float3 position, float3 view, float3 normal,
@@ -298,12 +324,15 @@ float3 IslandWaterBody(float3 openBody, float3 position, float3 view, float3 nor
         receiver = hit;
         uv = refractedUV;
     }
+    float path = distance(position,receiver);
+    float visibility = shore.coverage * (1-smoothstep(6,26,path));
+    if (visibility <= 0) return openBody;
+    visibility *= BankVisibility(receiver,view,path);
     float3 n = ReceiverNormal(uv);
     float3 lit = SubmergedObjectLight(SampleSceneColor(uv),receiver,n);
-    float path = distance(position,receiver);
     float3 transmission = exp(-path*WaterExtinction(float3(.24,.105,.065))
         - (1-exp(-4*path))*lerp(float3(.17,.095,.07),.12,_OceanBodyColor.a));
-    return lerp(openBody,lerp(openBody,lit,transmission),shore.coverage);
+    return lerp(openBody,lit,transmission*visibility);
 }
 
 float _UnderwaterBeams;
@@ -319,9 +348,9 @@ float3 WaterBeams(float3 origin,float3 ray,float path,float3 extinction)
     float limit = min(path, min(32.0,5.0/extinction.b));
     float3 sum = 0;
     float start = 0;
-    [loop] for (int i=0;i<24;i++)
+    [loop] for (int i=0;i<20;i++)
     {
-        float end = min(limit,start+.38+.084*start);
+        float end = min(limit,start+.43+.125*start);
         float t = .5*(start+end);
         float3 p = origin+ray*t;
         float travel = max(0,_OceanOptics.x-p.y)/max(.5,light.y);

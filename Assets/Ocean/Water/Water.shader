@@ -39,7 +39,8 @@ Shader "Water"
                 float distanceToEye = max(length(toPixel), 1e-4);
                 float3 eye = toPixel / distanceToEye;
                 float2 rest = input.restXZ;
-                float pixelWidth = max(length(ddx(rest)), length(ddy(rest)));
+                float pixelWidth;
+                float2 waterDx, waterDy;
                 IslandShoreSample shore = SampleIslandShore(input.positionWS);
                 float shoreOpacity = ClipIslandWater(input.positionWS, shore);
 
@@ -54,11 +55,12 @@ Shader "Water"
                     // Keep the final join when the optional broad fade is off.
                     float start = lerp(0.85, 0.65, _HorizonFade);
                     fade = smoothstep(start, 0.95, max(skirtExtent, clipExtent));
-                    [branch] if (fade >= 1.0)
-                        return half4(DistantOceanRadiance(eye, cameraPosition.y), 1.0);
+                    // The background already includes atmospheric scattering.
+                    // Leave it visible instead of overwriting distant clouds.
+                    [branch] if (fade >= 1.0) return 0;
                 }
 
-                SeaSample sea = evaluateSeaPixel(rest, input.positionWS, eye, pixelWidth);
+                SeaSample sea = evaluateSeaPixel(rest, input.positionWS, eye, distanceToEye, pixelWidth, waterDx, waterDy);
                 float2 rippleSlope = 0.0;
                 float2 interactionUV = (input.positionWS.xz - _ShoreInteractionBounds.xy) * _ShoreInteractionBounds.zw;
                 bool interacts = _ShoreInteractionBounds.z > 0.0 && all(abs(interactionUV - .5) < .5);
@@ -93,7 +95,7 @@ Shader "Water"
                 float3 light = _VoxelDaylight > 0.03
                     ? SkyApparentSunDirection(_VoxelSunDirection, GetCameraPositionWS().y)
                     : -_VoxelSunDirection;
-                OceanFoam foam = EvaluateOceanFoam(input.positionWS, -eye, sea.normal, shore);
+                OceanFoam foam = EvaluateOceanFoam(input.positionWS, -eye, sea.normal, shore, waterDx, waterDy);
                 float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth, shore,
                     GetNormalizedScreenSpaceUV(input.positionCS), foam);
                 float3 horizon = OceanHorizonSky(eye, input.positionWS.y);
@@ -144,9 +146,21 @@ Shader "Water"
             half4 DepthNormalsFrag(Varyings input) : SV_Target
             {
                 float3 normal = SafeNormalize(cross(ddx(input.positionWS), ddy(input.positionWS)));
+                float pixelWidth = max(length(ddx(input.restXZ)),length(ddy(input.restXZ)));
                 IslandShoreSample shore = SampleIslandShore(input.positionWS);
                 ClipIslandWater(input.positionWS, shore);
                 normal *= normal.y < 0.0 ? -1.0 : 1.0;
+                // Match the forward pass on steep breakers instead of exposing each triangle.
+                if (_IslandSolutionReady > .5)
+                {
+                    float2 world = input.positionWS.xz;
+                    float weight = 1-smoothstep(.43,.49,length(IslandSimulationUV(world)-.5));
+                    [branch] if (weight > 0)
+                    {
+                        float2 slope = OpticalWave(world,max(.08,pixelWidth)).yz;
+                        normal = SafeNormalize(lerp(normal,SafeNormalize(float3(-slope.x,1,-slope.y)),weight));
+                    }
+                }
                 #if defined(_GBUFFER_NORMALS_OCT)
                     float2 octNormal = PackNormalOctQuadEncode(normal);
                     return half4(PackFloat2To888(saturate(octNormal * 0.5 + 0.5)), 0.0);

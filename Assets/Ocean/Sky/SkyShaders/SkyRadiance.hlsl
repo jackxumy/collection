@@ -68,7 +68,7 @@ float3 SkyRadiance(float3 d, float altitude, float discWeight)
 }
 float3 SkyRadiance(float3 d) { return SkyRadiance(d, _WorldSpaceCameraPos.y, 1.0); }
 
-float2 _OceanHorizonPlane; // sea level, enabled for the current camera
+float4 _OceanHorizonPlane; // sea level, enabled, opaque water mesh reach
 
 bool OceanHorizonRay(float3 ray, float altitude)
 {

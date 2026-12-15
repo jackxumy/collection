@@ -8,7 +8,8 @@ namespace Water
     internal sealed class AdaptiveWaterGrid
     {
         private const float Unit = .0625f;
-        private const int ShoreStep = 8; // Half-metre triangles across the moving wet front.
+        private const int ShoreStep = 8;
+        private const int BreakerStep = 4; // Quarter-metre cells in the surf zone.
         private const int BodyStep = 2;
         private const int OceanStep = 256;
         private readonly List<Vector3> vertices = new List<Vector3>();
@@ -315,7 +316,7 @@ namespace Water
             float step = size * Unit;
             var centre = new Vector2(x*Unit + .5f*step,z*Unit + .5f*step);
             // The shore may cross the cell even when its centre is offshore.
-            if (size > OceanStep || step > OceanSpacing(shoreDistance(centre)-.707107f*step))
+            if (size > OceanStep || NeedsShoreSubdivision(centre, step))
             {
                 int half = size / 2;
                 Subdivide(x,z,half);
@@ -325,6 +326,13 @@ namespace Water
                 return;
             }
             Leaf(x,z,size);
+        }
+
+        private bool NeedsShoreSubdivision(Vector2 centre, float step)
+        {
+            float distance = shoreDistance(centre) - .707107f * step;
+            // Refine geometry only. Keep the FFT filter width continuous across the join.
+            return step > (distance < 6f ? BreakerStep * Unit : OceanSpacing(distance));
         }
 
         private void Leaf(int x,int z,int size)

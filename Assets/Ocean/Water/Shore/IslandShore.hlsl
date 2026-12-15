@@ -61,13 +61,42 @@ float2 IslandSimulationUV(float2 world)
     return SimulationUV((local-_IslandShoreBounds.xy)/max(.001,_IslandShoreBounds.zw));
 }
 
+// Share the same cubic B-spline between displaced vertices and optical slopes.
+void CubicWaveWeights(float t,out float4 w,out float4 dw)
+{
+    float u = 1-t, t2 = t*t, u2 = u*u;
+    w = float4(u2*u,4-6*t2+3*t2*t,4-6*u2+3*u2*u,t2*t)/6;
+    dw = float4(-.5*u2,-2*t+1.5*t2,2*u-1.5*u2,.5*t2);
+}
+
+float IslandWaveHeight(float2 uv)
+{
+    uint width, height;
+    _IslandSolution.GetDimensions(width,height);
+    float2 size = float2(width,height);
+    float2 grid = uv*size-.5;
+    float4 x, z, unused;
+    CubicWaveWeights(frac(grid.x),x,unused);
+    CubicWaveWeights(frac(grid.y),z,unused);
+    // Pair adjacent weights so four bilinear fetches cover the 4x4 stencil.
+    float2 low = float2(x.x+x.y,z.x+z.y);
+    float2 high = float2(x.z+x.w,z.z+z.w);
+    float2 a = (floor(grid)-.5+float2(x.y,z.y)/low)/size;
+    float2 b = (floor(grid)+1.5+float2(x.w,z.w)/high)/size;
+    float h00 = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,a,0).x;
+    float h10 = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,float2(b.x,a.y),0).x;
+    float h01 = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,float2(a.x,b.y),0).x;
+    float h11 = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,b,0).x;
+    return lerp(lerp(h00,h10,high.x),lerp(h01,h11,high.x),high.y);
+}
+
 float IslandSurfaceHeight(float2 world, float oceanHeight)
 {
     if (_IslandSolutionReady < .5) return oceanHeight;
     float2 uv = IslandSimulationUV(world);
     float radius = length(uv - .5);
     if (radius >= .49) return oceanHeight;
-    float height = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv,0).x;
+    float height = IslandWaveHeight(uv);
     float weight = 1 - smoothstep(.43,.49,radius);
     return lerp(oceanHeight, _IslandShoreLevels.z + height, weight);
 }

@@ -355,20 +355,28 @@ void AdvectFoam(uint3 id:SV_DispatchThreadID)
     float swash = (1 - smoothstep(.04,.30,h)) * smoothstep(.25,1.1,speed);
     // Breaking is episodic: a bore or overturning crest makes dense white
     // water; the steady swash and convergence only refresh a thin film.
-    float source = max(max(bore,.75*crest),impact);
-    float film = max(.2*swash,.2*compression);
-    source = saturate(source) * wet * _ShoreFoamParams.w;
-    film = saturate(film) * wet * _ShoreFoamParams.w;
+    // A tall swell can lift an entire shoal. Only its descending front
+    // or a converging flow is actively entraining air.
+    float face = smoothstep(.045,.24,-dot(slope,heading));
+    float breaking = max(face,compression);
+    float breaker = max(bore * (.25 + .75*breaking), .65*crest * breaking);
+    float source = max(.72*breaker,.85*impact);
+    float film = max(.12*swash,.08*compression);
+    source = saturate(source * wet * _ShoreFoamParams.w);
+    film = min(.25,film * wet * _ShoreFoamParams.w);
 
     // Conservation on the surface: converging water piles foam into streaks,
     // diverging water spreads it thin.
-    float squeeze = clamp(exp(-divergence*dt),.85,1.18);
+    // Limit compression to a fraction of the decay rate. Trapped old
+    // foam must still dissipate even under persistent convergence.
+    float squeeze = min(exp(clamp(-divergence*dt,-.16,.16)), rsqrt(_ShoreFoamParams.y));
     foam.x *= squeeze * _ShoreFoamParams.y;
     foam.y *= _ShoreFoamParams.z;
     // Relax toward the source strength: sustained sources do not pile up
     // into a uniform sheet.
-    foam.x += dt * (4.0*source*max(0,1.1*source-foam.x) + 1.5*max(0,film-foam.x));
-    foam.y += dt * 6.0 * source * max(0,source-foam.y);
+    foam.x += (1-exp(-dt*4.0*source)) * max(0,source-foam.x);
+    foam.x += (1-exp(-dt*1.5)) * max(0,film-foam.x);
+    foam.y += (1-exp(-dt*6.0*source)) * max(0,source-foam.y);
     // Bubbles burst quickly once the film drains off the sand.
     float drained = 1 - wet;
     foam *= exp(-dt * 2.5 * drained);

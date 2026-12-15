@@ -150,6 +150,7 @@ namespace Water
                 SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf))
             {
                 captureMaterial = CoreUtils.CreateEngineMaterial(reflectionShader);
+                CoreUtils.SetKeyword(captureMaterial, "OCEAN_VOLUME_LOD", !atmosphereOnly);
                 faceProperties = new MaterialPropertyBlock();
                 RenderPipelineManager.beginCameraRendering += CaptureSky;
             }
@@ -351,7 +352,8 @@ namespace Water
                 !camera.orthographic && (camera.cullingMask & (1 << reflectionOcean.gameObject.layer)) != 0 &&
                 (camera.cameraType == CameraType.SceneView ||
                     (camera.cameraType == CameraType.Game && camera.clearFlags == CameraClearFlags.Skybox));
-            Shader.SetGlobalVector(OceanHorizonPlaneId, new Vector4(SeaLevel, visible ? 1f : 0f, 0f, 0f));
+            Shader.SetGlobalVector(OceanHorizonPlaneId, new Vector4(SeaLevel, visible ? 1f : 0f,
+                visible && !reflectionOcean.IsWireframe ? reflectionOcean.SurfaceReach : 0f, 0f));
         }
 
         private void ApplyEnvironment()

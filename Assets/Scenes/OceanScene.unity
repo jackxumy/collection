@@ -425,7 +425,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 4d3f0e42b4094550b812ae85b0256863, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  timeOfDay: 0.31
+  timeOfDay: 0.5833333
   sun: {fileID: 410087040}
   reflectionShader: {fileID: 4800000, guid: c90b09a25a274faebab384eea9835d1f, type: 3}
   reflectionOcean: {fileID: 703004}
@@ -441,7 +441,7 @@ MonoBehaviour:
   cloudSteps: 152
   cloudDrawDistance: 6000
   cloudAppearance:
-    density: 0.62
+    density: 0.25
     weatherScale: 0.9
     profile: 0.4
     bottomFade: 0.065
@@ -453,8 +453,8 @@ MonoBehaviour:
     lightSteps: 12
   fogEnabled: 1
   fogBase: 0
-  fogHeight: 14
-  fogDensity: 1
+  fogHeight: 195
+  fogDensity: 0.3
   fogBeamStrength: 8
   fogSteps: 24
 --- !u!114 &330585550
