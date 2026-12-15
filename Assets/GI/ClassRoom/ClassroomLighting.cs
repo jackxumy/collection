@@ -34,11 +34,15 @@ public sealed class ClassroomLighting : MonoBehaviour
     public float PendantIntensity => pendants[0].intensity;
     public float BoardIntensity => board.Intensity;
     public bool GiEnabled { get; set; } = true;
+    public static ClassroomLighting Active { get; private set; }
+    [Range(0, 3)] public float BounceStrength = 1f;
+    float initialBounce;
 
     public float FrontHallIntensity => frontHall.intensity;
 
     void OnEnable()
     {
+        Active = this;
         lastShade = null;
         RenderPipelineManager.beginCameraRendering += BeginCamera;
         RenderPipelineManager.endCameraRendering += EndCamera;
@@ -48,6 +52,7 @@ public sealed class ClassroomLighting : MonoBehaviour
     {
         if (!Application.IsPlaying(gameObject)) return;
         initialPendants = PendantIntensity;
+        initialBounce = BounceStrength;
         initialBoard = BoardIntensity;
         initialSize = board.Size;
         initialTint = board.Tint;
@@ -90,6 +95,7 @@ public sealed class ClassroomLighting : MonoBehaviour
 
     void OnDisable()
     {
+        if (Active == this) Active = null;
         RenderPipelineManager.beginCameraRendering -= BeginCamera;
         RenderPipelineManager.endCameraRendering -= EndCamera;
         ResetGlobals();
@@ -115,6 +121,7 @@ public sealed class ClassroomLighting : MonoBehaviour
     {
         board.Configure(initialSize, initialTint, initialBoard, initialRange);
         GiEnabled = true;
+        BounceStrength = initialBounce;
         SetLights(initialPendants, initialBoard, initialHall);
     }
 }

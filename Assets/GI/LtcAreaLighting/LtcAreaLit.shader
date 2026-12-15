@@ -189,6 +189,7 @@ Shader "Collection/LTC Area Lit"
             #pragma target 4.5
             #pragma vertex GiSourceVertex
             #pragma fragment GiSourceFragment
+            #pragma multi_compile_fragment _ _ADDITIONAL_LIGHT_SHADOWS
             #pragma shader_feature_local_fragment _ALPHATEST_ON
             #pragma shader_feature_local_fragment _METALLICSPECGLOSSMAP
             #pragma shader_feature_local_fragment _SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A
@@ -236,13 +237,15 @@ Shader "Collection/LTC Area Lit"
             struct SourceOutput
             {
                 half4 radiance : SV_Target0;
-                half4 diffuse : SV_Target1;
+                float4 worldEye : SV_Target1;
+                half4 normal : SV_Target2;
             };
 
             SourceOutput GiSourceFragment(SourceVaryings input)
             {
                 UNITY_SETUP_INSTANCE_ID(input);
-                float2 screenUV = GetNormalizedScreenSpaceUV(input.positionCS);
+                float2 screenUV = input.positionCS.xy / ceil(GetScaledScreenParams().xy * .5);
+                TransformNormalizedScreenUV(screenUV);
                 float depth = SampleSceneDepth(screenUV);
                 float sceneEye = LinearEyeDepth(depth, _ZBufferParams);
                 float surfaceEye = -TransformWorldToView(input.positionWS).z;
@@ -262,6 +265,13 @@ Shader "Collection/LTC Area Lit"
                 Light sun = GetMainLight(shadow);
                 half3 irradiance = sun.color * saturate(dot(normal, sun.direction)) *
                     (sun.shadowAttenuation * sun.distanceAttenuation);
+                uint lightCount = GetAdditionalLightsCount();
+                for (uint i = 0; i < lightCount; i++)
+                {
+                    Light lamp = GetAdditionalLight(i, input.positionWS, half4(1,1,1,1));
+                    irradiance += lamp.color * saturate(dot(normal, lamp.direction)) *
+                        (lamp.distanceAttenuation * lamp.shadowAttenuation);
+                }
                 half3 outgoing = brdf.diffuse * irradiance;
                 if (_LtcAreaCount > 0)
                 {
@@ -274,7 +284,8 @@ Shader "Collection/LTC Area Lit"
 
                 SourceOutput output;
                 output.radiance = half4(clamp(outgoing, 0, 8), 1);
-                output.diffuse = half4(brdf.diffuse, 1);
+                output.worldEye = float4(input.positionWS, surfaceEye);
+                output.normal = half4(normal, 1);
                 return output;
             }
             ENDHLSL

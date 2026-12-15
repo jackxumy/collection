@@ -1,0 +1,68 @@
+#pragma kernel Gather
+#pragma kernel Filter
+
+Texture2D<float4> _Position, _Normal, _Radiance, _Raw;
+RWTexture2D<float4> _Output;
+float4 _Size;
+float _ProjectionScale;
+
+[numthreads(8,8,1)]
+void Gather(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= uint2(_Size.xy))) return;
+    float4 p = _Position[id];
+    if (p.w <= 0) { _Output[id] = 0; return; }
+    float3 n = _Normal[id].xyz;
+    // Fixed per-pixel rotation avoids temporal noise. Radius is bounded in metres and pixels.
+    float angle = 6.2831853 * frac(52.982 * frac(dot(float2(id),float2(.06711,.00584))));
+    float2 dir = float2(cos(angle),sin(angle));
+    float radius = min(_Size.y*.28, 2.4*_ProjectionScale/p.w);
+    float3 sum = 0;
+    const int count = 48;
+    [loop] for (int i=0; i<count; ++i)
+    {
+        dir = mul(float2x2(-.737369,-.67549,.67549,-.737369),dir);
+        float t = (i+.5)/count;
+        int2 q = int2(round(float2(id)+dir*radius*t));
+        if (any(q<0) || any(q>=_Size.xy)) continue;
+        float4 s = _Position[q];
+        float3 v = s.xyz-p.xyz;
+        float d2 = dot(v,v);
+        if (s.w<=0 || d2<.0016 || d2>5.76) continue;
+        float3 ray = v*rsqrt(d2);
+        float cosine = saturate(dot(n,ray)-.035)*saturate(dot(_Normal[q].xyz,-ray)-.035);
+        if (cosine<=0) continue;
+        // Perspective-correct segment depths reject intervening foreground geometry.
+        uint2 a = (id*2u+uint2(q))/3u, b = (id+uint2(q)*2u)/3u;
+        float za = _Position[a].w, zb = _Position[b].w;
+        float z = 3*p.w*s.w;
+        if ((za>0 && za+.08<z/(2*s.w+p.w)) || (zb>0 && zb+.08<z/(s.w+2*p.w))) continue;
+        // Projected patch area / PI for a linearly spaced disk spiral.
+        float r = radius*s.w/_ProjectionScale;
+        float weight = cosine*min(.14,2*t*r*r/(count*(d2+.008)))*saturate(1-d2/5.76);
+        sum += min(_Radiance[q].rgb,4.0)*weight;
+    }
+    _Output[id] = float4(sum,1);
+}
+
+[numthreads(8,8,1)]
+void Filter(uint2 id : SV_DispatchThreadID)
+{
+    if (any(id >= uint2(_Size.xy))) return;
+    float4 p = _Position[id];
+    if (p.w<=0) { _Output[id]=0; return; }
+    float3 n = _Normal[id].xyz;
+    float3 total = 0;
+    float weights = 0;
+    [loop] for (int y=-2;y<=2;y++)
+    [loop] for (int x=-2;x<=2;x++)
+    {
+        int2 q = clamp(int2(id)+int2(x,y),0,int2(_Size.xy)-1);
+        float3 d = _Position[q].xyz-p.xyz;
+        float w = saturate(5*dot(n,_Normal[q].xyz)-4) * saturate(1-abs(dot(d,n))*24)
+                * saturate(1-dot(d,d)*16)/(1+.25*(x*x+y*y));
+        total += w*_Raw[q].rgb;
+        weights += w;
+    }
+    _Output[id] = float4(min(total/max(weights,.001),.65),1);
+}

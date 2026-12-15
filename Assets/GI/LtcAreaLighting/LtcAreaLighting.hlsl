@@ -173,6 +173,9 @@ half3 DynamicGIIndirect(InputData inputData, SurfaceData surfaceData)
 
 float _ClassroomNight;
 float _ClassroomGiOff;
+float _RoomBounce;
+TEXTURE2D(_RoomIndirect);
+TEXTURE2D(_RoomSurface);
 
 half4 LtcUniversalFragmentPBR(InputData inputData, SurfaceData surfaceData)
 {
@@ -199,6 +202,16 @@ half4 LtcUniversalFragmentPBR(InputData inputData, SurfaceData surfaceData)
     if (_DynamicGIEnabled <= 0.5 && _GiApplyBakedSky != 0)
         inputData.bakedGI *= _GiBakedSkyColor;
     #endif
+    // Keep probe reflections and the baked room. Only inject local diffuse transport.
+    if (_RoomBounce > 0 && _ClassroomGiOff < .5 && _DynamicGIEnabled < .5)
+    {
+        float2 uv = inputData.normalizedScreenSpaceUV;
+        float4 hit = SAMPLE_TEXTURE2D_LOD(_RoomSurface, sampler_PointClamp, uv, 0);
+        float3 delta = hit.xyz - inputData.positionWS;
+        float valid = step(.001,hit.w) * saturate(1-dot(delta,delta)*100);
+        inputData.bakedGI += SAMPLE_TEXTURE2D_LOD(_RoomIndirect, sampler_LinearClamp, uv, 0).rgb
+                           * (_RoomBounce * valid);
+    }
     if (_LtcAreaCount > 0)
         surfaceData.emission += LtcDirectLight(inputData, surfaceData);
     return UniversalFragmentPBR(inputData, surfaceData);

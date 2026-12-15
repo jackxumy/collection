@@ -79,6 +79,7 @@ namespace Water
                 bool gi = roomLights.GiEnabled;
                 Toggle("全局光照 (GI)", ref gi);
                 roomLights.GiEnabled = gi;
+                if (gi) Slider("实时漫反射 GI（0 关闭）", ref roomLights.BounceStrength, 0, 3);
             }
             float intensity = classroomSun.intensity, shadow = classroomSun.shadowStrength;
             const float maxFixtureIntensity = 20f;
