@@ -1,68 +1,237 @@
+#pragma kernel TraceFixtures
+#pragma kernel TraceSun
+#pragma kernel Inject
+#pragma kernel Propagate
+#pragma kernel ProjectField
+#pragma kernel DepthPyramid
 #pragma kernel Gather
-#pragma kernel Filter
+#pragma kernel ResolveField FIELD_ON
+#pragma kernel ResolveScreen
+#include "RoomField.hlsl"
 
-Texture2D<float4> _Position, _Normal, _Radiance, _Raw;
-RWTexture2D<float4> _Output;
-float4 _Size;
-float _ProjectionScale;
+Texture2D<float4> _Position, _Normal, _Radiance, _Raw, _History, _HistoryGeo;
+// URP binds this RTHandle globally in the depth prepass. It is not a temporary RT id.
+Texture2D<float> _CameraDepthTexture;
+RWTexture2D<float2> _HalfZ, _QuarterZ, _EighthZ;
+Texture2D<float2> _Z2, _Z4, _Z8;
+RWTexture2D<float4> _Output, _NextHistory, _NextGeo;
+float4 _Size;              // half res, 1/half res
+float4 _DepthParams;       // full res, linear depth coefficients
+float4 _Eye;               // xyz, projection scale in pixels
+float3 _Right, _Up;
+float4x4 _PreviousVP;
+float _HistoryWeight;
+int _Mode, _UseNear;
+
+groupshared float2 pyramid[64];
+
+float EyeDepth(uint2 pixel)
+{
+    float z=_CameraDepthTexture[min(pixel,uint2(_DepthParams.xy)-1)];
+    return rcp(z*_DepthParams.z+_DepthParams.w);
+}
+
+float2 MinMax4(uint a,uint b,uint c,uint d)
+{
+    float2 p=pyramid[a], q=pyramid[b], r=pyramid[c], s=pyramid[d];
+    return float2(min(min(p.x,q.x),min(r.x,s.x)),max(max(p.y,q.y),max(r.y,s.y)));
+}
+
+// 2x, 4x and 8x conservative intervals from the full camera depth prepass. Both min
+// and max are in eye metres, so the rejection rule is independent of reversed Z.
+[numthreads(8,8,1)]
+void DepthPyramid(uint2 id : SV_DispatchThreadID,uint lane : SV_GroupIndex)
+{
+    uint2 u=id*2;
+    float a=EyeDepth(u), b=EyeDepth(u+uint2(1,0)), c=EyeDepth(u+uint2(0,1)), d=EyeDepth(u+1);
+    float2 z=float2(min(min(a,b),min(c,d)),max(max(a,b),max(c,d)));
+    bool valid=all(id<uint2(_Size.xy));
+    if(valid) _HalfZ[id]=z;
+    pyramid[lane]=z;
+    GroupMemoryBarrierWithGroupSync();
+    if(all((id&1)==0))
+    {
+        float2 z4=MinMax4(lane,lane+1,lane+8,lane+9);
+        if(valid) _QuarterZ[id>>1]=z4;
+        pyramid[lane]=z4;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(valid && all((id&3)==0))
+        _EighthZ[id>>2]=MinMax4(lane,lane+2,lane+16,lane+18);
+}
+
+// Refine only intervals straddling the candidate. Avoid treating distant foreground
+// silhouettes as infinitely thick walls, especially around desks and railings.
+bool Blocked(uint2 uv, float z)
+{
+    float limit=z-max(.035,.008*z);
+    float2 range=_Z8[uv>>2];
+    if(range.x>=limit || range.y<z-.38) return false;
+    if(range.y>=limit)
+    {
+        range=_Z4[uv>>1];
+        if(range.x>=limit || range.y<z-.38) return false;
+    }
+    float2 fine=_Z2[uv];
+    return fine.x<limit && fine.y>z-.38 && (fine.y<limit || fine.x>z-.16);
+}
+
+// Project a finite-thickness visible sample into a 32-sector slice. Mapping the
+// sine of elevation to sector number incorporates the receiver cosine measure.
+// As in the earlier WorldGI bitmask pass, only newly covered sectors may emit.
+uint SectorMask(float a,float b)
+{
+    uint lo=min(31u,(uint)floor(saturate(min(a,b))*32));
+    uint hi=min(32u,(uint)ceil(saturate(max(a,b))*32));
+    return (0xffffffffu << lo) & ((0xffffffffu >> (32u-max(hi,1u))) * (hi>lo ? 1u : 0u));
+}
 
 [numthreads(8,8,1)]
 void Gather(uint2 id : SV_DispatchThreadID)
 {
     if (any(id >= uint2(_Size.xy))) return;
-    float4 p = _Position[id];
-    if (p.w <= 0) { _Output[id] = 0; return; }
-    float3 n = _Normal[id].xyz;
-    // Fixed per-pixel rotation avoids temporal noise. Radius is bounded in metres and pixels.
-    float angle = 6.2831853 * frac(52.982 * frac(dot(float2(id),float2(.06711,.00584))));
-    float2 dir = float2(cos(angle),sin(angle));
-    float radius = min(_Size.y*.28, 2.4*_ProjectionScale/p.w);
-    float3 sum = 0;
-    const int count = 48;
-    [loop] for (int i=0; i<count; ++i)
+    float4 p=_Position[id];
+    if(p.w<=0) { _Output[id]=0; return; }
+    float3 n=_Normal[id].xyz;
+    float3 view=normalize(_Eye.xyz-p.xyz);
+    float radius=min(_Size.y*.27,1.55*_Eye.w/p.w);
+    float noise=frac(52.982 * frac(dot(float2(id),float2(.06711,.00584))));
+    float2 dir=float2(cos(noise*3.141593),sin(noise*3.141593));
+    float3 total=0;
+    float covered=0;
+    [unroll] for(int slice=0;slice<2;slice++)
     {
-        dir = mul(float2x2(-.737369,-.67549,.67549,-.737369),dir);
-        float t = (i+.5)/count;
-        int2 q = int2(round(float2(id)+dir*radius*t));
-        if (any(q<0) || any(q>=_Size.xy)) continue;
-        float4 s = _Position[q];
-        float3 v = s.xyz-p.xyz;
-        float d2 = dot(v,v);
-        if (s.w<=0 || d2<.0016 || d2>5.76) continue;
-        float3 ray = v*rsqrt(d2);
-        float cosine = saturate(dot(n,ray)-.035)*saturate(dot(_Normal[q].xyz,-ray)-.035);
-        if (cosine<=0) continue;
-        // Perspective-correct segment depths reject intervening foreground geometry.
-        uint2 a = (id*2u+uint2(q))/3u, b = (id+uint2(q)*2u)/3u;
-        float za = _Position[a].w, zb = _Position[b].w;
-        float z = 3*p.w*s.w;
-        if ((za>0 && za+.08<z/(2*s.w+p.w)) || (zb>0 && zb+.08<z/(s.w+2*p.w))) continue;
-        // Projected patch area / PI for a linearly spaced disk spiral.
-        float r = radius*s.w/_ProjectionScale;
-        float weight = cosine*min(.14,2*t*r*r/(count*(d2+.008)))*saturate(1-d2/5.76);
-        sum += min(_Radiance[q].rgb,4.0)*weight;
+        float3 axis=_Right*dir.x+_Up*dir.y;
+        float3 tangent=normalize(axis-view*dot(axis,view));
+        float2 proj=float2(dot(n,view),dot(n,tangent));
+        float len=max(.001,length(proj));
+        float3 perp=(tangent*proj.x-view*proj.y)/len;
+        uint occupied=0;
+        [unroll] for(int side=0;side<2;side++)
+        {
+            float signDir=side==0 ? 1 : -1;
+            [loop] for(int j=0;j<6;j++)
+            {
+                float t=(j+.4+.35*frac(noise*7.31))/6;
+                int2 q=int2(round(float2(id)+dir*signDir*max(1.0,radius*t*t)));
+                if(any(q<0) || any(q>=int2(_Size.xy))) break;
+                float4 hit=_Position[q];
+                float3 v=hit.xyz-p.xyz;
+                float d2=dot(v,v);
+                float h=dot(n,v);
+                if(hit.w<=0 || h<=.012 || d2>2.4025 || d2<.0009) continue;
+                float d=sqrt(d2);
+                if(h<.012+.028*d) continue;
+                float3 l=v/d;
+                float3 tail=normalize(v-view*(.055+.09*d));
+                float a=.5+.5*dot(l,perp);
+                float b=.5+.5*dot(tail,perp);
+                uint bits=SectorMask(a,b);
+                uint newBits=bits&~occupied;
+                occupied|=bits;
+                if(newBits==0) continue;
+                float facing=saturate(dot(_Normal[q].xyz,-l));
+                if(facing<.025) continue;
+                uint2 mid=(id+uint2(q))>>1;
+                if(Blocked(mid,2*p.w*hit.w/(p.w+hit.w))) continue;
+                float fade=1-smoothstep(.2,1.55,d);
+                float weight=countbits(newBits)*(1.0/32)*len*fade*sqrt(facing);
+                float3 light=_Radiance[q].rgb;
+                total+=light*(weight/(1+.14*max(light.x,max(light.y,light.z))));
+            }
+        }
+        covered+=countbits(occupied)*(1.0/32);
+        dir=float2(-dir.y,dir.x);
     }
-    _Output[id] = float4(sum,1);
+    _Output[id]=float4(total*.5,covered*.5);
+}
+
+// 12x12 cache for an 8x8 block with a two-texel border.
+groupshared float4 positions[144], normals[144], samples[144];
+
+void Resolve(uint2 id,uint lane,uint2 local)
+{
+    [loop] for(uint k=lane;k<144;k+=64)
+    {
+        int2 p=clamp(int2(id-local)+int2(k%12,k/12)-2,0,int2(_Size.xy)-1);
+        positions[k]=_Position[p];
+        normals[k]=_Normal[p];
+        samples[k]=_UseNear ? _Raw[p] : 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(any(id>=uint2(_Size.xy))) return;
+    int center=(local.y+2)*12+local.x+2;
+    float4 pos=positions[center];
+    if(pos.w<=0)
+    {
+        _Output[id]=0; _NextHistory[id]=0; _NextGeo[id]=0; return;
+    }
+    float3 n=normals[center].xyz;
+    float4 sum=0;
+    float3 m2=0;
+    float weights=0;
+    if(_UseNear)
+    {
+        [unroll] for(int y=-2;y<=2;y++)
+        [unroll] for(int x=-2;x<=2;x++)
+        {
+            int q=center+y*12+x;
+            float3 v=positions[q].xyz-pos.xyz;
+            float w=saturate(5*dot(n,normals[q].xyz)-4)*saturate(1-abs(dot(v,n))*30)
+                    *saturate(1-dot(v,v)*20)/(1+.30*(x*x+y*y));
+            float4 s=samples[q];
+            sum+=w*s;
+            m2+=w*s.rgb*s.rgb;
+            weights+=w;
+        }
+    }
+    float inv=rcp(max(weights,.001));
+    float4 filtered=sum*inv;
+    float historyCount=1;
+    if(_HistoryWeight>0 && _UseNear)
+    {
+        float4 clip=mul(_PreviousVP,float4(pos.xyz,1));
+        float2 uv=clip.xy*(.5/max(.001,clip.w))+.5;
+        if(clip.w>0 && all(uv>=0) && all(uv<1))
+        {
+            int2 q=min(int2(uv*_Size.xy),int2(_Size.xy)-1);
+            float4 geom=_HistoryGeo[q];
+            if(abs(clip.w-geom.w)<.025+.004*clip.w && dot(n,geom.xyz)>.92)
+            {
+                float4 prev=_History[q];
+                float3 sigma=sqrt(max(0,m2*inv-filtered.rgb*filtered.rgb));
+                float3 diff=abs(prev.rgb-filtered.rgb);
+                float error=dot(diff,float3(.21,.72,.07));
+                float response=smoothstep(.015,.09,error);
+                float3 limit=min(.002,filtered.rgb)+sigma*lerp(1.15,.5,response);
+                float alpha=min(_HistoryWeight,prev.a/(prev.a+1))*(1-response);
+                filtered.rgb+=alpha*clamp(prev.rgb-filtered.rgb,-limit,limit);
+                historyCount=min(prev.a+1,12);
+            }
+        }
+    }
+    _NextGeo[id]=float4(n,pos.w);
+    _NextHistory[id]=float4(filtered.rgb,historyCount);
+    float3 world=0;
+    #ifdef FIELD_ON
+        world=ProbeIrradiance(pos.xyz,n);
+    #endif
+    float3 screen=filtered.rgb;
+    float3 gi=world+screen;
+    if(_Mode==2) gi=screen;
+    if(_Mode==3 || _Mode==4) gi=world;
+    if(_Mode==5) gi=1-filtered.a;
+    _Output[id]=float4(gi,1);
 }
 
 [numthreads(8,8,1)]
-void Filter(uint2 id : SV_DispatchThreadID)
+void ResolveField(uint2 id : SV_DispatchThreadID,uint lane : SV_GroupIndex,uint2 local : SV_GroupThreadID)
 {
-    if (any(id >= uint2(_Size.xy))) return;
-    float4 p = _Position[id];
-    if (p.w<=0) { _Output[id]=0; return; }
-    float3 n = _Normal[id].xyz;
-    float3 total = 0;
-    float weights = 0;
-    [loop] for (int y=-2;y<=2;y++)
-    [loop] for (int x=-2;x<=2;x++)
-    {
-        int2 q = clamp(int2(id)+int2(x,y),0,int2(_Size.xy)-1);
-        float3 d = _Position[q].xyz-p.xyz;
-        float w = saturate(5*dot(n,_Normal[q].xyz)-4) * saturate(1-abs(dot(d,n))*24)
-                * saturate(1-dot(d,d)*16)/(1+.25*(x*x+y*y));
-        total += w*_Raw[q].rgb;
-        weights += w;
-    }
-    _Output[id] = float4(min(total/max(weights,.001),.65),1);
+    Resolve(id,lane,local);
+}
+
+[numthreads(8,8,1)]
+void ResolveScreen(uint2 id : SV_DispatchThreadID,uint lane : SV_GroupIndex,uint2 local : SV_GroupThreadID)
+{
+    Resolve(id,lane,local);
 }

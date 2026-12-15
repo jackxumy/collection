@@ -174,8 +174,45 @@ half3 DynamicGIIndirect(InputData inputData, SurfaceData surfaceData)
 float _ClassroomNight;
 float _ClassroomGiOff;
 float _RoomBounce;
+float _RoomHasField, _RoomView;
+float4 _RoomSize;
 TEXTURE2D(_RoomIndirect);
 TEXTURE2D(_RoomSurface);
+TEXTURE2D(_RoomNormals);
+#include "../ClassRoom/RoomSample.hlsl"
+
+// Reconstruct on the receiving plane, not across the silhouette of a chair or desk.
+float3 RoomIrradiance(InputData inputData)
+{
+    float2 grid = inputData.normalizedScreenSpaceUV * _RoomSize.xy - .5;
+    float2 t = frac(grid);
+    int2 first = int2(floor(grid));
+    float3 total = 0;
+    float weight = 0;
+    [unroll] for (int j=0;j<4;j++)
+    {
+        int2 corner = int2(j&1,j>>1);
+        int2 cell = clamp(first+corner,0,int2(_RoomSize.xy)-1);
+        float4 hit = LOAD_TEXTURE2D(_RoomSurface, cell);
+        float3 n = LOAD_TEXTURE2D(_RoomNormals, cell).xyz;
+        float3 delta = hit.xyz - inputData.positionWS;
+        float2 bilinear = lerp(1-t,t,float2(corner));
+        float w = bilinear.x*bilinear.y * saturate(3*dot(n,inputData.normalWS)-1.65)
+                  * saturate(1-abs(dot(n,delta))*45) * saturate(1-dot(delta,delta)*40);
+        total += w*LOAD_TEXTURE2D(_RoomIndirect, cell).rgb;
+        weight += w;
+    }
+    // A thin pipe or desk leg may cover none of the four half-res samples.
+    // Recover the world contribution at the actual fragment instead of a black halo.
+    float3 value=total/max(.09,weight);
+    UNITY_BRANCH
+    if (weight<.2 && _RoomHasField>.5 && _RoomView!=2 && _RoomView!=5)
+    {
+        float3 fallback=ProbeIrradiance(inputData.positionWS,inputData.normalWS);
+        value=lerp(fallback,value,smoothstep(.02,.2,weight));
+    }
+    return value;
+}
 
 half4 LtcUniversalFragmentPBR(InputData inputData, SurfaceData surfaceData)
 {
@@ -183,35 +220,38 @@ half4 LtcUniversalFragmentPBR(InputData inputData, SurfaceData surfaceData)
     // Realtime fixtures and the LTC strip remain independent.
     inputData.bakedGI *= lerp(1.0, half3(0.018, 0.032, 0.076), _ClassroomNight);
     surfaceData.occlusion *= lerp(1.0, 0.16, _ClassroomNight);
-    if (_ClassroomGiOff > 0.5)
+    bool giOff = _ClassroomGiOff > 0.5;
+    bool overrideGI = !giOff && _DynamicGIEnabled > 0.5;
+    half4 diagnostic = 0;
+    if (overrideGI)
     {
-        inputData.bakedGI = 0;
-        surfaceData.occlusion = 0;
-    }
-    else if (_DynamicGIEnabled > 0.5)
-    {
-        // The traced GI replaces URP's unoccluded SH ambient and reflection probes (Lumen-style ownership of indirect light).
         half3 indirect = DynamicGIIndirect(inputData, surfaceData);
         if (_DynamicGIOnly > 0.5)
-            return half4(indirect, 1.0);
-        inputData.bakedGI = 0;
-        surfaceData.occlusion = 0;
+            diagnostic = half4(indirect, 1.0);
         surfaceData.emission += indirect;
     }
+    // The legacy full replacement path owns both diffuse and specular GI.
+    half keepEnvironment = (giOff || overrideGI) ? 0 : 1;
+    inputData.bakedGI *= keepEnvironment;
+    surfaceData.occlusion *= keepEnvironment;
     #if defined(LIGHTMAP_ON)
     if (_DynamicGIEnabled <= 0.5 && _GiApplyBakedSky != 0)
         inputData.bakedGI *= _GiBakedSkyColor;
     #endif
     // Keep probe reflections and the baked room. Only inject local diffuse transport.
-    if (_RoomBounce > 0 && _ClassroomGiOff < .5 && _DynamicGIEnabled < .5)
+    if (_RoomBounce > 0 && !giOff && !overrideGI)
     {
-        float2 uv = inputData.normalizedScreenSpaceUV;
-        float4 hit = SAMPLE_TEXTURE2D_LOD(_RoomSurface, sampler_PointClamp, uv, 0);
-        float3 delta = hit.xyz - inputData.positionWS;
-        float valid = step(.001,hit.w) * saturate(1-dot(delta,delta)*100);
-        inputData.bakedGI += SAMPLE_TEXTURE2D_LOD(_RoomIndirect, sampler_LinearClamp, uv, 0).rgb
-                           * (_RoomBounce * valid);
+        float3 indirect = RoomIrradiance(inputData);
+        if (_RoomView > .5)
+        {
+            float gain=_RoomView==5 ? 1 : _RoomView==2 ? 64 : _RoomView==4 ? 48 : 12;
+            diagnostic = half4(max(0,indirect) * gain,1);
+        }
+        // The solar delta is signed. Never remove the entire sky contribution.
+        inputData.bakedGI += max(-.55*inputData.bakedGI, indirect*_RoomBounce);
     }
+    if (diagnostic.a > 0)
+        return diagnostic;
     if (_LtcAreaCount > 0)
         surfaceData.emission += LtcDirectLight(inputData, surfaceData);
     return UniversalFragmentPBR(inputData, surfaceData);

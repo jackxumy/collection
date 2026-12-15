@@ -37,8 +37,10 @@ Shader "Collection/Classroom Window Glass"
                 return output;
             }
 
+            float _RoomView;
             half4 Frag(Varyings input) : SV_Target
             {
+                if (_RoomView > .5) return half4(0,0,0,1);
                 // The zero-opacity export portal has no physical glass.
                 if (_BaseColor.a <= 0.0)
                     return 0;

@@ -11,6 +11,7 @@ public sealed class ClassroomLighting : MonoBehaviour
     [SerializeField] private LtcAreaLight board;
     [SerializeField] private Renderer boardShade;
     [SerializeField] private Light frontHall;
+    [SerializeField] private Light rearHall;
 
     static readonly int GiOff = Shader.PropertyToID("_ClassroomGiOff");
     static readonly int Night = Shader.PropertyToID("_ClassroomNight");
@@ -34,9 +35,32 @@ public sealed class ClassroomLighting : MonoBehaviour
     public float PendantIntensity => pendants[0].intensity;
     public float BoardIntensity => board.Intensity;
     public bool GiEnabled { get; set; } = true;
+    public bool CompareBaked { get; set; }
+    public bool FieldAvailable { get; internal set; } = true;
     public static ClassroomLighting Active { get; private set; }
+    internal event System.Action Disabled;
     [Range(0, 3)] public float BounceStrength = 1f;
+    [Header("Diffuse transport")]
+    public bool UseScreen = true;
+    public bool UseField = true;
+    public bool UseMultiBounce = true;
+    public bool UseTemporal = true;
+    public enum View { Final, Indirect, Screen, Field, HigherOrder, Visibility }
+    public View Display;
+    internal Light Sun => sun;
+    internal LtcAreaLight Strip => board;
+    internal Light Fixture(int i) => i < 6 ? (pendants != null && i < pendants.Length ? pendants[i] : null)
+                                         : i == 6 ? frontHall : rearHall;
+    public bool SupportsView(View view)
+    {
+        bool field = FieldAvailable && UseField;
+        if (view==View.Screen || view==View.Visibility) return UseScreen || (!FieldAvailable && UseField);
+        if (view==View.Field) return field;
+        if (view==View.HigherOrder) return field && UseMultiBounce;
+        return true;
+    }
     float initialBounce;
+    bool initialScreen, initialField, initialMulti, initialTemporal;
 
     public float FrontHallIntensity => frontHall.intensity;
 
@@ -53,6 +77,10 @@ public sealed class ClassroomLighting : MonoBehaviour
         if (!Application.IsPlaying(gameObject)) return;
         initialPendants = PendantIntensity;
         initialBounce = BounceStrength;
+        initialScreen = UseScreen;
+        initialField = UseField;
+        initialMulti = UseMultiBounce;
+        initialTemporal = UseTemporal;
         initialBoard = BoardIntensity;
         initialSize = board.Size;
         initialTint = board.Tint;
@@ -99,13 +127,15 @@ public sealed class ClassroomLighting : MonoBehaviour
         RenderPipelineManager.beginCameraRendering -= BeginCamera;
         RenderPipelineManager.endCameraRendering -= EndCamera;
         ResetGlobals();
+        Disabled?.Invoke();
     }
 
     void SetGlow(Renderer shade, float ratio)
     {
         properties ??= new MaterialPropertyBlock();
         shade.GetPropertyBlock(properties);
-        properties.SetColor(Emission, shade.sharedMaterial.GetColor(Emission) * ratio);
+        // HDR emission is already linear. SetColor would convert it again on a preset reset.
+        properties.SetVector(Emission, shade.sharedMaterial.GetVector(Emission) * ratio);
         shade.SetPropertyBlock(properties);
     }
 
@@ -117,12 +147,23 @@ public sealed class ClassroomLighting : MonoBehaviour
         frontHall.intensity = hall;
     }
 
-    public void RestoreLights()
+    public void RestoreFixtures()
     {
         board.Configure(initialSize, initialTint, initialBoard, initialRange);
+        SetLights(initialPendants, initialBoard, initialHall);
+    }
+
+    public void RestoreLights()
+    {
+        RestoreFixtures();
         GiEnabled = true;
         BounceStrength = initialBounce;
-        SetLights(initialPendants, initialBoard, initialHall);
+        UseScreen = initialScreen;
+        UseField = initialField;
+        UseMultiBounce = initialMulti;
+        UseTemporal = initialTemporal;
+        Display = View.Final;
+        CompareBaked = false;
     }
 }
 

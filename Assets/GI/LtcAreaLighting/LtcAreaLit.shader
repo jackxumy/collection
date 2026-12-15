@@ -189,6 +189,8 @@ Shader "Collection/LTC Area Lit"
             #pragma target 4.5
             #pragma vertex GiSourceVertex
             #pragma fragment GiSourceFragment
+            #pragma shader_feature_local_fragment _EMISSION
+            #pragma multi_compile_fragment _ _LIGHT_COOKIES
             #pragma multi_compile_fragment _ _ADDITIONAL_LIGHT_SHADOWS
             #pragma shader_feature_local_fragment _ALPHATEST_ON
             #pragma shader_feature_local_fragment _METALLICSPECGLOSSMAP
@@ -244,8 +246,10 @@ Shader "Collection/LTC Area Lit"
             SourceOutput GiSourceFragment(SourceVaryings input)
             {
                 UNITY_SETUP_INSTANCE_ID(input);
+                // Both targets are offscreen and share raster orientation. URP sets
+                // _ScaleBiasRt later in DrawObjectsPass. Applying that stale value
+                // here would sample a single depth row on the first camera render.
                 float2 screenUV = input.positionCS.xy / ceil(GetScaledScreenParams().xy * .5);
-                TransformNormalizedScreenUV(screenUV);
                 float depth = SampleSceneDepth(screenUV);
                 float sceneEye = LinearEyeDepth(depth, _ZBufferParams);
                 float surfaceEye = -TransformWorldToView(input.positionWS).z;
@@ -265,6 +269,9 @@ Shader "Collection/LTC Area Lit"
                 Light sun = GetMainLight(shadow);
                 half3 irradiance = sun.color * saturate(dot(normal, sun.direction)) *
                     (sun.shadowAttenuation * sun.distanceAttenuation);
+                // In hybrid mode the mixed sun is relit in the world cache relative
+                // to the authored bake. Capture fixtures here, without a second sun.
+                if (_RoomHasField > .5) irradiance = 0;
                 uint lightCount = GetAdditionalLightsCount();
                 for (uint i = 0; i < lightCount; i++)
                 {
@@ -283,7 +290,8 @@ Shader "Collection/LTC Area Lit"
                 }
 
                 SourceOutput output;
-                output.radiance = half4(clamp(outgoing, 0, 8), 1);
+                // Fixture diffusers have their own shader and do not enter this pass.
+                output.radiance = half4(clamp(outgoing + surface.emission, 0, 32), 1);
                 output.worldEye = float4(input.positionWS, surfaceEye);
                 output.normal = half4(normal, 1);
                 return output;

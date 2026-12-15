@@ -31,8 +31,10 @@ Shader "Classroom/Afternoon glazing"
                 o.clip = TransformWorldToHClip(o.world);
                 return o;
             }
+            float _RoomView;
             half4 Frag(Varyings i) : SV_Target
             {
+                if (_RoomView > .5) return half4(0,0,0,1);
                 float3 ray = normalize(i.world - GetCameraPositionWS());
                 float3 sky = lerp(_Horizon.rgb, _Zenith.rgb, smoothstep(-0.13, 0.42, ray.y));
                 sky *= lerp(0.31, 1.0, smoothstep(-0.32, 0.05, ray.y));

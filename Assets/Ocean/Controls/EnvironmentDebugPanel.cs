@@ -31,7 +31,11 @@ namespace Water
         [SerializeField] private UnityEngine.Rendering.Volume classroomVolume;
         [SerializeField] private Light corridorLight;
         private static readonly string[] ClassroomTabs = { "教室", "云", "天空", "雾" };
-        private bool boardOptions;
+        private bool boardOptions, giOptions;
+        private static readonly string[] GiViews = { "最终画面", "实时反弹", "近场", "世界探针", "二三次反弹", "近场可见性" };
+        private static readonly string[] LightingStudies = { "午后", "斜阳", "晚自习" };
+        private int study;
+        private bool hideClassroomHandle;
         private Light classroomSun;
         private ClassroomLighting roomLights;
         private ColorAdjustments colors;
@@ -73,13 +77,49 @@ namespace Water
 
         private void DrawClassroom()
         {
+            if (roomLights != null)
+            {
+                GUILayout.BeginHorizontal();
+                for(int i=0;i<LightingStudies.Length;i++)
+                    if (GUILayout.Button(LightingStudies[i],i==study ? selectedStyle : buttonStyle))
+                        SetStudy(i);
+                GUILayout.EndHorizontal();
+                GUILayout.Label("F5 按住对比原烘焙  ·  F6 切换灯光  ·  F7 隐藏侧标", mutedStyle);
+            }
             GUILayout.Label("实时灯光", labelStyle);
             if (roomLights != null)
             {
                 bool gi = roomLights.GiEnabled;
                 Toggle("全局光照 (GI)", ref gi);
                 roomLights.GiEnabled = gi;
-                if (gi) Slider("实时漫反射 GI（0 关闭）", ref roomLights.BounceStrength, 0, 3);
+                if (gi)
+                {
+                    Slider("实时反弹强度（0 保留烘焙）", ref roomLights.BounceStrength, 0, 3);
+                    Foldout("间接光分解  ·  " + GiViews[(int)roomLights.Display], ref giOptions);
+                    if (giOptions)
+                    {
+                        Toggle("屏幕空间近场", ref roomLights.UseScreen);
+                        Toggle("世界空间探针", ref roomLights.UseField);
+                        if (!roomLights.FieldAvailable && roomLights.UseField)
+                            GUILayout.Label("未加载探针数据，已切换到屏幕空间。",mutedStyle);
+                        if (roomLights.UseField) Toggle("多次反弹", ref roomLights.UseMultiBounce);
+                        if (roomLights.UseScreen) Toggle("时域重投影", ref roomLights.UseTemporal);
+                        for (int row=0;row<2;row++)
+                        {
+                            GUILayout.BeginHorizontal();
+                            for(int col=0;col<3;col++)
+                            {
+                                int i=row*3+col;
+                                GUI.enabled=roomLights.SupportsView((ClassroomLighting.View)i);
+                                if (GUILayout.Button(GiViews[i], i==(int)roomLights.Display ? selectedStyle : buttonStyle))
+                                    roomLights.Display=(ClassroomLighting.View)i;
+                                GUI.enabled=true;
+                            }
+                            GUILayout.EndHorizontal();
+                        }
+                        GUILayout.Label("F3 切换视图  ·  F4 返回最终画面\n实时反弹与探针 ×12  ·  近场 ×64  ·  二三次反弹 ×48",mutedStyle);
+                    }
+                }
             }
             float intensity = classroomSun.intensity, shadow = classroomSun.shadowStrength;
             const float maxFixtureIntensity = 20f;
@@ -126,8 +166,26 @@ namespace Water
             GradeSlider("暗角", vignette.intensity, 0, 0.6f);
         }
 
+        // Runtime-only lighting studies. Leave the camera, grading and GI controls alone.
+        private void SetStudy(int index)
+        {
+            study=index;
+            roomLights.RestoreFixtures();
+            classroomSun.transform.rotation=sunRotation;
+            classroomSun.intensity=sunIntensity;
+            corridorLight.intensity=corridorIntensity;
+            if(index==0) return;
+            bool dusk=index==2;
+            classroomSun.transform.rotation=Quaternion.Euler(dusk ? -5f : 12f, sunRotation.eulerAngles.y+(dusk ? 0f : 8f),0);
+            classroomSun.intensity=dusk ? sunIntensity : 5.1f;
+            roomLights.SetLights(dusk ? 4.8f : .5f,0,dusk ? 1.7f : .35f);
+            roomLights.SetBoard(roomLights.BoardSize,new Color(1f,.86f,.68f),dusk ? 1.45f : .06f);
+            corridorLight.intensity=dusk ? 1.2f : .35f;
+        }
+
         private void ResetClassroom()
         {
+            study=0;
             if (roomLights != null) roomLights.RestoreLights();
             classroomSun.intensity = sunIntensity;
             classroomSun.shadowStrength = sunShadow;
@@ -153,6 +211,7 @@ namespace Water
                 if (panel == null || !panel.isActiveAndEnabled || Cursor.lockState == CursorLockMode.Locked)
                     return false;
                 Vector2 mouse = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y) / panel.Scale;
+                if (!panel.expanded && panel.roomLights && panel.hideClassroomHandle) return false;
                 return (panel.expanded ? panel.PanelRect : panel.HandleRect).Contains(mouse);
             }
         }
@@ -222,6 +281,16 @@ namespace Water
         private void Update()
         {
             if (Input.GetKeyDown(KeyCode.F1) || (classroomVolume != null && Input.GetKeyDown(KeyCode.F2))) ToggleExpanded();
+            if (!roomLights) return;
+            roomLights.CompareBaked=Input.GetKey(KeyCode.F5);
+            if (Input.GetKeyDown(KeyCode.F6)) SetStudy((study+1)%LightingStudies.Length);
+            if (Input.GetKeyDown(KeyCode.F7)) hideClassroomHandle=!hideClassroomHandle;
+            if (Input.GetKeyDown(KeyCode.F3) && roomLights.GiEnabled && roomLights.BounceStrength>0)
+            {
+                do roomLights.Display=(ClassroomLighting.View)(((int)roomLights.Display+1)%GiViews.Length);
+                while(!roomLights.SupportsView(roomLights.Display));
+            }
+            if (Input.GetKeyDown(KeyCode.F4)) roomLights.Display=ClassroomLighting.View.Final;
         }
 
         private static Texture2D Solid(Color color)
@@ -279,6 +348,7 @@ namespace Water
                 GUI.depth = -100;
                 if (!expanded)
                 {
+                    if (roomLights && hideClassroomHandle) return;
                     if (GUI.Button(HandleRect, "调试\n\n›\n\nF1", buttonStyle)) ToggleExpanded();
                     return;
                 }
@@ -604,6 +674,7 @@ namespace Water
 
         private void OnDisable()
         {
+            if(roomLights) roomLights.CompareBaked=false;
             if (activePanel == this) activePanel = null;
         }
 

@@ -39,8 +39,10 @@ Shader "Collection/Classroom Lamp Diffuser"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             float _ClassroomNight;
             float _ClassroomGiOff;
+            float _RoomView;
             half4 ShadeLighting(InputData inputData, SurfaceData surfaceData)
             {
+                if (_RoomView > .5) return half4(0,0,0,1);
                 inputData.bakedGI *= lerp(1.0, half3(0.018, 0.032, 0.076), _ClassroomNight);
                 surfaceData.occlusion *= lerp(1.0, 0.16, _ClassroomNight);
                 surfaceData.occlusion *= 1.0 - _ClassroomGiOff;

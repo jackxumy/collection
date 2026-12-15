@@ -13215,6 +13215,7 @@ MonoBehaviour:
   board: {fileID: 226369908}
   boardShade: {fileID: 226369907}
   frontHall: {fileID: 226369906}
+  rearHall: {fileID: 1364753435}
 --- !u!1 &1495083084
 GameObject:
   m_ObjectHideFlags: 0
