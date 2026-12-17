@@ -145,12 +145,12 @@ float2 ProjectWaterRay(float2 xz, float receiverY, float3 sun, float stepSize,
 float3 WaveSunlight(float3 receiver, float receiverShadow, out float3 towardsEntry)
 {
     towardsEntry = float3(0,1,0);
-    if (_IslandSolutionReady < .5 || _VoxelSunDirection.y <= 0 || _VoxelDaylight <= .03) return 0;
+    if (_IslandSolutionReady < .5 || _CollectionSunDirection.y <= 0 || _CollectionDaylight <= .03) return 0;
     float2 uv = WaterSampleUV(receiver.xz);
     if (any(uv <= 0) || any(uv >= 1)) return 0;
     float depth = ShoreWaterLevel(receiver.xz)-receiver.y;
     if (depth <= .01 || depth >= 24) return 0;
-    float3 sun = SkyApparentSunDirection(_VoxelSunDirection, _OceanOptics.x);
+    float3 sun = SkyApparentSunDirection(_CollectionSunDirection, _OceanOptics.x);
     float3 flatRay = refract(-sun,float3(0,1,0),1.0/1.333);
     float2 source = receiver.xz - flatRay.xz * depth / max(.15,-flatRay.y);
     // Resolve optical ripples independently of the hydraulic grid. Widen
@@ -187,8 +187,8 @@ float3 WaveSunlight(float3 receiver, float receiverShadow, out float3 towardsEnt
     float visibility = CloudSunVisibility(entry) * min(receiverShadow,FogSceneSunVisibility(entry,true))
         * (1 - .7*smoothstep(.05,.9,foam));
     if (_WorldFogLayer.z > 0)
-        visibility *= exp(-min(20.0,FogSunOpticalDepth(entry.y,_VoxelSunDirection.y)));
-    return _VoxelSunColor * (focus*incident*visibility*smoothstep(0,.12,wet.y)
+        visibility *= exp(-min(20.0,FogSunOpticalDepth(entry.y,_CollectionSunDirection.y)));
+    return _CollectionSunColor * (focus*incident*visibility*smoothstep(0,.12,wet.y)
         * (1-smoothstep(16,24,depth))) * exp(-path*WaterExtinction(float3(.28,.12,.075)));
 }
 
@@ -224,11 +224,11 @@ float3 SubmergedObjectLight(float3 opaque, float3 receiver, float3 normal)
     float3 direction;
     float shadow = FogSceneSunVisibility(receiver + normal*.035,true);
     float3 direct = WaveSunlight(receiver,shadow,direction);
-    float3 airSun = _VoxelSunColor * saturate(dot(normal,_VoxelSunDirection)) * shadow;
+    float3 airSun = _CollectionSunColor * saturate(dot(normal,_CollectionSunDirection)) * shadow;
     float3 ambient = max(.045, float3(unity_SHAr.w,unity_SHAg.w,unity_SHAb.w));
     // Diffuse skylight survives in the reef shadow. The incident beam is
     // already shadowed at entry, so don't multiply two penumbras together.
-    float3 skyFill = float3(.052,.115,.14)*_VoxelDaylight*(.65+.35*saturate(normal.y));
+    float3 skyFill = float3(.052,.115,.14)*_CollectionDaylight*(.65+.35*saturate(normal.y));
     float3 underwater = (ambient + skyFill) * exp(-max(0,depth)*WaterExtinction(float3(.16,.075,.04)))
         + direct * saturate(dot(normal,direction)) / max(.15,direction.y);
     float3 ratio = min(4,underwater/max(.02,ambient+airSun));
@@ -306,8 +306,8 @@ float _UnderwaterBeams;
 // to the mean interface along the refracted sun, independently of the camera.
 float3 WaterBeams(float3 origin,float3 ray,float path,float3 extinction)
 {
-    if (_UnderwaterBeams <= 0 || _VoxelSunDirection.y <= 0 || path <= .001) return 0;
-    float3 sun = SkyApparentSunDirection(_VoxelSunDirection,_OceanOptics.x);
+    if (_UnderwaterBeams <= 0 || _CollectionSunDirection.y <= 0 || path <= .001) return 0;
+    float3 sun = SkyApparentSunDirection(_CollectionSunDirection,_OceanOptics.x);
     float3 light = -refract(-sun,float3(0,1,0),1.0/1.333);
     float phase = .75 * pow(max(.25,1.25-dot(ray,light)),-1.5);
     float limit = min(path, min(32.0,5.0/extinction.b));
@@ -339,7 +339,7 @@ float3 WaterBeams(float3 origin,float3 ray,float path,float3 extinction)
         if (end >= limit) break;
     }
     float3 scattering = lerp(float3(.002,.0045,.0055),float3(.06,.055,.045),_OceanBodyColor.a);
-    return sum*scattering*_VoxelSunColor*(_UnderwaterBeams*phase*saturate(sun.y*3));
+    return sum*scattering*_CollectionSunColor*(_UnderwaterBeams*phase*saturate(sun.y*3));
 }
 
 float3 WaterPathColor(float3 background,float3 origin,float3 ray,float path)
@@ -349,7 +349,7 @@ float3 WaterPathColor(float3 background,float3 origin,float3 ray,float path)
     // Retain the original submerged daylight response of the clear-water preset.
     float3 water = _OceanBodyColor.rgb;
     float3 scatter = (water + (1-_OceanBodyColor.a)*saturate(water/ClearWaterColor)*(float3(.015,.125,.158)-ClearWaterColor))
-        * (.22+.78*_VoxelDaylight);
+        * (.22+.78*_CollectionDaylight);
     return lerp(scatter,background,transmission)+WaterBeams(origin,ray,path,extinction);
 }
 

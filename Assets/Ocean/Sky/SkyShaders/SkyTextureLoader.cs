@@ -4,11 +4,10 @@ using UnityEngine.Experimental.Rendering;
 
 namespace Water
 {
-    // Original IterationRP noise and combined atmosphere table. Texture formats
-    // are explicitly linear: colour conversion would corrupt density/optical depth.
+    // Linear textures preserve density and optical depth.
     internal sealed class SkyTextureLoader : IDisposable
     {
-        const float Planet=6360f,Top=6420f,MoonStrength=.025f;
+        const float GroundRadius=6360f,Top=6420f,MoonStrength=.025f;
         public Texture3D Atmosphere { get; private set; }
         public Texture3D BaseNoise { get; private set; }
         public Texture3D DetailNoise { get; private set; }
@@ -86,22 +85,22 @@ namespace Water
         static float Coord(float x,float original,float combined) => (.5f+Mathf.Clamp01(x)*(original-1))/combined;
         public void Lighting(float altitude,Vector3 sunDirection,out Color solar,out Color lunar,out Color skylight)
         {
-            float r=Mathf.Clamp(Planet+Mathf.Max(altitude,1)*.001f,Planet+.001f,Top-.001f);
+            float r=Mathf.Clamp(GroundRadius+Mathf.Max(altitude,1)*.001f,GroundRadius+.001f,Top-.001f);
             solar=Direct(r,sunDirection.y); lunar=Direct(r,-sunDirection.y)*MoonStrength;
             skylight=(Irradiance(r,sunDirection.y)+Irradiance(r,-sunDirection.y)*MoonStrength)*3;
         }
         Color Direct(float r,float mu)
         {
-            float h=Mathf.Sqrt((Top-Planet)*(Top+Planet)),rho=Mathf.Sqrt((r-Planet)*(r+Planet));
+            float h=Mathf.Sqrt((Top-GroundRadius)*(Top+GroundRadius)),rho=Mathf.Sqrt((r-GroundRadius)*(r+GroundRadius));
             float distance=Mathf.Max(0,-r*mu+Mathf.Sqrt(Mathf.Max(0,r*r*mu*mu+(Top-r)*(Top+r))));
             Color transmission=Sample(Coord((distance-(Top-r))/(rho+h-(Top-r)),256,512),Coord(rho/h,64,128),0,255,0,63);
-            float sine=Planet/r,horizon=-Mathf.Sqrt(Mathf.Max(0,1-sine*sine));
+            float sine=GroundRadius/r,horizon=-Mathf.Sqrt(Mathf.Max(0,1-sine*sine));
             float visibility=Mathf.SmoothStep(0,1,Mathf.InverseLerp(-sine*.005f,sine*.005f,mu-horizon));
             return LMS(transmission*new Color(1.68194f,1.85149f,1.91198f))*visibility;
         }
         Color Irradiance(float r,float mu)
         {
-            return LMS(Sample(Coord(mu*.5f+.5f,64,512),Coord((r-Planet)/60,16,128)+.5f,0,63,64,79));
+            return LMS(Sample(Coord(mu*.5f+.5f,64,512),Coord((r-GroundRadius)/60,16,128)+.5f,0,63,64,79));
         }
         public void Dispose()
         {

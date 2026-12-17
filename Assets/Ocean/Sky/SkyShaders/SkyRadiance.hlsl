@@ -4,14 +4,8 @@
 #include "AtmosphericScattering.hlsl"
 #include "SkySolarOptics.hlsl"
 #include "AtmosphereScatteringLut.hlsl"
-float3 _VoxelSunDirection, _VoxelSunColor;
-float _VoxelDaylight, _VoxelRain, _OceanSunStrength;
-
-float PlanetLocalSkyWeight(float altitude)
-{
-    float scale=max(50,_PlanetAtmosphere.y);
-    return _PlanetAtmosphere.z>0 ? 1-smoothstep(scale,3*scale,max(0,altitude)) : 0;
-}
+float3 _CollectionSunDirection, _CollectionSunColor;
+float _CollectionDaylight, _CollectionRain, _OceanSunStrength;
 
 float SkyDiscCoverage(float3 view, float3 center, out float radiusSquared)
 {
@@ -27,11 +21,9 @@ float SkyDiscCoverage(float3 view, float3 center, out float radiusSquared)
 float3 SkyRadiance(float3 d, float altitude, float discWeight)
 {
     float3 transmission;
-    float3 apparentSun=SkyApparentSunDirection(_VoxelSunDirection,altitude);
-    float3 sky=SampleAtmosphereRadiance(altitude,d,_VoxelSunDirection,apparentSun,_VoxelRain,transmission);
-    sky=SkyTwilightTint(sky,d,_VoxelSunDirection);
-    // Sky_Overworld_FS: celestial bodies are attenuated by the same atmosphere;
-    // cloud transmittance is applied later when composing the cloud volume.
+    float3 apparentSun=SkyApparentSunDirection(_CollectionSunDirection,altitude);
+    float3 sky=SampleAtmosphereRadiance(altitude,d,_CollectionSunDirection,apparentSun,_CollectionRain,transmission);
+    sky=SkyTwilightTint(sky,d,_CollectionSunDirection);
     float sunRadius2, moonRadius2;
     float sunCoverage = SkyDiscCoverage(d, apparentSun, sunRadius2);
     float photosphere = lerp(.65, 1, sqrt(1 - sunRadius2));
@@ -42,11 +34,11 @@ float3 SkyRadiance(float3 d, float altitude, float discWeight)
     float rimRadiance = min(solarRadiance, 2.0 / max(SkyLuminance(transmission), 1e-4));
     float sun = rimRadiance * sunCoverage
         + (solarRadiance - rimRadiance) * smoothstep(0.75, 1.0, sunCoverage);
-    float moon = SkyDiscCoverage(d, -_VoxelSunDirection, moonRadius2);
+    float moon = SkyDiscCoverage(d, -_CollectionSunDirection, moonRadius2);
     float3 celestial=float3(1.1114,.9756,.9133)*sun;
     celestial+=float3(.8886,1.0019,1.3095)*moon*AtmosphereMoonStrength*36;
     celestial*=discWeight;
-    float night=1-smoothstep(-.18,.04,_VoxelSunDirection.y);
+    float night=1-smoothstep(-.18,.04,_CollectionSunDirection.y);
     sky=lerp(sky,max(sky*2,float3(.012,.022,.045)*lerp(.65,1,saturate(d.y))),night);
     // Longitude is undefined at the zenith and nadir.
     float longitudeX = all(d.xz == 0) ? 1.0 : d.x;
@@ -59,13 +51,7 @@ float3 SkyRadiance(float3 d, float altitude, float discWeight)
     float starRadius=max(lerp(.10,.20,frac(random*53)),starFilter*.65);
     float star=step(.994,random)*(1-smoothstep(starRadius-starFilter,starRadius+starFilter,starDistance));
     celestial+=star*night*smoothstep(-.02,.12,d.y)*lerp(float3(.7,.8,1),float3(1,.8,.65),frac(random*97))*lerp(.6,1.8,frac(random*137));
-    float3 result=max(0,sky+celestial*transmission*lerp(1,.45,_VoxelRain));
-    if(_PlanetModeEnabled>.5){
-        // Preserve the local sky under the clouds before transitioning to space.
-        float spaceStar=step(.994,random)*(1-smoothstep(starRadius-starFilter,starRadius+starFilter,starDistance));
-        float3 space=celestial+spaceStar*float3(.7,.8,1)*(1-night);
-        result=lerp(space,result,PlanetLocalSkyWeight(altitude));
-    }
+    float3 result=max(0,sky+celestial*transmission*lerp(1,.45,_CollectionRain));
     return result;
 }
 float3 SkyRadiance(float3 d) { return SkyRadiance(d, _WorldSpaceCameraPos.y, 1.0); }
@@ -86,7 +72,7 @@ float3 DistantOceanRadiance(float3 ray, float altitude)
         : float3(0.0, 0.0, 1.0);
     float3 horizon = SkyRadiance(horizontal, altitude, 0.0);
     float distanceKm = max(0.0, altitude - _OceanHorizonPlane.x) * 0.001 / max(-ray.y, 1e-6);
-    float transmission = exp(-0.045 * (1.0 + 3.0 * _VoxelRain) * distanceKm);
+    float transmission = exp(-0.045 * (1.0 + 3.0 * _CollectionRain) * distanceKm);
     // Only the broad water tint remains here. Resolved waves and specular
     // reflections belong to the mesh, where the surface normals are known.
     return horizon * lerp(1.0, float3(0.32, 0.43, 0.54), transmission);

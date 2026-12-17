@@ -55,7 +55,7 @@
 .DS_Store
 Thumbs.db
 Desktop.ini
-
+unitycheck.skill
 # Keep Assets, Packages, ProjectSettings, and Unity .meta files in Git.
 
 # Preserve renderer and script GUIDs for the Enhanced GI assets.

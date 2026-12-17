@@ -198,7 +198,7 @@ float3 OceanHorizonSky(float3 eye, float altitude)
 float3 ApplyOceanHaze(float3 color, float3 horizon, float distanceToEye)
 {
     float3 rayleigh = float3(0.0058, 0.0135, 0.0331);
-    float3 extinction = rayleigh + _HazeDensity * (1.0 + 3.0 * _VoxelRain);
+    float3 extinction = rayleigh + _HazeDensity * (1.0 + 3.0 * _CollectionRain);
     float3 transmission = exp(-extinction * (distanceToEye * 0.001));
     return color * transmission + horizon * (1.0 - transmission);
 }
@@ -301,9 +301,9 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, f
     float4 skyReflection = FilteredOceanSky(sea.reflectionNormal, view, positionWS.y, lostVariance, fresnelLimit);
 
     float3 skyAmbient = OceanSkyAmbient(positionWS.y);
-    float3 sunIrradiance = _VoxelSunColor * CloudSunVisibility(positionWS);
-    if (_WorldFogLayer.z > 0.0 && _VoxelSunDirection.y > 0.0)
-        sunIrradiance *= exp(-min(20.0, FogSunOpticalDepth(positionWS.y, _VoxelSunDirection.y)));
+    float3 sunIrradiance = _CollectionSunColor * CloudSunVisibility(positionWS);
+    if (_WorldFogLayer.z > 0.0 && _CollectionSunDirection.y > 0.0)
+        sunIrradiance *= exp(-min(20.0, FogSunOpticalDepth(positionWS.y, _CollectionSunDirection.y)));
 
     // Upwelling light from the water column: irradiance reflectance times downwelling light.
     float3 downwelling = skyAmbient + sunIrradiance * (saturate(light.y) * INV_PI);
@@ -388,11 +388,11 @@ float3 ShadeOcean(SeaSample sea, float3 positionWS, float3 view, float3 light, f
     float grazingWidth = 0.055 + unresolvedGlints * sqrt(lostVariance);
     glint *= smoothstep(0.0, grazingWidth, nDotV);
     float sceneSun = 1;
-    if ((shallow > 0 || foam.coverage > 0.002) && _VoxelDaylight > 0)
+    if ((shallow > 0 || foam.coverage > 0.002) && _CollectionDaylight > 0)
         sceneSun = FogSceneSunVisibility(positionWS,true);
     // Only the solar disc is occluded by a palm. The surrounding bright
     // sky still reflects from the same moving ripples in its shadow.
-    float shoreGlint = shallow * _VoxelDaylight;
+    float shoreGlint = shallow * _CollectionDaylight;
     float3 skyGlint = skyAmbient * min(glint,.12) * 1.6;
     color += sunIrradiance * glint * (.18 + 1.65 * shoreGlint * sceneSun)
         + skyGlint * .45 * shoreGlint * (1-sceneSun);

@@ -72,7 +72,7 @@ Shader "Hidden/Sky/WorldCloudComposite"
                     if (distanceLimit < min(_OceanHorizonPlane.z,_ProjectionParams.z)*.6)
                         return 0;
                 }
-                [branch] if (_UseCloudSky > .5 && (!hasSurface || surface.y < _VoxelCloudLayer.x))
+                [branch] if (_UseCloudSky > .5 && (!hasSurface || surface.y < _CollectionCloudLayer.x))
                 {
                     // Full-resolution depth keeps silhouettes and alpha-tested
                     // foliage out of the bilinear sky filter.

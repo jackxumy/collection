@@ -88,13 +88,13 @@ Shader "Water"
                     float2 r = (a-b)/max(a+b,1e-4);
                     float3 sky = SampleOceanSky(skyRay,0,input.positionWS.y);
                     float sunRadius;
-                    float disc = SkyDiscCoverage(skyRay,SkyApparentSunDirection(_VoxelSunDirection,input.positionWS.y),sunRadius);
-                    sky += disc * _VoxelSunColor * CloudSunVisibility(input.positionWS) * 32 * _VoxelDaylight;
+                    float disc = SkyDiscCoverage(skyRay,SkyApparentSunDirection(_CollectionSunDirection,input.positionWS.y),sunRadius);
+                    sky += disc * _CollectionSunColor * CloudSunVisibility(input.positionWS) * 32 * _CollectionDaylight;
                     return half4(WaterPathColor(lerp(sky,inner,saturate(.5*dot(r,r))),cameraPosition,eye,distanceToEye),shoreOpacity);
                 }
-                float3 light = _VoxelDaylight > 0.03
-                    ? SkyApparentSunDirection(_VoxelSunDirection, GetCameraPositionWS().y)
-                    : -_VoxelSunDirection;
+                float3 light = _CollectionDaylight > 0.03
+                    ? SkyApparentSunDirection(_CollectionSunDirection, GetCameraPositionWS().y)
+                    : -_CollectionSunDirection;
                 OceanFoam foam = EvaluateOceanFoam(input.positionWS, -eye, sea.normal, shore, waterDx, waterDy);
                 float3 color = ShadeOcean(sea, input.positionWS, -eye, light, pixelWidth, shore,
                     GetNormalizedScreenSpaceUV(input.positionCS), foam);

@@ -50,7 +50,7 @@ float SceneIntervalVisibility(float3 origin, float3 ray, float start, float end)
 {
     #if defined(FOG_SCENE_SHADOWS)
         float result = 1;
-        [branch] if (_FogSceneShadowCascades > 0 && _VoxelSunDirection.y > 0 &&
+        [branch] if (_FogSceneShadowCascades > 0 && _CollectionSunDirection.y > 0 &&
             _MainLightShadowParams.x > 0 && GetMainLightShadowFade(origin + ray * start) < 1)
         {
             float lengthWS = end - start;
@@ -73,7 +73,7 @@ float SceneIntervalVisibility(float3 origin, float3 ray, float start, float end)
 // x is diffuse sunlight, y is direct sunlight modulated by cloud transmission.
 float2 FogSource(float3 position, float footprint, float solarPhase, bool cloudShadows)
 {
-    float elevation = _VoxelSunDirection.y;
+    float elevation = _CollectionSunDirection.y;
     if (elevation <= 0.0) return 0;
     float sunlight = exp(-min(20.0, FogSunOpticalDepth(position.y, elevation)));
     float visibility = cloudShadows && sunlight > 1e-4 ? FogCloudSunVisibility(position, footprint) : 1.0;
@@ -140,12 +140,12 @@ float4 MarchFog(float3 origin, float3 ray, float enter, float layerExit, float l
     float4 fog = float4(0, 0, 0, 1);
     front = fog;
     float3 ambient = lerp(SkyLuminance(_WorldFogSky).xxx, _WorldFogSky, 0.08) * (0.32 / PI);
-    float elevation = _VoxelSunDirection.y;
-    float2 sunSlope = _VoxelSunDirection.xz / max(0.002, elevation);
+    float elevation = _CollectionSunDirection.y;
+    float2 sunSlope = _CollectionSunDirection.xz / max(0.002, elevation);
     float shadowSweep = length(ray.xz - ray.y * sunSlope);
     float pixelProjection = pixelSpread / max(0.06, elevation);
-    bool cloudShadows = _VoxelCloudsEnabled > 0.5 && _VoxelCloudCoverage > 0.0;
-    float cosine = clamp(dot(ray, _VoxelSunDirection), -1.0, 1.0);
+    bool cloudShadows = _CollectionCloudsEnabled > 0.5 && _CollectionCloudCoverage > 0.0;
+    float cosine = clamp(dot(ray, _CollectionSunDirection), -1.0, 1.0);
     float solarPhase = (CloudPhase(cosine, 0.65) * 0.85 + 0.24) * _WorldFogBeamStrength +
         0.12 + 0.18 * saturate(elevation);
 
@@ -210,7 +210,7 @@ float4 CompositeFog(float3 origin, float3 ray, float surfaceDistance, float pixe
         return cloud;
 
     float quality = clamp(_WorldFogLayer.w, 8.0, 48.0);
-    if (_VoxelReflectionPass > 0.5)
+    if (_CollectionReflectionPass > 0.5)
 #if defined(OCEAN_VOLUME_LOD)
         quality = min(quality, 12.0);
 #else

@@ -22,7 +22,7 @@ namespace Water
 
         private bool ShouldRender(in CameraData camera)
         {
-            return pass != null && (Shader.GetGlobalFloat("_VoxelCloudsEnabled") > 0.5f ||
+            return pass != null && (Shader.GetGlobalFloat("_CollectionCloudsEnabled") > 0.5f ||
                 Shader.GetGlobalVector("_WorldFogLayer").z > 0f ||
                 Shader.GetGlobalFloat("_OceanOpticsActive") > .5f) &&
                 camera.renderType == CameraRenderType.Base &&
@@ -39,14 +39,14 @@ namespace Water
                 if (ocean) inputs |= ScriptableRenderPassInput.Normal;
                 var camera = renderingData.cameraData.camera;
                 float y = camera.transform.position.y;
-                float floor = Shader.GetGlobalVector("_VoxelCloudLayer").x;
+                float floor = Shader.GetGlobalVector("_CollectionCloudLayer").x;
                 // With fog below the cloud deck the two layers can be integrated
                 // independently. Inside the deck keep exact per-pixel depth.
                 pass.UseSky = ocean && !camera.orthographic && !camera.stereoEnabled &&
                     y < floor - 5 && y >= Shader.GetGlobalVector("_OceanOptics").x &&
                     Shader.GetGlobalVector("_WorldFogLayer").y <= floor &&
-                    Shader.GetGlobalFloat("_VoxelCloudsEnabled") > .5f &&
-                    Shader.GetGlobalFloat("_VoxelCloudCoverage") > 0 &&
+                    Shader.GetGlobalFloat("_CollectionCloudsEnabled") > .5f &&
+                    Shader.GetGlobalFloat("_CollectionCloudCoverage") > 0 &&
                     camera.ViewportPointToRay(new Vector3(.5f,1,0)).direction.y > 0;
                 if (pass.UseSky) renderer.EnqueuePass(sky);
                 pass.ConfigureInput(inputs);

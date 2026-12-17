@@ -79,7 +79,7 @@ namespace Water
                     nextTime += Interval;
                 }
                 if (animated) Draw(commands, material, pass, nextTexture, nextTime);
-                commands.SetGlobalFloat("_VoxelTime", now);
+                commands.SetGlobalFloat("_CollectionTime", now);
                 commands.SetGlobalTexture("_FogCloudShadowTexture", texture);
                 commands.SetGlobalTexture("_FogCloudShadowNextTexture", animated ? nextTexture : texture);
                 context.ExecuteCommandBuffer(commands);
@@ -105,7 +105,7 @@ namespace Water
 
         private static void Draw(CommandBuffer commands, Material material, int pass, RenderTexture target, float time)
         {
-            commands.SetGlobalFloat("_VoxelTime", time);
+            commands.SetGlobalFloat("_CollectionTime", time);
             commands.SetRenderTarget(target);
             commands.SetViewport(new Rect(0, 0, Size, Size));
             CoreUtils.DrawFullScreen(commands, material, shaderPassId: pass);

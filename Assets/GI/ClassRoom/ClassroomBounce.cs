@@ -206,8 +206,6 @@ public sealed class ClassroomBounce : ScriptableRendererFeature
                     cmd.SetComputeTextureParam(cs,pyramid,"_EighthZ",z[2]);
                     cmd.DispatchCompute(cs,pyramid,(w+7)/8,(h+7)/8,1);
                     #if UNITY_EDITOR
-                    cmd.SetGlobalTexture("_RoomMinMaxDepth",z[0]);
-                    cmd.SetGlobalTexture("_RoomMinMaxDepth8",z[2]);
                     #endif
                     cmd.SetComputeTextureParam(cs,gather,"_Z2",z[0]);
                     cmd.SetComputeTextureParam(cs,gather,"_Z4",z[1]);

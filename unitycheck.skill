@@ -15,7 +15,7 @@ description: 在 Windows 上启动和验证 Unity Editor 批处理、编译、�
 
 ## 本项目中发生了什么
 
-2026-10-14 在 WorldEngine 上的实测：
+2026-10-14 在早期工程上的实测：
 
 1. 默认受限环境启动 Unity 时，日志停留在 `Connection to channel LicenseClient-xmy_2 refused` 等授权客户端连接信息，未运行验证入口。
 2. 同样的 Unity 可执行文件通过命令工具请求 `sandbox_permissions: "require_escalated"`，提供仅针对这次 Unity 验证的理由，并获得当前审批机制允许后，日志出现 `Successfully connected to LicensingClient` 和 `Successfully resolved entitlement details`。
@@ -84,13 +84,13 @@ Get-CimInstance Win32_Process -Filter "Name='Unity.exe'" | ForEach-Object {
 
 需要 GPU 的截图、深度遮挡或体积渲染验证不能添加 `-nographics`。是否指定 `-force-d3d11` 等图形参数应按项目目标决定，不要默认换图形后端。
 
-下面是本项目同步、静态验证入口的启动示例。执行前确认副本已就绪；需要更多访问权限时，必须由命令工具以获准的执行上下文运行这段代码。
+下面的示例从项目根目录启动海岛水流验证。执行前确认副本已就绪；需要更多访问权限时，必须由命令工具以获准的执行上下文运行这段代码。
 
 ```powershell
 $unityEditorPath='D:\unity\unity\2022.3.62f3\Editor\Unity.exe'
-$unityProjectPath='E:\unityworks\WorldEngine\.Verification'
-$unityMethod='VoxelCloudRenderingValidation.Run'
-$unityLogPath=Join-Path 'E:\unityworks\WorldEngine\Artifacts' ('unitycheck-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'.log')
+$unityProjectPath=Join-Path (Get-Location) '.Verification'
+$unityMethod='Water.IslandFlowValidation.Run'
+$unityLogPath=Join-Path (Join-Path (Get-Location) 'Artifacts') ('unitycheck-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'.log')
 
 if (-not (Test-Path -LiteralPath $unityEditorPath -PathType Leaf)) { throw 'Unity Editor 路径不存在' }
 if (-not (Test-Path -LiteralPath (Join-Path $unityProjectPath 'ProjectSettings\ProjectVersion.txt'))) { throw '验证项目路径无效' }
@@ -122,7 +122,7 @@ if ($unityFinished) {
 1. 新日志确实对应本次项目、入口和运行时间。
 2. 授权成功之后进入了项目导入、脚本执行及所需的图形阶段。
 3. 日志没有导致任务失败的编译错误、shader 错误或入口异常。警告按上下文分析，不因某条单独的授权更新警告而忽略后续成功结果。
-4. 出现入口定义的任务通过标记或测试报告；本项目入口使用 `CLOUD_RENDERING_VALIDATION_OK`。
+4. 出现入口定义的任务通过标记或测试报告；本项目海岛水流验证入口使用 `ISLAND_FLOW_TANK_PASS`。
 5. Editor 最终退出状态与预期一致；失败对照试验应有明确的预期失败断言，不能被当作正常通过。
 6. 截图、报告或构建产物在此次运行中实际更新，防止读取上一轮留下的 PASS 文件。
 
