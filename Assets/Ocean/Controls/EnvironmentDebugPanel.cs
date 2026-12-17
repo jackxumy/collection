@@ -102,8 +102,8 @@ namespace Water
                         Toggle("世界空间探针", ref roomLights.UseField);
                         if (!roomLights.FieldAvailable && roomLights.UseField)
                             GUILayout.Label("未加载探针数据，已切换到屏幕空间。",mutedStyle);
-                        if (roomLights.UseField) Toggle("多次反弹", ref roomLights.UseMultiBounce);
-                        if (roomLights.UseScreen) Toggle("时域重投影", ref roomLights.UseTemporal);
+                        if (roomLights.UseField && roomLights.FieldAvailable) Toggle("多次反弹", ref roomLights.UseMultiBounce);
+                        if (roomLights.ScreenActive) Toggle("时域重投影", ref roomLights.UseTemporal);
                         for (int row=0;row<2;row++)
                         {
                             GUILayout.BeginHorizontal();
@@ -285,7 +285,7 @@ namespace Water
             roomLights.CompareBaked=Input.GetKey(KeyCode.F5);
             if (Input.GetKeyDown(KeyCode.F6)) SetStudy((study+1)%LightingStudies.Length);
             if (Input.GetKeyDown(KeyCode.F7)) hideClassroomHandle=!hideClassroomHandle;
-            if (Input.GetKeyDown(KeyCode.F3) && roomLights.GiEnabled && roomLights.BounceStrength>0)
+            if (Input.GetKeyDown(KeyCode.F3) && roomLights.RealtimeEnabled)
             {
                 do roomLights.Display=(ClassroomLighting.View)(((int)roomLights.Display+1)%GiViews.Length);
                 while(!roomLights.SupportsView(roomLights.Display));

@@ -78,7 +78,7 @@ bool Blocked(uint2 uv, float z)
 
 // Project a finite-thickness visible sample into a 32-sector slice. Mapping the
 // sine of elevation to sector number incorporates the receiver cosine measure.
-// As in the earlier WorldGI bitmask pass, only newly covered sectors may emit.
+// Count each angular sector at most once per slice.
 uint SectorMask(float a,float b)
 {
     uint lo=min(31u,(uint)floor(saturate(min(a,b))*32));

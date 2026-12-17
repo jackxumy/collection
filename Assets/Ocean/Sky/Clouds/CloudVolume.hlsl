@@ -135,7 +135,9 @@ float2 TraceCloudLighting(float3 position, float3 direction, float sigmaT, float
     int steps = (int)clamp(_CloudLightControls.w, 4, 20);
 #if defined(OCEAN_VOLUME_LOD)
     steps = min(steps, _VoxelReflectionPass > 0.5 ? 5 : 9);
-    steps = (int)round(lerp(steps, 3, lod));
+    // Keep the lighting quadrature continuous as the camera crosses LOD rings.
+    if (_VoxelReflectionPass > 0.5)
+        steps = (int)round(lerp(steps, 3, lod));
 #else
     if (_VoxelReflectionPass > 0.5)
         steps = min(steps, 10);
@@ -144,7 +146,7 @@ float2 TraceCloudLighting(float3 position, float3 direction, float sigmaT, float
     // grazing sun ray can travel through several neighboring clouds.
     float span = exit - enter;
     float nearScale = max(0.5, thickness * 0.015);
-    float growth = pow(1.0 + span / nearScale, 1.0 / steps);
+    float growth = pow(max(1.0, 1.0 + span / nearScale), 1.0 / steps);
     float width = max(span / steps * 1e-4, nearScale * (growth - 1.0));
     float travelled = enter;
     float opticalDepth = 0;
@@ -272,14 +274,28 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
     if (_VoxelReflectionPass > 0.5)
         steps = min(steps, 44);
     exit = min(exit, maximumDistance);
-    // Use a common set of radial shells for adjacent rays. Starting an
-    // independent coarse march at each ray's slab entry causes horizontal
-    // bands when a shallow view sweeps rapidly across the weather map.
-    float nearStep = max(.5, 1.35*(_VoxelCloudLayer.y - _VoxelCloudLayer.x) / steps);
-    float growth = clamp(2.0/steps,.009,.04);
-    float radius = nearStep/growth;
-    float distance = radius*(pow(1+growth,floor(log(1+enter/radius)/log(1+growth)))-1);
-    distance = max(0,distance);
+    // Anchor the sampling planes to the island along each ray. Moving along
+    // the view direction then leaves samples at the same world positions.
+    // Limit the offset smoothly offshore to bound work for distant cameras.
+    float thickness = _VoxelCloudLayer.y - _VoxelCloudLayer.x;
+    float nearStep = max(.5, 1.25 * thickness / steps);
+    float growth = clamp(1.3 / steps, .006, .04);
+    float radius = nearStep / growth;
+    float projection = dot(origin, direction);
+    float excess = max(0, abs(projection) - radius);
+    float anchor = projection - sign(projection) * excess * excess / (radius + excess);
+    float q = enter + anchor;
+    // A linear grid behind the origin joins a geometric grid in front.
+    float plane = q < 0 ? nearStep * floor(q / nearStep) :
+        radius * (pow(1 + growth, floor(log(1 + max(q,0) / radius) / log(1 + growth))) - 1);
+    float distance = plane - anchor;
+    // In optically thick clouds the visible skin can be much thinner than a
+    // distant grid cell. Resolve the skin independently of the grid LOD.
+    float refine = smoothstep(.25, .85, _CloudDensityControls.x);
+    float skinStep = 2.5 / max(.001, sigmaT);
+    float cellEnd = distance;
+    float cellStep = nearStep;
+    float cellFilter = nearStep;
 #else
     int steps = (int)clamp(_VoxelCloudSteps, 8, 512);
     if (_VoxelReflectionPass > 0.5)
@@ -294,7 +310,7 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
     float weightedDistance = 0;
     float accumulatedWeight = 0;
 #if defined(OCEAN_VOLUME_LOD)
-    [loop] for (int i = 0; i < 1024 && distance < exit && transmission > 0.006; i++)
+    [loop] for (int i = 0; i < 8192 && distance < exit && transmission > 0.006; i++)
 #else
     [loop] for (int i = 0; i < 4096 && distance < exit && transmission > 0.003; i++)
 #endif
@@ -302,13 +318,43 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
         float footprint = pixelSpread * (distance + 0.5 * nearStep);
 #if defined(OCEAN_VOLUME_LOD)
         float lod = smoothstep(350,1900,distance);
-        float next = distance + nearStep + growth*distance;
-        float start = max(distance,enter);
-        float width = min(next,exit)-start;
-        distance = next;
+        if (distance >= cellEnd)
+        {
+            float interval = nearStep + growth * max(0, distance + anchor);
+            cellEnd = min(distance + interval, exit);
+            float cellStart = max(distance, enter);
+            cellFilter = max(footprint, interval * .42);
+            // Keep the same noise bandwidth through a cell. Changing the
+            // mip at the refinement boundary would itself draw a contour.
+            float target = max(interval / 32.0, skinStep);
+            cellStep = lerp(interval, min(interval, target), refine);
+            if (cellStep < interval)
+            {
+                // Probe both halves before paying for fine steps.
+                // Erosion only removes material, so empty weather is cheap.
+                float3 cm = CloudFilterMips(cellFilter);
+                float3 baseP, baseWind;
+                float baseH;
+                float span = cellEnd - cellStart;
+                float occupied = 0;
+                [unroll] for (int j = 0; j < 2; ++j)
+                {
+                    float t = cellStart + (.25 + j * .5) * span;
+                    occupied += CloudBaseDensity(origin + direction*t, cm.x, cm.z, baseH, baseP, baseWind);
+                }
+                if (occupied <= 0)
+                {
+                    distance = cellEnd;
+                    continue;
+                }
+            }
+        }
+        float start = max(distance, enter);
+        distance = min(start + cellStep, cellEnd);
+        float width = distance - start;
         if (width <= 0) continue;
         float center = start + 0.5 * width;
-        float3 mips = CloudFilterMips(max(0.72 * footprint, width * 0.44));
+        float3 mips = CloudFilterMips(cellFilter);
 #else
         float lod = 0;
         float farStep = min(segmentStep, max(nearStep, max(footprint * 0.5, distance / 256.0)));
@@ -317,19 +363,26 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
         float3 mips = CloudFilterMips(max(0.72 * footprint, width * 0.28));
 #endif
         float3 p = origin + direction * center;
+#if defined(OCEAN_VOLUME_LOD)
+        // Integrate opacity at two subintervals, then light once at the
+        // absorption centroid. A dense front attenuates the rear sample.
+        float offset = .25 * width;
+        float front = CloudDensities(p - direction * offset, true, mips.x, mips.y, mips.z).y;
+        float rear = CloudDensities(p + direction * offset, true, mips.x, mips.y, mips.z).y;
+        float fade = 1.0 - smoothstep(bankStart, volumeEnd, center);
+        float density = .5 * (front + rear) * fade;
+        if (density <= 0.0001) continue;
+        float halfDepth = .5 * width * sigmaT * fade;
+        float frontT = exp(-front * halfDepth);
+        float rearWeight = frontT * (1 - exp(-rear * halfDepth));
+        float frontWeight = 1 - frontT;
+        center += offset * (rearWeight - frontWeight) / max(1e-6, rearWeight + frontWeight);
+        p = origin + direction * center;
+#else
         // The uneroded field bounds the detailed density.
         float localHeight;
         float3 cloudPos, wind;
         float probe = CloudBaseDensity(p, mips.x, mips.z, localHeight, cloudPos, wind);
-#if defined(OCEAN_VOLUME_LOD)
-        if (probe <= 0.0001)
-            continue;
-        float density = ErodeCloudDensity(probe, localHeight, cloudPos, wind, mips.y);
-        if (density <= 0.0001)
-            continue;
-
-        density *= 1.0 - smoothstep(bankStart, volumeEnd, center);
-#else
         if (probe <= 0.0001)
         {
             distance += min(1.75 * width, exit - distance);
@@ -381,17 +434,17 @@ float4 CloudVolume(float3 origin, float3 direction, float maximumDistance, float
     float first = max(enter,bankStart);
     [branch] if (bankEnd > first && transmission > .006)
     {
-        // Project a few broad layers, retaining the depth test for mountains
+        // Integrate the distant bank, retaining the depth test for mountains
         // and the ocean. Aerial perspective hides the final sub-pixel band.
         float span = bankEnd-first;
         float column = 0;
         // Fixed logarithmic radii make the projected horizon continuous
         // when tilting the camera. Only layers in the visible slab are read.
         float r = bankStart;
-        [loop] for (int k=0;k<36 && r<bankEnd;k++)
+        [loop] for (int k=0;k<80 && r<bankEnd;k++)
         {
             float a = max(first,r);
-            r *= 1.13;
+            r *= 1.055;
             float b = min(bankEnd,r);
             if (b <= a) continue;
             float d = .5*(a+b);

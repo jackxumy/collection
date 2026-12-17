@@ -30,8 +30,9 @@ public sealed class ClassroomBounce : ScriptableRendererFeature
             data.cameraData.renderType != CameraRenderType.Base ||
             !(camera.cameraType == CameraType.SceneView && UnityEngine.SceneManagement.SceneManager.GetActiveScene() == room.gameObject.scene ||
               camera.cameraType == CameraType.Game && camera.gameObject.scene == room.gameObject.scene)) return;
-        if (!room.GiEnabled || room.CompareBaked || room.BounceStrength <= 0 || (!room.UseScreen && !room.UseField))
+        if (!room.RealtimeEnabled || room.CompareBaked)
         {
+            if (!room.RealtimeEnabled) room.Display = ClassroomLighting.View.Final;
             pass?.Invalidate();
             return;
         }
@@ -182,7 +183,7 @@ public sealed class ClassroomBounce : ScriptableRendererFeature
                 var projection=data.cameraData.GetGPUProjectionMatrix();
                 if(SystemInfo.graphicsUVStartsAtTop) projection.SetRow(1,-projection.GetRow(1));
                 var vp=projection*data.cameraData.GetViewMatrix();
-                bool useNear=Room.UseScreen || !Active;
+                bool useNear=Room.ScreenActive;
                 using(new ProfilingScope(cmd,WorldSample))
                 {
                     if(Active && field.Update(cmd,Room,useNear)) Invalidate();

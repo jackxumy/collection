@@ -91,31 +91,32 @@ OceanFoam EvaluateOceanFoam(float3 position, float3 view, float3 surfaceNormal, 
 {
     OceanFoam foam = (OceanFoam)0;
     foam.normal = surfaceNormal;
-    [branch] if (_OceanFoamSettings.x < 0.5) return foam;
+    [branch] if (_OceanFoamSettings.x >= 0.5)
+    {
+        float4 surf = SampleSurfFoam(position.xz);
+        float interactionFoam = SampleShoreWater(position.xz).y;
+        float2 amount = (surf.xy + interactionFoam * float2(1.6, 1.0)) * shore.coverage;
+        float2 uv = position.xz + surf.zw;
+        [branch] if (max(amount.x, amount.y) > 0.01)
+        {
+            // Advect the pattern, not the coverage filter. The offset field has
+            // discontinuous derivatives at the boundaries of the simulation cells.
+            FoamDetailSample detail = SampleFoamDetail(uv, waterDx, waterDy, 1.0);
+            // Fresh foam is already part of the total. Keep the impact bright
+            // without counting it twice and filling every gap between bubbles.
+            float load = max(amount.x,amount.y);
+            float coverageAmount = 1.08*load / (1.0 + .55*load);
+            foam.coverage = FoamCoverage(detail.density, coverageAmount, detail.footprint);
+            foam.bubbles = detail.bubbles;
+            foam.thickness = saturate(0.9 * amount.y);
+            float relief = lerp(0.010, 0.022, foam.thickness) * (1.0 - smoothstep(8.0, 40.0, detail.footprint));
+            foam.normal = SafeNormalize(surfaceNormal - float3(detail.gradient.x, 0.0, detail.gradient.y) * relief);
 
-    float4 surf = SampleSurfFoam(position.xz);
-    float interactionFoam = SampleShoreWater(position.xz).y;
-    float2 amount = (surf.xy + interactionFoam * float2(1.6, 1.0)) * shore.coverage;
-    float2 uv = position.xz + surf.zw;
-    [branch] if (max(amount.x, amount.y) <= 0.01) return foam;
-
-    // Advect the pattern, not the coverage filter. The offset field has
-    // discontinuous derivatives at the boundaries of the simulation cells.
-    FoamDetailSample detail = SampleFoamDetail(uv, waterDx, waterDy, 1.0);
-    // Fresh foam is already part of the total. Keep the impact bright
-    // without counting it twice and filling every gap between bubbles.
-    float load = max(amount.x,amount.y);
-    float coverageAmount = 1.08*load / (1.0 + .55*load);
-    foam.coverage = FoamCoverage(detail.density, coverageAmount, detail.footprint);
-    foam.bubbles = detail.bubbles;
-    foam.thickness = saturate(0.9 * amount.y);
-    float relief = lerp(0.010, 0.022, foam.thickness) * (1.0 - smoothstep(8.0, 40.0, detail.footprint));
-    foam.normal = SafeNormalize(surfaceNormal - float3(detail.gradient.x, 0.0, detail.gradient.y) * relief);
-
-    float2 below = view.xz / max(view.y, 0.25) * 0.22;
-    FoamDetailSample cloud = SampleFoamDetail(uv - below, waterDx, waterDy, 6.0);
-    float submerged = saturate(0.9 * amount.y);
-    foam.aeration = submerged * smoothstep(0.15, 0.75, cloud.density + 0.25 * submerged);
+            float2 below = view.xz / max(view.y, 0.25) * 0.22;
+            FoamDetailSample cloud = SampleFoamDetail(uv - below, waterDx, waterDy, 6.0);
+            foam.aeration = foam.thickness * smoothstep(0.15, 0.75, cloud.density + 0.25 * foam.thickness);
+        }
+    }
     return foam;
 }
 

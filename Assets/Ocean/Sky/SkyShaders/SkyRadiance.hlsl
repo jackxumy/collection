@@ -48,7 +48,9 @@ float3 SkyRadiance(float3 d, float altitude, float discWeight)
     celestial*=discWeight;
     float night=1-smoothstep(-.18,.04,_VoxelSunDirection.y);
     sky=lerp(sky,max(sky*2,float3(.012,.022,.045)*lerp(.65,1,saturate(d.y))),night);
-    float2 starUV=float2(atan2(d.z,d.x),asin(clamp(d.y,-1,1)))*150;
+    // Longitude is undefined at the zenith and nadir.
+    float longitudeX = all(d.xz == 0) ? 1.0 : d.x;
+    float2 starUV=float2(atan2(d.z,longitudeX),asin(clamp(d.y,-1,1)))*150;
     float2 cell=floor(starUV); float random=frac(sin(dot(cell,float2(127.1,311.7)))*43758.5453);
     float2 starCenter=.25+.5*frac(random*float2(97,237));
     float starDistance=length(frac(starUV)-starCenter);

@@ -301,53 +301,11 @@ Shader "Collection/LTC Area Lit"
 
         UsePass "Universal Render Pipeline/Lit/ShadowCaster"
         UsePass "Universal Render Pipeline/Lit/DepthOnly"
-        // Writes perceptual smoothness to the normals alpha so the dynamic GI can trace a GGX lobe per pixel.
-        Pass
-        {
-            Name "DepthNormals"
-            Tags { "LightMode" = "DepthNormals" }
-            ZWrite On
-            Cull[_Cull]
-
-            HLSLPROGRAM
-            #pragma target 2.0
-            #pragma vertex DepthNormalsVertex
-            #pragma fragment GiDepthNormalsFragment
-            #pragma shader_feature_local _NORMALMAP
-            #pragma shader_feature_local _PARALLAXMAP
-            #pragma shader_feature_local _ _DETAIL_MULX2 _DETAIL_SCALED
-            #pragma shader_feature_local _ALPHATEST_ON
-            #pragma shader_feature_local_fragment _SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A
-            #pragma shader_feature_local_fragment _METALLICSPECGLOSSMAP
-            #pragma shader_feature_local_fragment _SPECULAR_SETUP
-            #pragma multi_compile_fragment _ LOD_FADE_CROSSFADE
-            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/RenderingLayers.hlsl"
-            #pragma multi_compile_instancing
-            #include_with_pragmas "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DOTS.hlsl"
-
-            #define REQUIRES_UV_INTERPOLATOR
-            #include "Packages/com.unity.render-pipelines.universal/Shaders/LitInput.hlsl"
-            #include "Packages/com.unity.render-pipelines.universal/Shaders/LitDepthNormalsPass.hlsl"
-
-            void GiDepthNormalsFragment(Varyings input, out half4 outNormalWS : SV_Target0
-            #ifdef _WRITE_RENDERING_LAYERS
-                , out float4 outRenderingLayers : SV_Target1
-            #endif
-            )
-            {
-                DepthNormalsFragment(input, outNormalWS
-                #ifdef _WRITE_RENDERING_LAYERS
-                    , outRenderingLayers
-                #endif
-                );
-                half albedoAlpha = SampleAlbedoAlpha(input.uv, TEXTURE2D_ARGS(_BaseMap, sampler_BaseMap)).a;
-                outNormalWS.a = SampleMetallicSpecGloss(input.uv, albedoAlpha).a;
-            }
-            ENDHLSL
-        }
+        UsePass "Universal Render Pipeline/Lit/DepthNormals"
         UsePass "Universal Render Pipeline/Lit/Meta"
         // The Forward Player must not import the stripped Universal2D pass.
     }
-    FallBack "Hidden/Universal Render Pipeline/FallbackError"
+    // This material is URP-only. Keep the explicit passes available during import.
+    Fallback Off
     CustomEditor "UnityEditor.Rendering.Universal.ShaderGUI.LitShader"
 }

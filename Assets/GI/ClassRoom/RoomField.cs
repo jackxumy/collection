@@ -1,3 +1,4 @@
+using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Rendering;
 using static RoomTransportLayout;
@@ -25,21 +26,24 @@ internal sealed class RoomField : System.IDisposable
             return null;
         var asset = Resources.Load<TextAsset>(Resource);
         if (!asset) return null;
-        var data = asset.GetData<uint>();
-        if (data.Length < HeaderWords || data[0]!=Magic || data[1]!=RoomTransportLayout.Version ||
-            data[3]!=ProbeCount || data[2]<2 || data[2]>65535 ||
-            data.Length!=HeaderWords + OccupancyWords + data[2]*(8+Links/2) + ProbeCount*Rays/2)
+        // Check alignment before requesting a typed view of a truncated .bytes file.
+        var bytes = asset.GetData<byte>();
+        if (bytes.Length % sizeof(uint) == 0)
         {
-            Debug.LogWarning("Invalid classroom visibility data. Rebuild via Tools/Classroom GI. Using screen GI only.");
-            return null;
+            var data = bytes.Reinterpret<uint>(sizeof(byte));
+            if (data.Length >= HeaderWords && data[0] == Magic && data[1] == RoomTransportLayout.Version &&
+                data[3] == ProbeCount && data[2] >= 2 && data[2] <= ushort.MaxValue &&
+                data.Length == HeaderWords + OccupancyWords + data[2]*(8+Links/2) + ProbeCount*Rays/2)
+                return new RoomField(shader, data);
         }
-        return new RoomField(shader,asset,(int)data[2]);
+        Debug.LogWarning("Invalid classroom visibility data. Rebuild via Tools/Classroom GI. Using screen GI only.");
+        return null;
     }
 
-    RoomField(ComputeShader shader, TextAsset asset, int patches)
+    RoomField(ComputeShader shader, NativeArray<uint> data)
     {
         cs=shader;
-        count=patches;
+        count=(int)data[2];
         lights=cs.FindKernel("TraceFixtures");
         solar=cs.FindKernel("TraceSun");
         inject=cs.FindKernel("Inject");
@@ -48,9 +52,8 @@ internal sealed class RoomField : System.IDisposable
         int voxelOffset=HeaderWords+count*8;
         int linkOffset=voxelOffset+OccupancyWords;
         offsets=new Vector4(count,voxelOffset,linkOffset,linkOffset+count*Links/2);
-        var bytes=asset.GetData<uint>();
-        topology=new ComputeBuffer(bytes.Length,4);
-        topology.SetData(bytes);
+        topology=new ComputeBuffer(data.Length,sizeof(uint));
+        topology.SetData(data);
         var sphere=new Vector4[Rays];
         for(int i=0;i<Rays;i++) sphere[i]=ProbeDirection(i);
         directions=new ComputeBuffer(Rays,16);

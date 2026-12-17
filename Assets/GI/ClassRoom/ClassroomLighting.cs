@@ -47,17 +47,21 @@ public sealed class ClassroomLighting : MonoBehaviour
     public bool UseTemporal = true;
     public enum View { Final, Indirect, Screen, Field, HigherOrder, Visibility }
     public View Display;
+    internal bool RealtimeEnabled => GiEnabled && BounceStrength > 0 && (UseScreen || UseField);
+    internal bool ScreenActive => UseScreen || (UseField && !FieldAvailable);
     internal Light Sun => sun;
     internal LtcAreaLight Strip => board;
     internal Light Fixture(int i) => i < 6 ? (pendants != null && i < pendants.Length ? pendants[i] : null)
                                          : i == 6 ? frontHall : rearHall;
     public bool SupportsView(View view)
     {
+        if (view == View.Final) return true;
+        if (!RealtimeEnabled) return false;
         bool field = FieldAvailable && UseField;
-        if (view==View.Screen || view==View.Visibility) return UseScreen || (!FieldAvailable && UseField);
+        if (view==View.Screen || view==View.Visibility) return ScreenActive;
         if (view==View.Field) return field;
         if (view==View.HigherOrder) return field && UseMultiBounce;
-        return true;
+        return view == View.Indirect;
     }
     float initialBounce;
     bool initialScreen, initialField, initialMulti, initialTemporal;

@@ -12,21 +12,28 @@
 float FogSceneSunVisibility(float3 position, bool filterReceiver)
 {
     #if defined(FOG_SCENE_SHADOWS)
-        [branch] if (_FogSceneShadowCascades == 0 || _MainLightShadowParams.x <= 0.0) return 1.0;
+        float result = 1.0;
         float fade = GetMainLightShadowFade(position);
-        [branch] if (fade >= 1.0) return 1.0;
-        int cascade = _FogSceneShadowCascades > 1 ? (int)ComputeCascadeIndex(position) : 0;
-        [branch] if (cascade >= _FogSceneShadowCascades) return 1.0;
-        float4 coord = float4(mul(_MainLightWorldToShadow[cascade], float4(position, 1.0)).xyz, 0.0);
-        [branch] if (BEYOND_SHADOW_FAR(coord)) return 1.0;
-        float visibility;
-        if (filterReceiver && _MainLightShadowmapSize.z > 0)
-            visibility = SampleShadowmapFilteredMediumQuality(
-                TEXTURE2D_SHADOW_ARGS(_MainLightShadowmapTexture, sampler_LinearClampCompare),
-                coord, GetMainLightShadowSamplingData());
-        else
-            visibility = SAMPLE_TEXTURE2D_SHADOW(_MainLightShadowmapTexture, sampler_LinearClampCompare, coord.xyz);
-        return lerp(1.0, visibility, (1.0 - fade) * _MainLightShadowParams.x);
+        [branch] if (_FogSceneShadowCascades > 0 && _MainLightShadowParams.x > 0 && fade < 1)
+        {
+            int cascade = _FogSceneShadowCascades > 1 ? (int)ComputeCascadeIndex(position) : 0;
+            [branch] if (cascade < _FogSceneShadowCascades)
+            {
+                float4 coord = float4(mul(_MainLightWorldToShadow[cascade], float4(position, 1)).xyz, 0);
+                [branch] if (!(BEYOND_SHADOW_FAR(coord)))
+                {
+                    float visibility = 1;
+                    if (filterReceiver && _MainLightShadowmapSize.z > 0)
+                        visibility = SampleShadowmapFilteredMediumQuality(
+                            TEXTURE2D_SHADOW_ARGS(_MainLightShadowmapTexture, sampler_LinearClampCompare),
+                            coord, GetMainLightShadowSamplingData());
+                    else
+                        visibility = SAMPLE_TEXTURE2D_SHADOW(_MainLightShadowmapTexture, sampler_LinearClampCompare, coord.xyz);
+                    result = lerp(1.0, visibility, (1.0 - fade) * _MainLightShadowParams.x);
+                }
+            }
+        }
+        return result;
     #else
         return 1.0;
     #endif
@@ -42,18 +49,22 @@ float FogSceneSunVisibility(float3 position)
 float SceneIntervalVisibility(float3 origin, float3 ray, float start, float end)
 {
     #if defined(FOG_SCENE_SHADOWS)
-        [branch] if (_FogSceneShadowCascades == 0 || _VoxelSunDirection.y <= 0 ||
-            _MainLightShadowParams.x <= 0 || GetMainLightShadowFade(origin + ray * start) >= 1) return 1;
-        float lengthWS = end - start;
-#if defined(OCEAN_VOLUME_LOD)
-        int count = (int)clamp(ceil(lengthWS / .55), 1.0, 6.0);
-#else
-        int count = (int)clamp(ceil(lengthWS / .32), 2.0, 12.0);
-#endif
-        float visibility = 0;
-        [loop] for (int i = 0; i < count; i++)
-            visibility += FogSceneSunVisibility(origin + ray * (start + (i + .5) * lengthWS / count));
-        return visibility / count;
+        float result = 1;
+        [branch] if (_FogSceneShadowCascades > 0 && _VoxelSunDirection.y > 0 &&
+            _MainLightShadowParams.x > 0 && GetMainLightShadowFade(origin + ray * start) < 1)
+        {
+            float lengthWS = end - start;
+    #if defined(OCEAN_VOLUME_LOD)
+            int count = (int)clamp(ceil(lengthWS / .55), 1.0, 6.0);
+    #else
+            int count = (int)clamp(ceil(lengthWS / .32), 2.0, 12.0);
+    #endif
+            float visibility = 0;
+            [loop] for (int i = 0; i < count; i++)
+                visibility += FogSceneSunVisibility(origin + ray * (start + (i + .5) * lengthWS / count));
+            result = visibility / count;
+        }
+        return result;
     #else
         return 1;
     #endif

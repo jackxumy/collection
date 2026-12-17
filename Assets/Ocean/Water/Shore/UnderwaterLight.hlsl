@@ -40,21 +40,20 @@ float2 WaterSampleUV(float2 world)
 float CameraWaterLevel(float2 world)
 {
     float2 uv = WaterSampleUV(world);
-    float height;
+    float level = -1e20;
     if (_IslandSolutionReady > .5 && all(uv > 0) && all(uv < 1))
     {
         float4 water = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv,0);
-        if (water.y <= .008) return -1e20;
-        height = water.x;
+        if (water.y > .008) level = _OceanOptics.x + water.x;
     }
     else
     {
         float2 rest = world;
         [unroll] for (int i=0;i<2;i++)
             rest = world - OceanWindDisplacement(rest,.25,_OceanOptics.z).xz;
-        height = OceanDisplacement(rest,.25,_OceanWaveTime,_OceanOptics.y,_OceanOptics.z).y;
+        level = _OceanOptics.x + OceanDisplacement(rest,.25,_OceanWaveTime,_OceanOptics.y,_OceanOptics.z).y;
     }
-    return _OceanOptics.x + height + SampleShoreWater(world).x;
+    return level + SampleShoreWater(world).x;
 }
 
 float ShoreWaterLevel(float2 world)
@@ -143,39 +142,6 @@ float2 ProjectWaterRay(float2 xz, float receiverY, float3 sun, float stepSize,
     return xz + path*down.xz;
 }
 
-// Average along the crest before measuring curvature across it. This
-// separates coherent long crests from the short, multidirectional FFT facets.
-float2 CrestSection(float2 uv,float2 along)
-{
-    float2 c = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv,0).xy;
-    float2 a = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv-along,0).xy;
-    float2 b = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv+along,0).xy;
-    return float2(.25*(a.x+2*c.x+b.x),min(c.y,min(a.y,b.y)));
-}
-
-float SwellCrestFocus(float2 source,float depth,float footprint)
-{
-    float k = length(_WaveTrain.xy);
-    if (_WaveTrain.w <= 0 || k < 1e-5) return 0;
-    float2 uv = WaterSampleUV(source);
-    float2 direction = _WaveTrain.xy/k;
-    float localDepth = SAMPLE_TEXTURE2D_LOD(_IslandSolution,sampler_Island_Linear_Clamp,uv,0).y;
-    float c = min(sqrt(9.81/k),sqrt(9.81*max(0,localDepth)));
-    float span = clamp(.85*c/max(.05,abs(_WaveTrain.z)),2*_IslandOpticsSpacing,12*_IslandOpticsSpacing);
-    float2 across = WaterSampleUV(source+span*direction)-uv;
-    float2 along = WaterSampleUV(source+span*float2(-direction.y,direction.x))-uv;
-    if (any(abs(uv-.5)+abs(across)+abs(along)>=.5)) return 0;
-    float2 l = CrestSection(uv-across,along), m = CrestSection(uv,along), r = CrestSection(uv+across,along);
-    float bend = m.x-.5*(l.x+r.x);
-    if (bend<=0) return 0;
-    // Vertex of a local parabolic crest fit, in metres from the entry ray.
-    float offset = .25*span*(r.x-l.x)/bend;
-    float width = max(.14*span,footprint);
-    float ridge = exp2(-offset*offset/(width*width));
-    float curvature = 2*bend/(span*span);
-    return 2.8*ridge*(1-exp(-18*depth*curvature))*smoothstep(.04,.3,min(l.y,min(m.y,r.y)));
-}
-
 float3 WaveSunlight(float3 receiver, float receiverShadow, out float3 towardsEntry)
 {
     towardsEntry = float3(0,1,0);
@@ -186,8 +152,7 @@ float3 WaveSunlight(float3 receiver, float receiverShadow, out float3 towardsEnt
     if (depth <= .01 || depth >= 24) return 0;
     float3 sun = SkyApparentSunDirection(_VoxelSunDirection, _OceanOptics.x);
     float3 flatRay = refract(-sun,float3(0,1,0),1.0/1.333);
-    float2 swellEntry = receiver.xz - flatRay.xz * depth / max(.15,-flatRay.y);
-    float2 source = swellEntry;
+    float2 source = receiver.xz - flatRay.xz * depth / max(.15,-flatRay.y);
     // Resolve optical ripples independently of the hydraulic grid. Widen
     // the footprint for distant receivers and the finite solar disc.
     float stepSize = max(.08,max(depth*.0093, max(length(ddx(receiver)),length(ddy(receiver)))));
@@ -213,7 +178,7 @@ float3 WaveSunlight(float3 receiver, float receiverShadow, out float3 towardsEnt
     float confidence = saturate(1-length(hit-receiver.xz)/(2*stepSize));
     // A missed inverse ray is not an occluder. Retain a diffuse fraction
     // of the unfocused beam, still subject to shadow and absorption below.
-    focus = lerp(.32,focus,confidence) + SwellCrestFocus(swellEntry,depth,stepSize);
+    focus = lerp(.32,focus,confidence);
     // Floating foam scatters the entering sunlight diffusely, so the bed
     // beneath a foam patch loses its focused caustic and is dimmed.
     float foam = 0.0;

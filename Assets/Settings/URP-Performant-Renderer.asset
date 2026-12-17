@@ -96,17 +96,3 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   m_Active: 1
   compositeShader: {fileID: 4800000, guid: 9deb554e9ccb426a8257a344dc60bbe4, type: 3}
---- !u!114 &783120413018054737
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 0}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 427cd21b1541488bb55fd2f34a4c4dc0, type: 3}
-  m_Name: Dynamic Global Illumination
-  m_EditorClassIdentifier: 
-  m_Active: 1
-  shader: {fileID: 4800000, guid: 4a6ac26129bf45729dce29c70c267ca3, type: 3}

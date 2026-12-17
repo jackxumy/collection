@@ -10,18 +10,24 @@ float4 _ShoreInteractionBounds; // origin XZ, inverse extent XZ
 float4 ReadShoreInteraction(float2 xz)
 {
     float2 uv = (xz - _ShoreInteractionBounds.xy) * _ShoreInteractionBounds.zw;
-    [branch] if (_ShoreInteractionBounds.z <= 0.0 || any(uv <= 0.0) || any(uv >= 1.0))
-        return 0;
-    float edge = saturate(min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y)) * 18.0);
-    return SAMPLE_TEXTURE2D_LOD(_ShoreInteractionField, sampler_ShoreInteractionField, uv, 0) * edge;
+    float4 value = 0;
+    [branch] if (all(_ShoreInteractionBounds.zw > 0) && all(uv > 0) && all(uv < 1))
+    {
+        float edge = saturate(min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y)) * 18.0);
+        value = SAMPLE_TEXTURE2D_LOD(_ShoreInteractionField, sampler_ShoreInteractionField, uv, 0) * edge;
+    }
+    return value;
 }
 
 float2 SampleShoreWater(float2 xz)
 {
     float2 uv = (xz - _ShoreInteractionBounds.xy) * _ShoreInteractionBounds.zw;
-    [branch] if (_ShoreInteractionBounds.z <= 0.0 || any(uv <= 0.0) || any(uv >= 1.0))
-        return 0;
-    return SAMPLE_TEXTURE2D_LOD(_ShoreWaterState, sampler_ShoreWaterState, uv, 0).ra;
+    float2 value = 0;
+    [branch] if (all(_ShoreInteractionBounds.zw > 0) && all(uv > 0) && all(uv < 1))
+    {
+        value = SAMPLE_TEXTURE2D_LOD(_ShoreWaterState, sampler_ShoreWaterState, uv, 0).ra;
+    }
+    return value;
 }
 
 float2 ShoreRippleSlope(float2 xz, float footprint)

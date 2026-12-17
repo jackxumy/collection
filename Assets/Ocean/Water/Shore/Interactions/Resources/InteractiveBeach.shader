@@ -102,5 +102,6 @@ Shader "Terrain/Interactive Beach"
     Dependency "AddPassShader" = "Hidden/Universal Render Pipeline/Terrain/Lit (Add Pass)"
     Dependency "BaseMapShader" = "Hidden/Universal Render Pipeline/Terrain/Lit (Base Pass)"
     Dependency "BaseMapGenShader" = "Hidden/Universal Render Pipeline/Terrain/Lit (Basemap Gen)"
-    Fallback "Universal Render Pipeline/Terrain/Lit"
+    // Terrain passes and dependencies above are selected explicitly for URP.
+    Fallback Off
 }

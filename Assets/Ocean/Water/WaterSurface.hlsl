@@ -175,9 +175,12 @@ SeaSample evaluateSeaPixel(float2 rest, float3 position, float3 viewRay, float d
 
 float3 SampleOceanSky(float3 direction, float mip, float altitude)
 {
+    float3 sky = 0;
     [branch] if (_OceanSkyReflectionReady > 0.5)
-        return max(0, SAMPLE_TEXTURECUBE_LOD(_OceanSkyReflection, sampler_OceanSkyReflection, direction, mip).rgb);
-    return SkyRadiance(direction, altitude, 0.0);
+        sky = max(0, SAMPLE_TEXTURECUBE_LOD(_OceanSkyReflection, sampler_OceanSkyReflection, direction, mip).rgb);
+    else
+        sky = SkyRadiance(direction, altitude, 0.0);
+    return sky;
 }
 
 // Marine haze approaches the atmospheric horizon radiance. Clouds along the
@@ -241,42 +244,45 @@ float4 FilteredOceanSky(float3 normal, float3 view, float altitude, float lostVa
     float probeSize = max(1.0, _OceanSkyReflectionSize);
     float angularFootprint = max(length(rayDx), length(rayDy));
     float horizonWidth = max(0.025, 0.4 * (abs(rayDx.y) + abs(rayDy.y)));
+    float4 reflected = 0;
     [branch] if (_OceanSkyReflectionReady < 0.5)
-        return OceanSkyReflection(normal, view, ray, 0.0, altitude, fresnelLimit, horizonWidth);
-
-    // The normal's tangent-plane covariance combines resolved subpixel slope
-    // changes, the FFT/swell variance removed by filtering, and material roughness.
-    // Use the water's vertical axis as the frame pole so the quadrature
-    // orientation stays continuous across the normally visible wave slopes.
-    float3x3 frame = GetLocalFrame(normal.xzy);
-    float3 tangent = frame[0].xzy;
-    float3 bitangent = frame[1].xzy;
-    float2 slopeDx = float2(dot(normalDx, tangent), dot(normalDx, bitangent));
-    float2 slopeDy = float2(dot(normalDy, tangent), dot(normalDy, bitangent));
-    float slopeRoughness = lerp(0.035, 0.17, _Roughness);
-    float unresolved = slopeRoughness * slopeRoughness + 0.5 * lostVariance;
-    float2 variance = unresolved + (slopeDx * slopeDx + slopeDy * slopeDy) / 12.0;
-    float covariance = (slopeDx.x * slopeDx.y + slopeDy.x * slopeDy.y) / 12.0;
-    float sigmaX = sqrt(variance.x);
-    float shear = covariance / sigmaX;
-    float sigmaY = sqrt(max(0, variance.y - shear * shear));
-    float3 spreadX = tangent * sigmaX + bitangent * shear;
-    float3 spreadY = bitangent * sigmaY;
-
-    // Prefilter within each quadrature sample. The explicit angular footprint
-    // protects the cubemap even when the water pixel is very narrow on one axis.
-    // The quadrature already spreads the glossy lobe across five directions.
-    // Filter the space within each tap without applying the full lobe again.
-    float sampleWidth = max(angularFootprint, 0.35 * sqrt(unresolved));
-    float mip = clamp(log2(max(1.0, probeSize * sampleWidth)), 0.0, log2(probeSize));
-    // Centre + two symmetric pairs preserve both axes of the covariance
-    // without the four diagonal cubemap fetches of a tensor product.
-    float4 reflected = OceanSkyReflection(normal,view,ray,mip,altitude,fresnelLimit,horizonWidth)/3;
-    [unroll] for (int i = 0; i < 4; i++)
+        reflected = OceanSkyReflection(normal, view, ray, 0.0, altitude, fresnelLimit, horizonWidth);
+    else
     {
-        float3 axis = i < 2 ? spreadX : spreadY;
-        float3 facet = SafeNormalize(normal + axis * ((i & 1) ? 1.7320508 : -1.7320508));
-        reflected += OceanSkyReflection(facet,view,reflect(-view,facet),mip,altitude,fresnelLimit,horizonWidth)/6;
+        // The normal's tangent-plane covariance combines resolved subpixel slope
+        // changes, the FFT/swell variance removed by filtering, and material roughness.
+        // Use the water's vertical axis as the frame pole so the quadrature
+        // orientation stays continuous across the normally visible wave slopes.
+        float3x3 frame = GetLocalFrame(normal.xzy);
+        float3 tangent = frame[0].xzy;
+        float3 bitangent = frame[1].xzy;
+        float2 slopeDx = float2(dot(normalDx, tangent), dot(normalDx, bitangent));
+        float2 slopeDy = float2(dot(normalDy, tangent), dot(normalDy, bitangent));
+        float slopeRoughness = lerp(0.035, 0.17, _Roughness);
+        float unresolved = slopeRoughness * slopeRoughness + 0.5 * lostVariance;
+        float2 variance = unresolved + (slopeDx * slopeDx + slopeDy * slopeDy) / 12.0;
+        float covariance = (slopeDx.x * slopeDx.y + slopeDy.x * slopeDy.y) / 12.0;
+        float sigmaX = sqrt(variance.x);
+        float shear = covariance / sigmaX;
+        float sigmaY = sqrt(max(0, variance.y - shear * shear));
+        float3 spreadX = tangent * sigmaX + bitangent * shear;
+        float3 spreadY = bitangent * sigmaY;
+
+        // Prefilter within each quadrature sample. The explicit angular footprint
+        // protects the cubemap even when the water pixel is very narrow on one axis.
+        // The quadrature already spreads the glossy lobe across five directions.
+        // Filter the space within each tap without applying the full lobe again.
+        float sampleWidth = max(angularFootprint, 0.35 * sqrt(unresolved));
+        float mip = clamp(log2(max(1.0, probeSize * sampleWidth)), 0.0, log2(probeSize));
+        // Centre + two symmetric pairs preserve both axes of the covariance
+        // without the four diagonal cubemap fetches of a tensor product.
+        reflected = OceanSkyReflection(normal,view,ray,mip,altitude,fresnelLimit,horizonWidth)/3;
+        [unroll] for (int i = 0; i < 4; i++)
+        {
+            float3 axis = i < 2 ? spreadX : spreadY;
+            float3 facet = SafeNormalize(normal + axis * ((i & 1) ? 1.7320508 : -1.7320508));
+            reflected += OceanSkyReflection(facet,view,reflect(-view,facet),mip,altitude,fresnelLimit,horizonWidth)/6;
+        }
     }
     return reflected;
 }

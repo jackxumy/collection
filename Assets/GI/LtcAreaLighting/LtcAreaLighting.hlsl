@@ -120,57 +120,6 @@ float3 LtcDirectLight(InputData inputData, SurfaceData surface)
     return result;
 }
 
-// Full-resolution demodulated lighting produced by the dynamic GI before the opaque pass.
-// _DynamicGIEnabled is a uniform branch, not a keyword: a keyword toggled inside the frame changed the shader
-// variant (and its resource layout) between the submission of indirect draws and their execution.
-// Diffuse holds irradiance / PI (multiply by diffuse albedo); specular holds the GGX-prefiltered incident radiance.
-TEXTURE2D(_DynamicGIDiffuseFull);
-TEXTURE2D(_DynamicGISpecularFull);
-float _DynamicGIRoughReflections;
-float _DynamicGIIntensity;
-float _DynamicGIOnly;
-float _DynamicGIEnabled;
-float _GiReflectionOnly;
-int _GiApplyBakedSky;
-float3 _GiBakedSkyColor;
-float _GiBakedSkyIntensity;
-float _GiBakedSkyBlend;
-
-half3 DynamicGIIndirect(InputData inputData, SurfaceData surfaceData)
-{
-    BRDFData brdf;
-    InitializeBRDFData(surfaceData, brdf);
-    float2 uv = inputData.normalizedScreenSpaceUV;
-    half3 diffuse = SAMPLE_TEXTURE2D_LOD(_DynamicGIDiffuseFull, sampler_PointClamp, uv, 0).rgb;
-    if (_GiApplyBakedSky != 0)
-    {
-        #if defined(LIGHTMAP_ON)
-            diffuse += inputData.bakedGI * (_GiBakedSkyColor * _GiBakedSkyBlend);
-        #else
-            // Moving receivers keep the current environment probe.
-            diffuse += inputData.bakedGI * (_GiBakedSkyIntensity * _GiBakedSkyBlend);
-        #endif
-    }
-    half3 specular = 0;
-    #if !defined(_ENVIRONMENTREFLECTIONS_OFF)
-    if (_DynamicGIRoughReflections <= 0)
-    {
-        half3 r = reflect(-normalize(inputData.viewDirectionWS), normalize(inputData.normalWS));
-        specular = GlossyEnvironmentReflection(r, inputData.positionWS, brdf.perceptualRoughness, 1.0h, uv);
-    }
-    else
-        specular = SAMPLE_TEXTURE2D_LOD(_DynamicGISpecularFull, sampler_PointClamp, uv, 0).rgb;
-    #endif
-    if (_GiReflectionOnly > 0.5)
-        diffuse = 0;
-    half nv = saturate(dot(normalize(inputData.normalWS), normalize(inputData.viewDirectionWS)));
-    #if defined(_ENVIRONMENTREFLECTIONS_OFF)
-    specular = 0;
-    #endif
-    AmbientOcclusionFactor ao = CreateAmbientOcclusionFactor(uv, surfaceData.occlusion);
-    return EnvironmentBRDF(brdf, diffuse, specular, Pow4(1.0 - nv)) * (ao.indirectAmbientOcclusion * _DynamicGIIntensity);
-}
-
 float _ClassroomNight;
 float _ClassroomGiOff;
 float _RoomBounce;
@@ -221,25 +170,12 @@ half4 LtcUniversalFragmentPBR(InputData inputData, SurfaceData surfaceData)
     inputData.bakedGI *= lerp(1.0, half3(0.018, 0.032, 0.076), _ClassroomNight);
     surfaceData.occlusion *= lerp(1.0, 0.16, _ClassroomNight);
     bool giOff = _ClassroomGiOff > 0.5;
-    bool overrideGI = !giOff && _DynamicGIEnabled > 0.5;
-    half4 diagnostic = 0;
-    if (overrideGI)
-    {
-        half3 indirect = DynamicGIIndirect(inputData, surfaceData);
-        if (_DynamicGIOnly > 0.5)
-            diagnostic = half4(indirect, 1.0);
-        surfaceData.emission += indirect;
-    }
-    // The legacy full replacement path owns both diffuse and specular GI.
-    half keepEnvironment = (giOff || overrideGI) ? 0 : 1;
+    half keepEnvironment = giOff ? 0 : 1;
     inputData.bakedGI *= keepEnvironment;
     surfaceData.occlusion *= keepEnvironment;
-    #if defined(LIGHTMAP_ON)
-    if (_DynamicGIEnabled <= 0.5 && _GiApplyBakedSky != 0)
-        inputData.bakedGI *= _GiBakedSkyColor;
-    #endif
     // Keep probe reflections and the baked room. Only inject local diffuse transport.
-    if (_RoomBounce > 0 && !giOff && !overrideGI)
+    half4 diagnostic = 0;
+    if (_RoomBounce > 0 && !giOff)
     {
         float3 indirect = RoomIrradiance(inputData);
         if (_RoomView > .5)
