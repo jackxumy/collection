@@ -12,6 +12,8 @@
 /sysinfo.txt
 /crashlytics-build.properties
 /Assets/StylizedCoconutIsland
+/Artifacts/
+/Docs/
 
 # IDE caches and Unity-generated project files
 /.vs/
