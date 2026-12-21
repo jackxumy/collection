@@ -1,7 +1,7 @@
 ![渲染向技术美术作品集，海洋、程序化天空与教室全局光照](Portfolio/Scenes/title.jpg)
 
 <p align="center"><strong>Unity URP　　HLSL　　Compute Shader</strong></p>
-<p align="center"><a href="#ocean">海洋与交互</a>　　 <a href="#sky">天空与体积光</a>　　 <a href="#room">室内全局光照</a></p>
+<p align="center"><a href="#ocean">海洋与交互</a>　　 <a href="#sky">天空与体积光</a>　　 <a href="#room">室内全局光照</a>　　 <a href="#controls">参数与效果</a>　　 <a href="#credits">模型来源</a></p>
 
 一列浪遇到礁石，水流从两侧绕开。太阳升起，云的影子落进海雾。镜头移进教室，阳光照不到的桌底也带上了木地板的暖色。
 
@@ -59,9 +59,66 @@
 
 [间接光求解](Assets/GI/ClassRoom/RoomBounce.compute)　 [URP 渲染通道](Assets/GI/ClassRoom/ClassroomBounce.cs)　 [矩形光源](Assets/GI/LtcAreaLighting/LtcAreaLighting.hlsl)
 
-<details>
-<summary>在 Unity 中查看场景</summary>
+<a id="controls"></a>
 
-使用 Unity 2022.3.62f3 和 URP 14.0.12。打开 [海岛场景](Assets/Scenes/OceanScene.unity) 查看海洋、天空与交互，打开 [教室场景](Assets/Scenes/GIScene.unity) 查看室内光照。运行环境需要支持 Compute Shader。
+## 参数与效果
 
-</details>
+使用 Unity 2022.3.62f3 和 URP 14.0.12，运行环境需支持 Compute Shader。打开 [海岛场景](Assets/Scenes/OceanScene.unity) 或 [教室场景](Assets/Scenes/GIScene.unity)，进入运行模式后按 **F1** 展开[调试面板](Assets/Ocean/Controls/EnvironmentDebugPanel.cs)。
+
+下表按场景分组。建议固定机位，每次只调一个参数，沿箭头方向对比画面变化。
+
+### 海洋与浅滩
+
+在「水面」页先看远处的浪峰，再把视线移到浅滩。风速改变海面起伏，反射粗糙度则改变同一片海面上的高光。
+
+| 参数 | 类型与范围 | 画面变化 | 参考值 |
+| :--- | :--- | :--- | :--- |
+| 涌浪振幅 | Range 0 至 30 m | 振幅增大，长浪起伏更明显，海水能越过更高的礁石 | 4 m |
+| 来浪方向 | Range 0° 至 360° | 改变波前先接触礁石的哪一侧 | 230° |
+| 风速 | Range 0.5 至 25 m/s | 保持风区长度不变，风速越高，海面起伏越明显 | 3 → 12 m/s |
+| 水平挤压 | Range 0 至 1.6 | 增大后浪峰变尖，波谷变宽 | 0 → 1.4 |
+| 反射粗糙度 | Range 0.08 至 0.65 | 增大后水面的高光由集中变得分散 | 0.08 → 0.58 |
+| 悬沙浓度 | Range 0 至 1 | 浓度升高，水下远处的轮廓逐渐模糊 | 0 → 0.8 |
+| 水下光束 | Range 0 至 3 | 增强后更容易看清水面折射形成的明暗光带 | 0 → 3 |
+
+在海岛中按 **F2** 进入交互模式，按 **F4** 切换人物和球体。沿同一条路线从干沙走进浅水，可以对照沙面的压痕和入水后的波纹。
+
+### 天空、体积云与雾
+
+在海岛的「天空」页用「昼夜时刻」观察日出。研究云层时，先把「云」页的移动速度调到零，便于区分云团漂移和轮廓变化。
+
+| 参数 | 类型与范围 | 画面变化 | 参考值 |
+| :--- | :--- | :--- | :--- |
+| 昼夜时刻 | Range 0 至 24 h | 固定太阳方位和光强，观察日出到正午的天空与海面反射 | 5.8 → 12 h |
+| 覆盖率 | Range 0 至 1 | 增大后晴空收窄，分散的云团逐渐连成片 | 0.12 → 0.67 |
+| 垂直廓形 | Range −1 至 1 | 从扁平的薄云过渡到向上隆起的积云 | −1 → 1 |
+| 边缘侵蚀强度 | Range 0 至 2 | 增大后，云缘出现更细碎的缺口 | 0 → 1.8 |
+| 云体密度 | Range 0.1 至 3 | 密度增大，透过云层的直射光减少 | 0.1 → 1.3 |
+| 前向散射 | Range 0.2 至 0.9 | 朝太阳观察时，云缘的亮边更加突出 | 0.2 → 0.9 |
+| 浓度（雾） | Range 0 至 10 | 浓度增大，远景逐渐隐入雾中 | 0.93 |
+| 光束强度 | Range 0 至 12 | 保持雾浓度不变，观察云隙下方光柱的明暗变化 | 0 → 12 |
+
+### 教室全局光照
+
+在「教室」页按 **F6** 切换午后、斜阳和晚自习。要单独判断实时反弹的贡献，保持全局光照开启，按住 **F5** 对照原始烘焙结果。
+
+| 参数 | 类型与范围 | 画面变化 | 参考值 |
+| :--- | :--- | :--- | :--- |
+| 全局光照 (GI) | Toggle | 对照背光门板、桌底和墙角的亮度及反射 | 关闭 → 开启 |
+| 实时反弹强度 | Range 0 至 3 | 设为零时保留烘焙光照，增大后更容易观察灯色向周围表面传递 | 0 → 3 |
+| 屏幕空间近场 | Toggle | 在「近场」视图查看桌椅等相邻表面之间的短程反弹 | 关闭 → 开启 |
+| 世界空间探针 | Toggle | 将黑板灯移出画面，观察课桌是否仍能响应灯色变化 | 关闭 → 开启 |
+| 多次反弹 | Toggle | 开启世界空间探针后，观察第二次和第三次反弹如何照亮桌底与墙角 | 关闭 → 开启 |
+| 发光面宽度 | Range 0.02 至 5 m | 展开「黑板矩形灯参数」，保持基准光强不变，观察亮区沿黑板横向展开 | 0.20 → 4.65 m |
+
+<a id="credits"></a>
+
+## 模型资产与署名
+
+海岛、教室和人物使用现有模型搭建。作品集展示的技术工作集中在水体模拟、天空与体积光、交互效果和室内光照。交互用的小球由 [Unity 基础球体](Assets/Ocean/Water/Shore/Interactions/ShoreInteractionDemo.cs) 在运行时生成。
+
+| 场景 | 模型与出处 | 项目中的使用 |
+| :--- | :--- | :--- |
+| 海岛 | [Stylized Coconut Island](Assets/Ocean/StylizedCoconutIsland/Stylized%20Coconut%20Island.prefab) | 使用岛屿地形、椰树、礁石和贝壳等场景资产，并基于地形烘焙近岸数据。 |
+| 教室 | [Blender Classroom](https://www.blender.org/download/demo-files/)，Christophe Seux | 将[教室模型](Assets/GI/ClassRoom/ClassRoom.fbx)用于窗边日照、室内间接光和黑板矩形灯的演示。 |
+| 人物 | [Mannequiny](https://github.com/gdquest-demos/godot-3d-mannequin)，GDQuest、Luciano Muñoz 及贡献者 | 转为 FBX，保留待机、行走和跑步动画，运行时使用米白色 URP 材质。遵循 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，详见[署名与修改说明](Assets/Ocean/Water/Shore/Interactions/MannequinAttribution.txt)。 |
