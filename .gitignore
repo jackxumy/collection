@@ -27,41 +27,14 @@
 .vs/
 *.csproj
 *.sln
+
+# Unity folders have no extension here. Track metadata for files like Water.cs.meta.
+# Add exceptions for extensionless files or folder names containing dots.
 *.meta
-!/Assets/Ocean/Water/Shore/Interactions/ShoreInteractionDemo.cs.meta
-!/Assets/GI.meta
-!/Assets/GI/ClassRoom.meta
-!/Assets/GI/ClassRoom/**/*.meta
-!/Assets/GI/DynamicGI.meta
-!/Assets/GI/DynamicGI/**/*.meta
-!/Assets/GI/LtcAreaLighting.meta
-!/Assets/GI/LtcAreaLighting/**/*.meta
-!/Assets/Scenes/GIScene.unity.meta
-!/Assets/GI/GIScene.meta
-!/Assets/GI/GIScene/**/*.meta
-!/Assets/Ocean/Sky/SkyShaders/ProceduralSky.mat.meta
-!/Assets/Ocean/Sky/SkyShaders/ProceduralSky.shader.meta
-!/Assets/Ocean/Sky/SkyShaders/SkyEnvironment.cs.meta
-!/Assets/Ocean/Sky/SkyShaders/SkyReflectionCapture.shader.meta
-!/Assets/Sky.meta
-!/Assets/Sky/**/*.meta
-!/Assets/Scenes/OceanFlyCamera.cs.meta
-!/Assets/EnvironmentControls.meta
-!/Assets/EnvironmentControls/**/*.meta
-!/Assets/Water/Shore.meta
-!/Assets/Water/Shore/**/*.meta
-!/Assets/StylizedCoconutIsland.meta
-!/Assets/StylizedCoconutIsland/**/*.meta
+!/Assets/**/*.*.meta
 
 # OS metadata
 .DS_Store
 Thumbs.db
 Desktop.ini
 unitycheck.skill
-# Keep Assets, Packages, ProjectSettings, and Unity .meta files in Git.
-
-# Preserve renderer and script GUIDs for the Enhanced GI assets.
-!/Assets/GI/EnhancedGI.meta
-!/Assets/GI/EnhancedGI/**/*.meta
-!/Assets/Settings/URP-EnhancedGI-Forward.asset.meta
-!/Assets/Settings/URP-EnhancedGI-Deferred.asset.meta
